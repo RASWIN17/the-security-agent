@@ -1,0 +1,2251 @@
+import fs from "node:fs";
+import path from "node:path";
+import type { Node } from "web-tree-sitter";
+import type { WorkspaceJail } from "../jail.js";
+import type { CodeParser, SupportedLanguage } from "../parser.js";
+import {
+  BarrelExportResolver,
+  WorkspaceResolver,
+  type WorkspaceGraph,
+} from "../resolver.js";
+import { sortUtf8, toPosix, utf8Compare } from "../utils/determinism.js";
+import type { FileParseResult } from "./symbols.js";
+
+export type HttpBodyMode = "json" | "urlencoded" | "raw" | "multipart" | "none";
+
+export type FrameworkKind =
+  | "express"
+  | "fastify"
+  | "nextjs_app"
+  | "nextjs_pages"
+  | "nextjs_server_action"
+  | "fastapi"
+  | "flask"
+  | "django"
+  | "go_net_http"
+  | "go_gin";
+
+export interface NextMiddlewareRecord {
+  kind: "proxy" | "middleware";
+  file_path: string;
+  matchers: string[];
+  exported_symbol_id: string | null;
+}
+
+export interface RouteEntryPoint {
+  route_id: string;
+  framework: FrameworkKind;
+  method: string;
+  path: string;
+  file_path: string;
+  handler_symbol_id: string;
+  start_line: number;
+  middlewares: string[];
+  guards: string[];
+  validators: string[];
+  body_mode: HttpBodyMode;
+}
+
+export interface RoutesExtractionResult {
+  entry_points: RouteEntryPoint[];
+  next_middlewares: NextMiddlewareRecord[];
+}
+
+const HTTP_METHODS = new Set([
+  "get",
+  "post",
+  "put",
+  "patch",
+  "delete",
+  "options",
+  "head",
+  "all",
+  "any",
+]);
+
+const NEXT_APP_METHODS = new Set([
+  "GET",
+  "POST",
+  "PUT",
+  "PATCH",
+  "DELETE",
+  "OPTIONS",
+  "HEAD",
+]);
+
+const GUARD_IDENTIFIERS = new Set([
+  "withAuth",
+  "withSession",
+  "withRole",
+  "withRoles",
+  "withPermission",
+  "withGuard",
+  "requireAuth",
+  "requireUser",
+  "requireRole",
+  "requireRoles",
+  "requirePermission",
+  "requireAdmin",
+  "requireSession",
+  "ensureAuth",
+  "ensureAuthenticated",
+  "authenticate",
+  "authorize",
+  "authMiddleware",
+  "verifyAuth",
+  "verifyToken",
+  "verifyJwt",
+  "verifyJWT",
+  "verifySession",
+  "getAuthenticatedUser",
+  "assertAuthenticated",
+  "currentUser",
+  "getAuth",
+  "checkAuth",
+  "protect",
+  "guard",
+  "getServerSession",
+  "getSession",
+  "auth",
+  "clerkMiddleware",
+  "login_required",
+  "permission_required",
+  "user_passes_test",
+  "staff_member_required",
+  "permission_classes",
+  "authentication_classes",
+  "UseGuards",
+  "Roles",
+  "RequirePermissions",
+  "AuthMiddleware",
+  "RequireAuth",
+]);
+
+const VALIDATOR_CALLEE_METHODS = new Set([
+  "parse",
+  "safeParse",
+  "parseAsync",
+  "safeParseAsync",
+  "validate",
+  "validateAsync",
+  "validateSync",
+  "validateOrReject",
+  "model_validate",
+  "model_validate_json",
+  "parse_obj",
+]);
+
+const CLASS_VALIDATOR_DECORATORS = new Set([
+  "IsString",
+  "IsNumber",
+  "IsInt",
+  "IsBoolean",
+  "IsEmail",
+  "IsUUID",
+  "IsUrl",
+  "IsDate",
+  "IsArray",
+  "IsEnum",
+  "IsOptional",
+  "IsNotEmpty",
+  "MinLength",
+  "MaxLength",
+  "Min",
+  "Max",
+  "ValidateNested",
+]);
+
+function unquoteAstString(node: Node): string | null {
+  if (node.type === "string") {
+    let hasPyStart = false;
+    let content = "";
+    for (const child of node.children) {
+      if (!child) continue;
+      if (child.type === "string_start") hasPyStart = true;
+      else if (child.type === "string_content") content += child.text;
+    }
+    if (hasPyStart) return content;
+  }
+  if (
+    node.type === "string" ||
+    node.type === "interpreted_string_literal" ||
+    node.type === "raw_string_literal"
+  ) {
+    const t = node.text;
+    if (t.length >= 2) {
+      const a = t[0];
+      const b = t[t.length - 1];
+      if ((a === '"' && b === '"') || (a === "'" && b === "'") || (a === "`" && b === "`")) {
+        return t.slice(1, -1);
+      }
+    }
+  }
+  return null;
+}
+
+function joinRoutePath(prefix: string, routePath: string): string {
+  const parts = [prefix, routePath]
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0 && s !== "/");
+  if (parts.length === 0) return "/";
+  const joined = parts
+    .map((p) => p.replace(/^\/+|\/+$/g, ""))
+    .filter(Boolean)
+    .join("/");
+  return "/" + joined;
+}
+
+const SDK_AUTH_CHECK_SUFFIXES = [
+  "auth.getUser",
+  "auth.getSession",
+  "getServerSession",
+  "currentUser",
+  "getAuth",
+] as const;
+
+const COMMON_AUTH_HELPER_NAMES = new Set([
+  "getAuthenticatedUser",
+  "requireAuth",
+  "requireUser",
+  "requireAdmin",
+  "requireRole",
+  "verifySession",
+  "verifyToken",
+  "verifyJwt",
+  "verifyJWT",
+  "assertAuthenticated",
+]);
+
+function matchInHandlerAuthGuard(callee: string): string | null {
+  const trimmed = callee.trim();
+  for (const sdkCheck of SDK_AUTH_CHECK_SUFFIXES) {
+    if (trimmed === sdkCheck || trimmed.endsWith(`.${sdkCheck}`)) {
+      return sdkCheck;
+    }
+  }
+  const lastSeg = trimmed.split(".").pop() ?? trimmed;
+  if (COMMON_AUTH_HELPER_NAMES.has(lastSeg)) {
+    return lastSeg;
+  }
+  return null;
+}
+
+function isGuardName(name: string): boolean {
+  if (GUARD_IDENTIFIERS.has(name)) return true;
+  const lastSeg = name.split(".").pop() ?? name;
+  if (GUARD_IDENTIFIERS.has(lastSeg)) return true;
+  const lower = lastSeg.toLowerCase();
+  return (
+    lower.startsWith("withauth") ||
+    lower.startsWith("requireauth") ||
+    lower.startsWith("requirerole") ||
+    lower.startsWith("requireperm") ||
+    lower.endsWith("authguard") ||
+    lower.endsWith("authmiddleware") ||
+    lower.endsWith("guard")
+  );
+}
+
+function detectBodyModeFromExpr(exprNode: Node): HttpBodyMode | null {
+  const text = exprNode.text;
+  if (
+    text.startsWith("express.json") ||
+    text.startsWith("bodyParser.json") ||
+    text.startsWith("json(")
+  ) {
+    return "json";
+  }
+  if (
+    text.startsWith("express.urlencoded") ||
+    text.startsWith("bodyParser.urlencoded") ||
+    text.startsWith("urlencoded(")
+  ) {
+    return "urlencoded";
+  }
+  if (
+    text.startsWith("express.raw") ||
+    text.startsWith("bodyParser.raw") ||
+    text.startsWith("express.text") ||
+    text.startsWith("bodyParser.text")
+  ) {
+    return "raw";
+  }
+  if (
+    text.startsWith("multer") ||
+    text.includes(".single(") ||
+    text.includes(".array(") ||
+    text.includes(".fields(") ||
+    text.includes(".any(") ||
+    text.includes("multipart") ||
+    text.includes("busboy") ||
+    text.includes("formidable")
+  ) {
+    return "multipart";
+  }
+  return null;
+}
+
+function extractMiddlewareLabel(node: Node): string {
+  if (node.type === "identifier" || node.type === "member_expression") {
+    return node.text;
+  }
+  if (node.type === "call_expression") {
+    const fn = node.childForFieldName("function");
+    if (fn) return fn.text;
+  }
+  return node.type === "arrow_function" || node.type === "function_expression"
+    ? `<anonymous>@L${node.startPosition.row + 1}`
+    : node.text;
+}
+
+function extractValidatorsFromNode(
+  node: Node,
+  language: SupportedLanguage,
+  knownValidatorVars: ReadonlySet<string>,
+  knownPydanticModels: ReadonlySet<string>,
+): string[] {
+  const found = new Set<string>();
+  const cursor = node.walk();
+  try {
+    let visiting = true;
+    while (visiting) {
+      const cur = cursor.currentNode;
+      if (
+        (language === "typescript" || language === "tsx" || language === "javascript") &&
+        cur.type === "call_expression"
+      ) {
+        const fn = cur.childForFieldName("function");
+        const args = cur.childForFieldName("arguments");
+        if (fn?.type === "member_expression") {
+          const obj = fn.childForFieldName("object");
+          const prop = fn.childForFieldName("property");
+          if (obj && prop) {
+            if (
+              (obj.text === "z" || obj.text === "Joi" || obj.text === "v") &&
+              (prop.text === "object" ||
+                prop.text === "parse" ||
+                prop.text === "safeParse" ||
+                prop.text === "string" ||
+                prop.text === "array")
+            ) {
+              found.add(`${obj.text}.${prop.text}`);
+            } else if (VALIDATOR_CALLEE_METHODS.has(prop.text)) {
+              if (
+                knownValidatorVars.has(obj.text) ||
+                obj.text.toLowerCase().includes("schema") ||
+                obj.text.toLowerCase().includes("validator") ||
+                prop.text === "safeParse" ||
+                prop.text === "safeParseAsync" ||
+                prop.text === "parseAsync" ||
+                prop.text === "validateAsync"
+              ) {
+                found.add(`${obj.text}.${prop.text}`);
+              }
+            }
+          }
+        } else if (fn?.type === "identifier") {
+          if (
+            fn.text === "validate" ||
+            fn.text === "validateOrReject" ||
+            fn.text === "safeParse"
+          ) {
+            found.add(fn.text);
+          } else if (
+            (fn.text === "parse" || fn.text.toLowerCase().includes("validate")) &&
+            args
+          ) {
+            for (const arg of args.namedChildren) {
+              if (arg && arg.type === "identifier" && knownValidatorVars.has(arg.text)) {
+                found.add(`${fn.text}(${arg.text})`);
+              }
+            }
+          }
+        }
+      } else if (language === "python") {
+        if (cur.type === "typed_parameter" || cur.type === "typed_default_parameter") {
+          const typeNode = cur.childForFieldName("type");
+          if (typeNode) {
+            const typeText = typeNode.text;
+            for (const model of knownPydanticModels) {
+              if (typeText === model || typeText.includes(`[${model}]`) || typeText.includes(`${model},`)) {
+                found.add(`pydantic:${model}`);
+              }
+            }
+          }
+        } else if (cur.type === "call") {
+          const fn = cur.childForFieldName("function");
+          if (fn?.type === "attribute") {
+            const obj = fn.childForFieldName("object");
+            const attr = fn.childForFieldName("attribute");
+            if (obj && attr && VALIDATOR_CALLEE_METHODS.has(attr.text)) {
+              found.add(`${obj.text}.${attr.text}`);
+            }
+          }
+        }
+      }
+
+      if (cursor.gotoFirstChild()) continue;
+      while (!cursor.gotoNextSibling()) {
+        if (!cursor.gotoParent()) {
+          visiting = false;
+          break;
+        }
+      }
+    }
+  } finally {
+    cursor.delete();
+  }
+  return sortUtf8([...found]);
+}
+
+function extractBodyGuardsFromNode(node: Node, language: SupportedLanguage): string[] {
+  const found = new Set<string>();
+  const cursor = node.walk();
+  try {
+    let visiting = true;
+    while (visiting) {
+      const cur = cursor.currentNode;
+      if (
+        (language === "typescript" || language === "tsx" || language === "javascript") &&
+        cur.type === "call_expression"
+      ) {
+        const fn = cur.childForFieldName("function");
+        if (fn) {
+          const matchedAuth = matchInHandlerAuthGuard(fn.text);
+          if (matchedAuth) {
+            found.add(matchedAuth);
+          } else if (isGuardName(fn.text)) {
+            found.add(fn.text);
+          }
+        }
+      } else if (language === "python" && cur.type === "call") {
+        const fn = cur.childForFieldName("function");
+        if (fn) {
+          const fnName = fn.text;
+          if (fnName === "Depends" || fnName === "Security") {
+            const args = cur.childForFieldName("arguments");
+            const firstArg = args?.namedChildren.find((c): c is Node => c !== null);
+            found.add(firstArg ? `${fnName}(${firstArg.text})` : fnName);
+          } else {
+            const matchedAuth = matchInHandlerAuthGuard(fnName);
+            if (matchedAuth) {
+              found.add(matchedAuth);
+            } else if (isGuardName(fnName)) {
+              found.add(fnName);
+            }
+          }
+        }
+      }
+
+      if (cursor.gotoFirstChild()) continue;
+      while (!cursor.gotoNextSibling()) {
+        if (!cursor.gotoParent()) {
+          visiting = false;
+          break;
+        }
+      }
+    }
+  } finally {
+    cursor.delete();
+  }
+  return sortUtf8([...found]);
+}
+
+function detectNextBodyModeFromNode(node: Node): HttpBodyMode {
+  let mode: HttpBodyMode = "none";
+  const cursor = node.walk();
+  try {
+    let visiting = true;
+    while (visiting) {
+      const cur = cursor.currentNode;
+      if (cur.type === "call_expression") {
+        const fn = cur.childForFieldName("function");
+        if (fn?.type === "member_expression") {
+          const prop = fn.childForFieldName("property")?.text;
+          if (prop === "json") mode = "json";
+          else if (prop === "formData") mode = "multipart";
+          else if (prop === "text" || prop === "arrayBuffer" || prop === "blob") {
+            mode = "raw";
+          }
+        }
+      } else if (cur.type === "member_expression") {
+        const prop = cur.childForFieldName("property")?.text;
+        const obj = cur.childForFieldName("object")?.text;
+        if (prop === "body" && (obj === "req" || obj === "request")) {
+          if (mode === "none") mode = "json";
+        }
+      }
+
+      if (cursor.gotoFirstChild()) continue;
+      while (!cursor.gotoNextSibling()) {
+        if (!cursor.gotoParent()) {
+          visiting = false;
+          break;
+        }
+      }
+    }
+  } finally {
+    cursor.delete();
+  }
+  return mode;
+}
+
+function collectJsTsValidatorVars(rootNode: Node): Set<string> {
+  const vars = new Set<string>();
+  const cursor = rootNode.walk();
+  try {
+    let visiting = true;
+    while (visiting) {
+      const cur = cursor.currentNode;
+      if (cur.type === "variable_declarator") {
+        const name = cur.childForFieldName("name");
+        const val = cur.childForFieldName("value");
+        if (name?.type === "identifier" && val) {
+          const valText = val.text;
+          if (
+            valText.startsWith("z.") ||
+            valText.startsWith("Joi.") ||
+            valText.startsWith("v.") ||
+            valText.includes("z.object(") ||
+            valText.includes("Joi.object(") ||
+            valText.includes("v.object(")
+          ) {
+            vars.add(name.text);
+          }
+        }
+      } else if (cur.type === "class_declaration") {
+        const name = cur.childForFieldName("name");
+        if (name) {
+          // Check class-validator decorators inside class body
+          const body = cur.childForFieldName("body");
+          if (body) {
+            for (const dec of body.descendantsOfType("decorator")) {
+              if (!dec) continue;
+              const firstNamed = dec.namedChildren.find((c): c is Node => c !== null);
+              const decName =
+                firstNamed?.type === "call_expression"
+                  ? firstNamed.childForFieldName("function")?.text
+                  : firstNamed?.text;
+              if (decName && CLASS_VALIDATOR_DECORATORS.has(decName)) {
+                vars.add(name.text);
+                break;
+              }
+            }
+          }
+        }
+      }
+      if (cursor.gotoFirstChild()) continue;
+      while (!cursor.gotoNextSibling()) {
+        if (!cursor.gotoParent()) {
+          visiting = false;
+          break;
+        }
+      }
+    }
+  } finally {
+    cursor.delete();
+  }
+  return vars;
+}
+
+function collectPydanticModels(rootNode: Node): Set<string> {
+  const models = new Set<string>();
+  for (const cls of rootNode.descendantsOfType("class_definition")) {
+    if (!cls) continue;
+    const name = cls.childForFieldName("name")?.text;
+    const superclasses = cls.childForFieldName("superclasses");
+    if (name && superclasses) {
+      const text = superclasses.text;
+      if (text.includes("BaseModel") || text.includes("BaseSettings")) {
+        models.add(name);
+      }
+    }
+  }
+  return models;
+}
+
+function unwrapGuardWrappers(
+  exprNode: Node,
+  knownValidatorVars: ReadonlySet<string>,
+): {
+  innerNode: Node;
+  guards: string[];
+  validators: string[];
+} {
+  const guards: string[] = [];
+  const validators: string[] = [];
+  let current = exprNode;
+
+  for (let depth = 0; depth < 12; depth++) {
+    if (current.type !== "call_expression") break;
+    const fn = current.childForFieldName("function");
+    const args = current.childForFieldName("arguments");
+    if (!fn || !args) break;
+
+    const fnName = fn.text;
+    const namedArgs = args.namedChildren.filter((c): c is Node => c !== null);
+    if (namedArgs.length === 0) break;
+
+    if (isGuardName(fnName)) {
+      guards.push(fnName);
+      // Handler is typically the last or first function/identifier argument (e.g., withAuth(handler) or withRole("admin", handler))
+      const nextCandidate = namedArgs[namedArgs.length - 1]!;
+      current = nextCandidate;
+      continue;
+    }
+
+    if (fnName.toLowerCase().includes("validate")) {
+      for (const arg of namedArgs) {
+        if (arg.type === "identifier" && knownValidatorVars.has(arg.text)) {
+          validators.push(`${fnName}(${arg.text})`);
+        }
+      }
+      if (namedArgs.length >= 2) {
+        current = namedArgs[namedArgs.length - 1]!;
+        continue;
+      }
+    }
+    break;
+  }
+
+  return { innerNode: current, guards, validators };
+}
+
+interface JsRouterInfo {
+  filePath: string;
+  varName: string;
+  framework: "express" | "fastify";
+  middlewares: Array<{ label: string; isGuard: boolean; bodyMode: HttpBodyMode | null; validators: string[] }>;
+  mounts: Array<{
+    prefix: string;
+    targetVarName: string;
+    middlewares: Array<{ label: string; isGuard: boolean; bodyMode: HttpBodyMode | null; validators: string[] }>;
+  }>;
+  routes: Array<{
+    method: string;
+    path: string;
+    handlerSymbolId: string;
+    handlerGuards: string[];
+    handlerValidators: string[];
+    middlewares: Array<{ label: string; isGuard: boolean; bodyMode: HttpBodyMode | null; validators: string[] }>;
+    startLine: number;
+  }>;
+}
+
+interface PyRouterInfo {
+  filePath: string;
+  varName: string;
+  framework: "fastapi" | "flask";
+  prefix: string;
+  guards: string[];
+  mounts: Array<{
+    targetExpr: string;
+    prefix: string;
+    guards: string[];
+  }>;
+  routes: Array<{
+    method: string;
+    path: string;
+    handlerSymbolId: string;
+    guards: string[];
+    validators: string[];
+    startLine: number;
+  }>;
+}
+
+function getNextAppRoutePath(relPosix: string): string | null {
+  const match = /^(?:src\/)?app\/(?:(.*)\/)?route\.(?:ts|tsx|js|jsx|mjs)$/.exec(
+    relPosix,
+  );
+  if (!match) return null;
+  const sub = match[1] ?? "";
+  const segments = sub
+    .split("/")
+    .filter((s) => s.length > 0 && !(s.startsWith("(") && s.endsWith(")")));
+  return "/" + segments.join("/");
+}
+
+function getNextPagesApiRoutePath(relPosix: string): string | null {
+  const match = /^(?:src\/)?pages\/(api\/.+)\.(?:ts|tsx|js|jsx|mjs)$/.exec(
+    relPosix,
+  );
+  if (!match || !match[1]) return null;
+  let routePart = match[1];
+  if (routePart.endsWith("/index")) {
+    routePart = routePart.slice(0, -"/index".length);
+  }
+  return "/" + routePart;
+}
+
+function getNextMiddlewareKind(relPosix: string): "proxy" | "middleware" | null {
+  if (/^(?:src\/)?proxy\.(?:ts|tsx|js|jsx|mjs)$/.test(relPosix)) {
+    return "proxy";
+  }
+  if (/^(?:src\/)?middleware\.(?:ts|tsx|js|jsx|mjs)$/.test(relPosix)) {
+    return "middleware";
+  }
+  return null;
+}
+
+function extractNextConfigMatchers(rootNode: Node): string[] {
+  const matchers: string[] = [];
+  for (const decl of rootNode.descendantsOfType("variable_declarator")) {
+    if (!decl) continue;
+    const name = decl.childForFieldName("name");
+    if (name?.text !== "config") continue;
+    const val = decl.childForFieldName("value");
+    if (!val || val.type !== "object") continue;
+
+    for (const pair of val.namedChildren) {
+      if (!pair || pair.type !== "pair") continue;
+      const key = pair.childForFieldName("key")?.text;
+      if (key !== "matcher") continue;
+      const mVal = pair.childForFieldName("value");
+      if (!mVal) continue;
+
+      const single = unquoteAstString(mVal);
+      if (single !== null) {
+        matchers.push(single);
+      } else if (mVal.type === "array") {
+        for (const elem of mVal.namedChildren) {
+          if (!elem) continue;
+          const elemStr = unquoteAstString(elem);
+          if (elemStr !== null) {
+            matchers.push(elemStr);
+          } else if (elem.type === "object") {
+            for (const subPair of elem.namedChildren) {
+              if (!subPair || subPair.type !== "pair") continue;
+              if (subPair.childForFieldName("key")?.text === "source") {
+                const srcVal = subPair.childForFieldName("value");
+                const srcStr = srcVal ? unquoteAstString(srcVal) : null;
+                if (srcStr !== null) matchers.push(srcStr);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return matchers;
+}
+
+function hasUseServerDirective(blockOrProgram: Node): boolean {
+  for (const child of blockOrProgram.namedChildren) {
+    if (!child) continue;
+    if (child.type === "comment") continue;
+    if (child.type === "expression_statement") {
+      const expr = child.namedChildren.find((c): c is Node => c !== null);
+      if (expr && unquoteAstString(expr) === "use server") {
+        return true;
+      }
+    }
+    break;
+  }
+  return false;
+}
+
+function extractPagesBodyParserDisabled(rootNode: Node): boolean {
+  for (const decl of rootNode.descendantsOfType("variable_declarator")) {
+    if (!decl) continue;
+    if (decl.childForFieldName("name")?.text !== "config") continue;
+    const val = decl.childForFieldName("value");
+    if (!val) continue;
+    if (val.text.includes("bodyParser") && val.text.includes("false")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Extracts HTTP entry points, Next.js proxy/middleware, auth guards, and input validators
+ * across Express, Fastify, Next.js, FastAPI, Flask, Django, and Go (`net/http`, Gin).
+ */
+export async function extractRoutesAndGuards(
+  graph: WorkspaceGraph,
+  jail: WorkspaceJail,
+  codeParser: CodeParser,
+): Promise<RoutesExtractionResult> {
+  const parsedByPath = new Map<string, FileParseResult>(
+    graph.parsed_files.map((pf) => [pf.path, pf]),
+  );
+  const resolver = new WorkspaceResolver(jail, graph.files);
+  const barrelResolver = new BarrelExportResolver(
+    parsedByPath,
+    resolver,
+    graph.import_aliases,
+  );
+  const aliasesByFile = new Map<string, Map<string, { imported_name: string; dst_path: string }>>();
+  for (const alias of graph.import_aliases) {
+    let map = aliasesByFile.get(alias.src_path);
+    if (!map) {
+      map = new Map();
+      aliasesByFile.set(alias.src_path, map);
+    }
+    map.set(alias.local_name, {
+      imported_name: alias.imported_name,
+      dst_path: alias.dst_path,
+    });
+  }
+
+  const entryPoints: RouteEntryPoint[] = [];
+  const nextMiddlewares: NextMiddlewareRecord[] = [];
+
+  // Cross-file Express/Fastify router registry: `${filePath}::${exportKey}` -> JsRouterInfo
+  const jsRoutersByKey = new Map<string, JsRouterInfo>();
+  const jsRoutersByFileVar = new Map<string, JsRouterInfo>();
+  const allJsRouters: JsRouterInfo[] = [];
+
+  // Cross-file Python FastAPI/Flask router registry
+  const pyRoutersByFileVar = new Map<string, PyRouterInfo>();
+  const allPyRouters: PyRouterInfo[] = [];
+
+  // Django view guards & validators indexed by `${filePath}::${symbolName}`
+  const pySymbolGuards = new Map<string, string[]>();
+  const pySymbolValidators = new Map<string, string[]>();
+  const djangoPendingUrls: Array<{
+    filePath: string;
+    prefix: string;
+    routePath: string;
+    handlerExpr: string;
+    startLine: number;
+  }> = [];
+
+  // Cache AST symbol nodes per file for handler resolution
+  const jsValidatorVarsByFile = new Map<string, Set<string>>();
+
+  function resolveHandlerSymbolId(
+    filePath: string,
+    exprNode: Node,
+    language: SupportedLanguage,
+  ): string {
+    const pf = parsedByPath.get(filePath);
+    if (exprNode.type === "identifier") {
+      const name = exprNode.text;
+      const localSym = pf?.symbols.find((s) => s.qualified_name === name || s.name === name);
+      if (localSym) return localSym.symbol_id;
+
+      const alias = aliasesByFile.get(filePath)?.get(name);
+      if (alias) {
+        const exportsMap = barrelResolver.getFlattenedExports(alias.dst_path);
+        const lookup = alias.imported_name === "*" ? "default" : alias.imported_name;
+        const target = exportsMap.get(lookup)?.target;
+        if (target) return target.symbol_id;
+      }
+      return `${filePath}::${name}`;
+    }
+
+    if (
+      exprNode.type === "member_expression" ||
+      exprNode.type === "attribute" ||
+      exprNode.type === "selector_expression"
+    ) {
+      const obj =
+        exprNode.childForFieldName("object") ?? exprNode.childForFieldName("operand");
+      const prop =
+        exprNode.childForFieldName("property") ??
+        exprNode.childForFieldName("attribute") ??
+        exprNode.childForFieldName("field");
+      if (obj && prop) {
+        const alias = aliasesByFile.get(filePath)?.get(obj.text);
+        if (alias) {
+          if (language === "go") {
+            const goFiles = alias.dst_path.endsWith(".go")
+              ? [alias.dst_path]
+              : resolver.getGoFilesInPackage(alias.dst_path);
+            for (const gf of goFiles) {
+              const gpf = parsedByPath.get(gf);
+              const found = gpf?.symbols.find((s) => s.name === prop.text);
+              if (found) return found.symbol_id;
+            }
+          } else {
+            const exportsMap = barrelResolver.getFlattenedExports(alias.dst_path);
+            const target = exportsMap.get(prop.text)?.target;
+            if (target) return target.symbol_id;
+          }
+        }
+        const localMember = pf?.symbols.find(
+          (s) => s.qualified_name === `${obj.text}.${prop.text}`,
+        );
+        if (localMember) return localMember.symbol_id;
+      }
+    }
+
+    if (exprNode.type === "call_expression" && language === "python") {
+      // Django ClassView.as_view()
+      const fn = exprNode.childForFieldName("function");
+      if (fn?.type === "attribute" && fn.childForFieldName("attribute")?.text === "as_view") {
+        const clsObj = fn.childForFieldName("object");
+        if (clsObj) return resolveHandlerSymbolId(filePath, clsObj, language);
+      }
+    }
+
+    return `${filePath}::<anonymous>@L${exprNode.startPosition.row + 1}`;
+  }
+
+  // Pass 1: Parse each code file AST once and extract framework constructs
+  for (const pf of graph.parsed_files) {
+    const absSafe = jail.assertExistingInsideJail(pf.path);
+    const source = fs.readFileSync(absSafe, "utf8");
+
+    await codeParser.withParsedTree(source, pf.language, (parsed) => {
+      const root = parsed.tree.rootNode;
+
+      if (
+        pf.language === "typescript" ||
+        pf.language === "tsx" ||
+        pf.language === "javascript"
+      ) {
+        const validatorVars = collectJsTsValidatorVars(root);
+        jsValidatorVarsByFile.set(pf.path, validatorVars);
+
+        // --- Next.js proxy.{ts,...} and middleware.{ts,...} ---
+        const nextMwKind = getNextMiddlewareKind(pf.path);
+        if (nextMwKind) {
+          const matchers = extractNextConfigMatchers(root);
+          const exportedSym =
+            pf.symbols.find(
+              (s) =>
+                s.exported &&
+                (s.name === nextMwKind || s.name === "default"),
+            ) ?? pf.symbols.find((s) => s.exported);
+          nextMiddlewares.push({
+            kind: nextMwKind,
+            file_path: pf.path,
+            matchers,
+            exported_symbol_id: exportedSym?.symbol_id ?? null,
+          });
+        }
+
+        // --- Next.js App Router: app/**/route.{ts,js} ---
+        const nextAppRoute = getNextAppRoutePath(pf.path);
+        if (nextAppRoute !== null) {
+          for (const exp of pf.exports) {
+            if (!exp.exported_name || !NEXT_APP_METHODS.has(exp.exported_name)) {
+              continue;
+            }
+            const method = exp.exported_name;
+            let handlerId = exp.symbol_id ?? `${pf.path}::${method}`;
+            const guards = new Set<string>();
+            const validators = new Set<string>();
+            let bodyMode: HttpBodyMode = "none";
+
+            // Find corresponding AST declaration node to inspect wrappers/body
+            for (const stmt of root.namedChildren) {
+              if (!stmt || stmt.type !== "export_statement") continue;
+              const decl = stmt.childForFieldName("declaration");
+              if (!decl) continue;
+              if (decl.type === "function_declaration") {
+                if (decl.childForFieldName("name")?.text === method) {
+                  for (const g of extractBodyGuardsFromNode(decl, pf.language)) guards.add(g);
+                  for (const v of extractValidatorsFromNode(decl, pf.language, validatorVars, new Set())) {
+                    validators.add(v);
+                  }
+                  bodyMode = detectNextBodyModeFromNode(decl);
+                }
+              } else if (
+                decl.type === "lexical_declaration" ||
+                decl.type === "variable_declaration"
+              ) {
+                for (const vd of decl.namedChildren) {
+                  if (!vd || vd.type !== "variable_declarator") continue;
+                  if (vd.childForFieldName("name")?.text !== method) continue;
+                  const val = vd.childForFieldName("value");
+                  if (!val) continue;
+                  const unwrapped = unwrapGuardWrappers(val, validatorVars);
+                  for (const g of unwrapped.guards) guards.add(g);
+                  for (const v of unwrapped.validators) validators.add(v);
+                  for (const g of extractBodyGuardsFromNode(unwrapped.innerNode, pf.language)) {
+                    guards.add(g);
+                  }
+                  for (const v of extractValidatorsFromNode(unwrapped.innerNode, pf.language, validatorVars, new Set())) {
+                    validators.add(v);
+                  }
+                  bodyMode = detectNextBodyModeFromNode(unwrapped.innerNode);
+                  if (
+                    unwrapped.innerNode.type === "identifier" &&
+                    !exp.symbol_id
+                  ) {
+                    handlerId = resolveHandlerSymbolId(pf.path, unwrapped.innerNode, pf.language);
+                  }
+                }
+              }
+            }
+
+            entryPoints.push({
+              route_id: `${method} ${nextAppRoute}::${handlerId}`,
+              framework: "nextjs_app",
+              method,
+              path: nextAppRoute,
+              file_path: pf.path,
+              handler_symbol_id: handlerId,
+              start_line: exp.start_line,
+              middlewares: [],
+              guards: sortUtf8([...guards]),
+              validators: sortUtf8([...validators]),
+              body_mode: bodyMode,
+            });
+          }
+        }
+
+        // --- Next.js Pages Router: pages/api/** ---
+        const nextPagesRoute = getNextPagesApiRoutePath(pf.path);
+        if (nextPagesRoute !== null) {
+          const defExp = pf.exports.find(
+            (e) => e.kind === "default" || e.exported_name === "default",
+          );
+          if (defExp) {
+            const bodyParserDisabled = extractPagesBodyParserDisabled(root);
+            const guards = new Set<string>();
+            const validators = new Set<string>();
+            let handlerId = defExp.symbol_id ?? `${pf.path}::default`;
+            let bodyMode: HttpBodyMode = bodyParserDisabled ? "raw" : "json";
+
+            for (const stmt of root.namedChildren) {
+              if (!stmt || stmt.type !== "export_statement") continue;
+              const isDef = stmt.children.some((c) => c && !c.isNamed && c.text === "default");
+              if (!isDef) continue;
+              const target =
+                stmt.childForFieldName("declaration") ?? stmt.childForFieldName("value");
+              if (!target) continue;
+              const unwrapped = unwrapGuardWrappers(target, validatorVars);
+              for (const g of unwrapped.guards) guards.add(g);
+              for (const v of unwrapped.validators) validators.add(v);
+              for (const g of extractBodyGuardsFromNode(unwrapped.innerNode, pf.language)) {
+                guards.add(g);
+              }
+              for (const v of extractValidatorsFromNode(unwrapped.innerNode, pf.language, validatorVars, new Set())) {
+                validators.add(v);
+              }
+              if (unwrapped.innerNode.type === "identifier") {
+                handlerId = resolveHandlerSymbolId(pf.path, unwrapped.innerNode, pf.language);
+                // Also inspect the local function definition body if present in this file
+                const localDecl = findLocalFunctionDecl(root, unwrapped.innerNode.text);
+                if (localDecl) {
+                  for (const g of extractBodyGuardsFromNode(localDecl, pf.language)) guards.add(g);
+                  for (const v of extractValidatorsFromNode(localDecl, pf.language, validatorVars, new Set())) {
+                    validators.add(v);
+                  }
+                }
+              }
+              const detected = detectNextBodyModeFromNode(unwrapped.innerNode);
+              if (detected !== "none") {
+                bodyMode = bodyParserDisabled ? "raw" : detected;
+              }
+            }
+
+            entryPoints.push({
+              route_id: `ANY ${nextPagesRoute}::${handlerId}`,
+              framework: "nextjs_pages",
+              method: "ANY",
+              path: nextPagesRoute,
+              file_path: pf.path,
+              handler_symbol_id: handlerId,
+              start_line: defExp.start_line,
+              middlewares: [],
+              guards: sortUtf8([...guards]),
+              validators: sortUtf8([...validators]),
+              body_mode: bodyMode,
+            });
+          }
+        }
+
+        // --- Next.js `"use server"` Server Actions ---
+        const fileHasUseServer = hasUseServerDirective(root);
+        const relNoExt = pf.path.replace(/\.[^.]+$/, "");
+        const addedActionIds = new Set<string>();
+
+        if (fileHasUseServer) {
+          for (const sym of pf.symbols) {
+            if (!sym.exported || sym.kind !== "function") continue;
+            const fnNode = findLocalFunctionDecl(root, sym.name);
+            const guards = fnNode ? extractBodyGuardsFromNode(fnNode, pf.language) : [];
+            const validators = fnNode
+              ? extractValidatorsFromNode(fnNode, pf.language, validatorVars, new Set())
+              : [];
+            const actionPath = `/${relNoExt}/${sym.name}`;
+            const routeId = `ACTION ${actionPath}::${sym.symbol_id}`;
+            if (!addedActionIds.has(routeId)) {
+              addedActionIds.add(routeId);
+              entryPoints.push({
+                route_id: routeId,
+                framework: "nextjs_server_action",
+                method: "ACTION",
+                path: actionPath,
+                file_path: pf.path,
+                handler_symbol_id: sym.symbol_id,
+                start_line: sym.start_line,
+                middlewares: [],
+                guards,
+                validators,
+                body_mode: "none",
+              });
+            }
+          }
+        } else {
+          // Check inline function-level `"use server"` directives
+          for (const sym of pf.symbols) {
+            if (sym.kind !== "function") continue;
+            const fnNode = findLocalFunctionDecl(root, sym.name);
+            if (!fnNode) continue;
+            const bodyBlock = fnNode.childForFieldName("body");
+            if (!bodyBlock || bodyBlock.type !== "statement_block") continue;
+            if (!hasUseServerDirective(bodyBlock)) continue;
+
+            const guards = extractBodyGuardsFromNode(fnNode, pf.language);
+            const validators = extractValidatorsFromNode(
+              fnNode,
+              pf.language,
+              validatorVars,
+              new Set(),
+            );
+            const actionPath = `/${relNoExt}/${sym.name}`;
+            const routeId = `ACTION ${actionPath}::${sym.symbol_id}`;
+            if (!addedActionIds.has(routeId)) {
+              addedActionIds.add(routeId);
+              entryPoints.push({
+                route_id: routeId,
+                framework: "nextjs_server_action",
+                method: "ACTION",
+                path: actionPath,
+                file_path: pf.path,
+                handler_symbol_id: sym.symbol_id,
+                start_line: sym.start_line,
+                middlewares: [],
+                guards,
+                validators,
+                body_mode: "none",
+              });
+            }
+          }
+        }
+
+        // --- Express & Fastify router/app extraction ---
+        const localRouters = new Map<string, JsRouterInfo>();
+        const hasExpressImport = pf.imports.some((i) => i.specifier === "express");
+        const hasFastifyImport = pf.imports.some((i) => i.specifier === "fastify");
+
+        // Discover `const app = express()`, `const router = express.Router()`, `const app = fastify()`
+        for (const vd of root.descendantsOfType("variable_declarator")) {
+          if (!vd) continue;
+          const nameNode = vd.childForFieldName("name");
+          const valNode = vd.childForFieldName("value");
+          if (!nameNode || nameNode.type !== "identifier" || !valNode) continue;
+          if (valNode.type !== "call_expression") continue;
+          const fn = valNode.childForFieldName("function")?.text ?? "";
+          if (
+            fn === "express" ||
+            fn === "express.Router" ||
+            fn === "Router"
+          ) {
+            const info: JsRouterInfo = {
+              filePath: pf.path,
+              varName: nameNode.text,
+              framework: "express",
+              middlewares: [],
+              mounts: [],
+              routes: [],
+            };
+            localRouters.set(nameNode.text, info);
+          } else if (fn === "fastify" || fn === "Fastify") {
+            const info: JsRouterInfo = {
+              filePath: pf.path,
+              varName: nameNode.text,
+              framework: "fastify",
+              middlewares: [],
+              mounts: [],
+              routes: [],
+            };
+            localRouters.set(nameNode.text, info);
+          }
+        }
+
+        // Also detect Fastify plugin functions: `export async function myRoutes(fastify, opts) { fastify.get(...) }`
+        if (hasFastifyImport || root.text.includes(".register(")) {
+          for (const fnNode of root.descendantsOfType([
+            "function_declaration",
+            "arrow_function",
+            "function_expression",
+          ])) {
+            if (!fnNode) continue;
+            const params = fnNode.childForFieldName("parameters");
+            const firstParam = params?.namedChildren.find((c): c is Node => c !== null);
+            const paramName =
+              firstParam?.type === "identifier"
+                ? firstParam.text
+                : firstParam?.childForFieldName("pattern")?.text;
+            if (paramName === "fastify" || paramName === "app" || paramName === "instance") {
+              // Check if function name exists
+              let fnName: string | null = null;
+              if (fnNode.type === "function_declaration") {
+                fnName = fnNode.childForFieldName("name")?.text ?? null;
+              } else if (fnNode.parent?.type === "variable_declarator") {
+                fnName = fnNode.parent.childForFieldName("name")?.text ?? null;
+              }
+              if (fnName && !localRouters.has(paramName)) {
+                const info: JsRouterInfo = {
+                  filePath: pf.path,
+                  varName: fnName,
+                  framework: "fastify",
+                  middlewares: [],
+                  mounts: [],
+                  routes: [],
+                };
+                // Map parameter name within this plugin to its exported plugin name
+                localRouters.set(paramName, info);
+              }
+            }
+          }
+        }
+
+        // Inspect all call expressions on local routers/apps
+        if (localRouters.size > 0 || hasExpressImport || hasFastifyImport) {
+          const allCalls = root
+            .descendantsOfType("call_expression")
+            .filter((n): n is Node => n !== null);
+
+          for (const call of allCalls) {
+            const fn = call.childForFieldName("function");
+            const argsNode = call.childForFieldName("arguments");
+            if (!fn || fn.type !== "member_expression" || !argsNode) continue;
+
+            const obj = fn.childForFieldName("object");
+            const prop = fn.childForFieldName("property");
+            if (!obj || !prop || obj.type !== "identifier") continue;
+
+            const routerInfo = localRouters.get(obj.text);
+            if (!routerInfo) continue;
+
+            const args = argsNode.namedChildren.filter((c): c is Node => c !== null);
+            const methodLower = prop.text.toLowerCase();
+
+            if (methodLower === "use") {
+              if (args.length === 0) continue;
+              let idx = 0;
+              let prefix = "";
+              const firstStr = unquoteAstString(args[0]!);
+              if (firstStr !== null) {
+                prefix = firstStr;
+                idx = 1;
+              }
+
+              const mwArgs = args.slice(idx);
+              const parsedMws = mwArgs.map((arg) => parseExpressMiddlewareArg(arg, validatorVars));
+
+              // Check if the last argument is a mounted child router (local or imported)
+              const lastArg = mwArgs[mwArgs.length - 1];
+              const lastIsRouterRef =
+                lastArg?.type === "identifier" &&
+                (localRouters.has(lastArg.text) ||
+                  aliasesByFile.get(pf.path)?.has(lastArg.text)) &&
+                !isGuardName(lastArg.text) &&
+                detectBodyModeFromExpr(lastArg) === null;
+
+              if (lastArg && lastIsRouterRef) {
+                routerInfo.mounts.push({
+                  prefix,
+                  targetVarName: lastArg.text,
+                  middlewares: parsedMws.slice(0, -1),
+                });
+              } else {
+                routerInfo.middlewares.push(...parsedMws);
+              }
+            } else if (methodLower === "register" && routerInfo.framework === "fastify") {
+              // Fastify: `app.register(plugin, { prefix: "/api/v1" })`
+              const pluginArg = args[0];
+              if (!pluginArg) continue;
+              let prefix = "";
+              const optsArg = args[1];
+              if (optsArg?.type === "object") {
+                for (const pair of optsArg.namedChildren) {
+                  if (!pair || pair.type !== "pair") continue;
+                  if (pair.childForFieldName("key")?.text === "prefix") {
+                    const pVal = pair.childForFieldName("value");
+                    const pStr = pVal ? unquoteAstString(pVal) : null;
+                    if (pStr !== null) prefix = pStr;
+                  }
+                }
+              }
+              if (pluginArg.type === "identifier") {
+                const bodyMode = detectBodyModeFromExpr(pluginArg);
+                if (bodyMode) {
+                  routerInfo.middlewares.push({
+                    label: pluginArg.text,
+                    isGuard: false,
+                    bodyMode,
+                    validators: [],
+                  });
+                } else {
+                  routerInfo.mounts.push({
+                    prefix,
+                    targetVarName: pluginArg.text,
+                    middlewares: [],
+                  });
+                }
+              }
+            } else if (HTTP_METHODS.has(methodLower)) {
+              if (args.length < 2) continue;
+              const routePath = unquoteAstString(args[0]!);
+              if (routePath === null) continue;
+
+              // Fastify supports `app.get("/path", { preHandler: [auth] }, handler)`
+              const routeMws: Array<{
+                label: string;
+                isGuard: boolean;
+                bodyMode: HttpBodyMode | null;
+                validators: string[];
+              }> = [];
+
+              for (let i = 1; i < args.length - 1; i++) {
+                const mwNode = args[i]!;
+                if (mwNode.type === "object" && routerInfo.framework === "fastify") {
+                  for (const pair of mwNode.namedChildren) {
+                    if (!pair || pair.type !== "pair") continue;
+                    const k = pair.childForFieldName("key")?.text;
+                    const v = pair.childForFieldName("value");
+                    if ((k === "preHandler" || k === "onRequest") && v) {
+                      const items =
+                        v.type === "array"
+                          ? v.namedChildren.filter((c): c is Node => c !== null)
+                          : [v];
+                      for (const item of items) {
+                        routeMws.push(parseExpressMiddlewareArg(item, validatorVars));
+                      }
+                    }
+                  }
+                } else {
+                  routeMws.push(parseExpressMiddlewareArg(mwNode, validatorVars));
+                }
+              }
+
+              const handlerArg = args[args.length - 1]!;
+              const unwrapped = unwrapGuardWrappers(handlerArg, validatorVars);
+              const handlerSymbolId = resolveHandlerSymbolId(
+                pf.path,
+                unwrapped.innerNode,
+                pf.language,
+              );
+              const handlerGuards = new Set<string>(unwrapped.guards);
+              const handlerValidators = new Set<string>(unwrapped.validators);
+
+              if (
+                unwrapped.innerNode.type === "arrow_function" ||
+                unwrapped.innerNode.type === "function_expression"
+              ) {
+                for (const g of extractBodyGuardsFromNode(unwrapped.innerNode, pf.language)) {
+                  handlerGuards.add(g);
+                }
+                for (const v of extractValidatorsFromNode(
+                  unwrapped.innerNode,
+                  pf.language,
+                  validatorVars,
+                  new Set(),
+                )) {
+                  handlerValidators.add(v);
+                }
+              } else if (unwrapped.innerNode.type === "identifier") {
+                const localDecl = findLocalFunctionDecl(root, unwrapped.innerNode.text);
+                if (localDecl) {
+                  for (const g of extractBodyGuardsFromNode(localDecl, pf.language)) {
+                    handlerGuards.add(g);
+                  }
+                  for (const v of extractValidatorsFromNode(
+                    localDecl,
+                    pf.language,
+                    validatorVars,
+                    new Set(),
+                  )) {
+                    handlerValidators.add(v);
+                  }
+                }
+              }
+
+              routerInfo.routes.push({
+                method: methodLower.toUpperCase(),
+                path: routePath,
+                handlerSymbolId,
+                handlerGuards: sortUtf8([...handlerGuards]),
+                handlerValidators: sortUtf8([...handlerValidators]),
+                middlewares: routeMws,
+                startLine: call.startPosition.row + 1,
+              });
+            }
+          }
+
+          // Register routers in cross-file registry
+          const seenRouterObjects = new Set<JsRouterInfo>();
+          for (const [varKey, rInfo] of localRouters.entries()) {
+            jsRoutersByFileVar.set(`${pf.path}::${varKey}`, rInfo);
+            if (!seenRouterObjects.has(rInfo)) {
+              seenRouterObjects.add(rInfo);
+              allJsRouters.push(rInfo);
+            }
+          }
+
+          for (const exp of pf.exports) {
+            if (exp.source !== null) continue;
+            const localName = exp.local_name ?? exp.exported_name;
+            if (!localName) continue;
+            const rInfo =
+              localRouters.get(localName) ??
+              allJsRouters.find((r) => r.filePath === pf.path && r.varName === localName);
+            if (rInfo && exp.exported_name) {
+              jsRoutersByKey.set(`${pf.path}::${exp.exported_name}`, rInfo);
+            }
+          }
+        }
+      } else if (pf.language === "python") {
+        const pydanticModels = collectPydanticModels(root);
+        const localPyRouters = new Map<string, PyRouterInfo>();
+
+        // Detect FastAPI(), APIRouter(...), Flask(), Blueprint(...)
+        for (const assign of root.descendantsOfType("assignment")) {
+          if (!assign) continue;
+          const lhs = assign.childForFieldName("left");
+          const rhs = assign.childForFieldName("right");
+          if (!lhs || lhs.type !== "identifier" || !rhs) continue;
+
+          if (lhs.text === "urlpatterns") {
+            collectDjangoUrlPatterns(pf.path, "", rhs, djangoPendingUrls);
+            continue;
+          }
+
+          if (rhs.type === "call") {
+            const fnName = rhs.childForFieldName("function")?.text ?? "";
+            if (fnName === "FastAPI" || fnName === "APIRouter") {
+              const args = rhs.childForFieldName("arguments");
+              const prefix = extractPythonKwargString(args, "prefix") ?? "";
+              const guards = extractPythonDependenciesKwarg(args);
+              const info: PyRouterInfo = {
+                filePath: pf.path,
+                varName: lhs.text,
+                framework: "fastapi",
+                prefix,
+                guards,
+                mounts: [],
+                routes: [],
+              };
+              localPyRouters.set(lhs.text, info);
+              pyRoutersByFileVar.set(`${pf.path}::${lhs.text}`, info);
+              allPyRouters.push(info);
+            } else if (fnName === "Flask" || fnName === "Blueprint") {
+              const args = rhs.childForFieldName("arguments");
+              const prefix = extractPythonKwargString(args, "url_prefix") ?? "";
+              const info: PyRouterInfo = {
+                filePath: pf.path,
+                varName: lhs.text,
+                framework: "flask",
+                prefix,
+                guards: [],
+                mounts: [],
+                routes: [],
+              };
+              localPyRouters.set(lhs.text, info);
+              pyRoutersByFileVar.set(`${pf.path}::${lhs.text}`, info);
+              allPyRouters.push(info);
+            }
+          }
+        }
+
+        // Detect `app.include_router(router, prefix="/api", dependencies=[...])` & `app.register_blueprint(bp, url_prefix="/api")`
+        for (const call of root.descendantsOfType("call")) {
+          if (!call) continue;
+          const fn = call.childForFieldName("function");
+          const args = call.childForFieldName("arguments");
+          if (!fn || fn.type !== "attribute" || !args) continue;
+          const obj = fn.childForFieldName("object")?.text;
+          const attr = fn.childForFieldName("attribute")?.text;
+          if (!obj || !attr) continue;
+          const parentRouter = localPyRouters.get(obj);
+          if (!parentRouter) continue;
+
+          if (attr === "include_router" || attr === "register_blueprint") {
+            const firstPos = args.namedChildren.find(
+              (c): c is Node => c !== null && c.type !== "keyword_argument",
+            );
+            if (!firstPos) continue;
+            const prefix =
+              extractPythonKwargString(args, attr === "include_router" ? "prefix" : "url_prefix") ??
+              "";
+            const guards = extractPythonDependenciesKwarg(args);
+            parentRouter.mounts.push({
+              targetExpr: firstPos.text,
+              prefix,
+              guards,
+            });
+          }
+        }
+
+        // Collect guards/validators for all Python classes (Django CBV permission_classes) and functions
+        for (const cls of root.descendantsOfType("class_definition")) {
+          if (!cls) continue;
+          const clsName = cls.childForFieldName("name")?.text;
+          if (!clsName) continue;
+          const guards = new Set<string>();
+          for (const assign of cls.descendantsOfType("assignment")) {
+            if (!assign) continue;
+            const l = assign.childForFieldName("left")?.text;
+            const r = assign.childForFieldName("right");
+            if ((l === "permission_classes" || l === "authentication_classes") && r) {
+              for (const elem of r.namedChildren) {
+                if (elem) guards.add(`${l}:${elem.text}`);
+              }
+            }
+          }
+          if (guards.size > 0) {
+            pySymbolGuards.set(`${pf.path}::${clsName}`, sortUtf8([...guards]));
+          }
+        }
+
+        // Inspect all Python functions for FastAPI/Flask route decorators and Django decorators
+        for (const fnNode of root.descendantsOfType("function_definition")) {
+          if (!fnNode) continue;
+          const fnName = fnNode.childForFieldName("name")?.text;
+          if (!fnName) continue;
+
+          const sym = pf.symbols.find(
+            (s) => s.name === fnName && s.start_line === fnNode.startPosition.row + 1,
+          );
+          const symId = sym?.symbol_id ?? `${pf.path}::${fnName}`;
+
+          const decorators: Node[] = [];
+          if (fnNode.parent?.type === "decorated_definition") {
+            for (const c of fnNode.parent.namedChildren) {
+              if (c && c.type === "decorator") decorators.push(c);
+            }
+          }
+
+          const fnGuards = new Set<string>(extractBodyGuardsFromNode(fnNode, "python"));
+          const fnValidators = new Set<string>(
+            extractValidatorsFromNode(fnNode, "python", new Set(), pydanticModels),
+          );
+
+          const pendingDecoratedRoutes: Array<{
+            routerName: string;
+            method: string;
+            routePath: string;
+            framework: "fastapi" | "flask";
+            decGuards: string[];
+          }> = [];
+
+          for (const dec of decorators) {
+            const inner = dec.namedChildren.find((c): c is Node => c !== null);
+            if (!inner) continue;
+
+            if (inner.type === "identifier" && isGuardName(inner.text)) {
+              fnGuards.add(inner.text);
+              continue;
+            }
+            if (inner.type === "call") {
+              const callFn = inner.childForFieldName("function");
+              const callArgs = inner.childForFieldName("arguments");
+              if (!callFn) continue;
+
+              const callFnText = callFn.text;
+              if (isGuardName(callFnText)) {
+                fnGuards.add(callFnText);
+                continue;
+              }
+
+              if (callFn.type === "attribute") {
+                const objName = callFn.childForFieldName("object")?.text ?? "";
+                const methodAttr = callFn.childForFieldName("attribute")?.text ?? "";
+                const methodLower = methodAttr.toLowerCase();
+
+                if (HTTP_METHODS.has(methodLower) || methodLower === "route" || methodLower === "api_route") {
+                  const firstArg = callArgs?.namedChildren.find(
+                    (c): c is Node => c !== null && c.type !== "keyword_argument",
+                  );
+                  const routePath = firstArg ? unquoteAstString(firstArg) : null;
+                  if (routePath !== null) {
+                    const decGuards = extractPythonDependenciesKwarg(callArgs);
+                    const router = localPyRouters.get(objName);
+                    const fw: "fastapi" | "flask" =
+                      router?.framework ??
+                      (methodLower === "route" ? "flask" : "fastapi");
+
+                    if (methodLower === "route" || methodLower === "api_route") {
+                      const methods = extractPythonMethodsKwarg(callArgs);
+                      for (const m of methods.length > 0 ? methods : ["GET"]) {
+                        pendingDecoratedRoutes.push({
+                          routerName: objName,
+                          method: m.toUpperCase(),
+                          routePath,
+                          framework: fw,
+                          decGuards,
+                        });
+                      }
+                    } else {
+                      pendingDecoratedRoutes.push({
+                        routerName: objName,
+                        method: methodLower.toUpperCase(),
+                        routePath,
+                        framework: fw,
+                        decGuards,
+                      });
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          if (fnGuards.size > 0) {
+            pySymbolGuards.set(symId, sortUtf8([...fnGuards]));
+          }
+          if (fnValidators.size > 0) {
+            pySymbolValidators.set(symId, sortUtf8([...fnValidators]));
+          }
+
+          for (const pr of pendingDecoratedRoutes) {
+            const router = localPyRouters.get(pr.routerName);
+            const mergedGuards = sortUtf8([...fnGuards, ...pr.decGuards]);
+            const mergedValidators = sortUtf8([...fnValidators]);
+            if (router) {
+              router.routes.push({
+                method: pr.method,
+                path: pr.routePath,
+                handlerSymbolId: symId,
+                guards: mergedGuards,
+                validators: mergedValidators,
+                startLine: fnNode.startPosition.row + 1,
+              });
+            } else {
+              const fullPath = joinRoutePath("", pr.routePath);
+              entryPoints.push({
+                route_id: `${pr.method} ${fullPath}::${symId}`,
+                framework: pr.framework,
+                method: pr.method,
+                path: fullPath,
+                file_path: pf.path,
+                handler_symbol_id: symId,
+                start_line: fnNode.startPosition.row + 1,
+                middlewares: [],
+                guards: mergedGuards,
+                validators: mergedValidators,
+                body_mode: pr.method === "GET" || pr.method === "HEAD" ? "none" : "json",
+              });
+            }
+          }
+        }
+      } else if (pf.language === "go") {
+        // --- Go `net/http` & Gin ---
+        const ginGroups = new Map<
+          string,
+          { prefix: string; middlewares: string[]; guards: string[] }
+        >();
+
+        // Detect `r := gin.Default()`, `r := gin.New()`, `v1 := r.Group("/api/v1", authMw)`
+        for (const decl of root.descendantsOfType([
+          "short_var_declaration",
+          "var_spec",
+          "assignment_statement",
+        ])) {
+          if (!decl) continue;
+          const lhs = decl.childForFieldName("left") ?? decl.childForFieldName("name");
+          const rhs = decl.childForFieldName("right") ?? decl.childForFieldName("value");
+          if (!lhs || !rhs) continue;
+
+          const varName = lhs.text.trim();
+          const callNode =
+            rhs.type === "call_expression"
+              ? rhs
+              : rhs.namedChildren.find((c): c is Node => c !== null && c.type === "call_expression");
+          if (!callNode) continue;
+
+          const fn = callNode.childForFieldName("function");
+          const argsNode = callNode.childForFieldName("arguments");
+          if (!fn || fn.type !== "selector_expression") continue;
+
+          const operand = fn.childForFieldName("operand")?.text ?? "";
+          const field = fn.childForFieldName("field")?.text ?? "";
+
+          if (operand === "gin" && (field === "Default" || field === "New")) {
+            ginGroups.set(varName, { prefix: "", middlewares: [], guards: [] });
+          } else if (field === "Group" && ginGroups.has(operand) && argsNode) {
+            const parentGrp = ginGroups.get(operand)!;
+            const args = argsNode.namedChildren.filter((c): c is Node => c !== null);
+            const seg = args[0] ? (unquoteAstString(args[0]) ?? "") : "";
+            const mws = args.slice(1).map((a) => extractMiddlewareLabel(a));
+            const grds = mws.filter((m) => isGuardName(m));
+            ginGroups.set(varName, {
+              prefix: joinRoutePath(parentGrp.prefix, seg),
+              middlewares: [...parentGrp.middlewares, ...mws],
+              guards: [...parentGrp.guards, ...grds],
+            });
+          }
+        }
+
+        // Inspect all Go call expressions for `Use`, Gin routes, and `net/http` HandleFunc/Handle
+        for (const call of root.descendantsOfType("call_expression")) {
+          if (!call) continue;
+          const fn = call.childForFieldName("function");
+          const argsNode = call.childForFieldName("arguments");
+          if (!fn || fn.type !== "selector_expression" || !argsNode) continue;
+
+          const operand = fn.childForFieldName("operand")?.text ?? "";
+          const field = fn.childForFieldName("field")?.text ?? "";
+          const args = argsNode.namedChildren.filter((c): c is Node => c !== null);
+
+          // Gin `.Use(...)`
+          if (field === "Use" && ginGroups.has(operand)) {
+            const grp = ginGroups.get(operand)!;
+            for (const a of args) {
+              const label = extractMiddlewareLabel(a);
+              grp.middlewares.push(label);
+              if (isGuardName(label)) grp.guards.push(label);
+            }
+            continue;
+          }
+
+          // Gin route registration: `v1.GET("/users", mw, handler)`
+          const ginMethod = field.toLowerCase();
+          if (ginGroups.has(operand) && HTTP_METHODS.has(ginMethod) && args.length >= 2) {
+            const grp = ginGroups.get(operand)!;
+            const seg = unquoteAstString(args[0]!);
+            if (seg === null) continue;
+            const fullPath = joinRoutePath(grp.prefix, seg);
+            const routeMws = args.slice(1, -1).map((a) => extractMiddlewareLabel(a));
+            const handlerArg = args[args.length - 1]!;
+            const handlerId = resolveHandlerSymbolId(pf.path, handlerArg, "go");
+            const method = ginMethod === "any" ? "ANY" : ginMethod.toUpperCase();
+            const allMws = [...grp.middlewares, ...routeMws];
+            const allGuards = sortUtf8([
+              ...grp.guards,
+              ...routeMws.filter((m) => isGuardName(m)),
+            ]);
+
+            entryPoints.push({
+              route_id: `${method} ${fullPath}::${handlerId}`,
+              framework: "go_gin",
+              method,
+              path: fullPath,
+              file_path: pf.path,
+              handler_symbol_id: handlerId,
+              start_line: call.startPosition.row + 1,
+              middlewares: allMws,
+              guards: allGuards,
+              validators: [],
+              body_mode: "none",
+            });
+            continue;
+          }
+
+          // `net/http`: `http.HandleFunc("/health", handler)` / `mux.HandleFunc("POST /orders", handler)` / `http.Handle(...)`
+          if ((field === "HandleFunc" || field === "Handle") && args.length >= 2) {
+            const patternRaw = unquoteAstString(args[0]!);
+            if (patternRaw === null) continue;
+
+            // Support Go 1.22 ServeMux `"METHOD /path"` pattern
+            let method = "ANY";
+            let routePath = patternRaw;
+            const spaceIdx = patternRaw.indexOf(" ");
+            if (spaceIdx > 0) {
+              const maybeMethod = patternRaw.slice(0, spaceIdx).trim().toUpperCase();
+              const restPath = patternRaw.slice(spaceIdx + 1).trim();
+              if (HTTP_METHODS.has(maybeMethod.toLowerCase())) {
+                method = maybeMethod;
+                routePath = restPath;
+              }
+            }
+            const fullPath = joinRoutePath("", routePath);
+            const unwrapped = unwrapGuardWrappers(args[1]!, new Set());
+            const handlerId = resolveHandlerSymbolId(pf.path, unwrapped.innerNode, "go");
+
+            entryPoints.push({
+              route_id: `${method} ${fullPath}::${handlerId}`,
+              framework: "go_net_http",
+              method,
+              path: fullPath,
+              file_path: pf.path,
+              handler_symbol_id: handlerId,
+              start_line: call.startPosition.row + 1,
+              middlewares: [...unwrapped.guards],
+              guards: sortUtf8(unwrapped.guards),
+              validators: [],
+              body_mode: "none",
+            });
+          }
+        }
+      }
+    });
+  }
+
+  // Pass 2: Resolve cross-file Express/Fastify mount chains
+  const mountedJsRouters = new Set<JsRouterInfo>();
+
+  function resolveMountedJsRouter(
+    parentFile: string,
+    targetVarName: string,
+  ): JsRouterInfo | null {
+    const localHit = jsRoutersByFileVar.get(`${parentFile}::${targetVarName}`);
+    if (localHit) return localHit;
+
+    const alias = aliasesByFile.get(parentFile)?.get(targetVarName);
+    if (!alias) return null;
+
+    const directHit = jsRoutersByKey.get(`${alias.dst_path}::${alias.imported_name}`);
+    if (directHit) return directHit;
+
+    // Fallback: single router exported from dst_path
+    const dstRouters = allJsRouters.filter((r) => r.filePath === alias.dst_path);
+    if (dstRouters.length === 1) return dstRouters[0]!;
+    return null;
+  }
+
+  for (const router of allJsRouters) {
+    for (const m of router.mounts) {
+      const child = resolveMountedJsRouter(router.filePath, m.targetVarName);
+      if (child) mountedJsRouters.add(child);
+    }
+  }
+
+  function emitJsRouterTree(
+    router: JsRouterInfo,
+    accumPrefix: string,
+    accumMws: ReadonlyArray<{
+      label: string;
+      isGuard: boolean;
+      bodyMode: HttpBodyMode | null;
+      validators: string[];
+    }>,
+    visited: Set<JsRouterInfo>,
+  ): void {
+    if (visited.has(router)) return;
+    const nextVisited = new Set(visited);
+    nextVisited.add(router);
+
+    const combinedMws = [...accumMws, ...router.middlewares];
+
+    for (const rt of router.routes) {
+      const fullPath = joinRoutePath(accumPrefix, rt.path);
+      const routeAllMws = [...combinedMws, ...rt.middlewares];
+      const handlerId = rt.handlerSymbolId;
+
+      let bodyMode: HttpBodyMode = "none";
+      for (const mw of routeAllMws) {
+        if (mw.bodyMode) bodyMode = mw.bodyMode;
+      }
+
+      const guards = new Set<string>(rt.handlerGuards);
+      const validators = new Set<string>(rt.handlerValidators);
+      for (const mw of routeAllMws) {
+        if (mw.isGuard) guards.add(mw.label);
+        for (const v of mw.validators) validators.add(v);
+      }
+
+      entryPoints.push({
+        route_id: `${rt.method} ${fullPath}::${handlerId}`,
+        framework: router.framework,
+        method: rt.method,
+        path: fullPath,
+        file_path: router.filePath,
+        handler_symbol_id: handlerId,
+        start_line: rt.startLine,
+        middlewares: routeAllMws.map((m) => m.label),
+        guards: sortUtf8([...guards]),
+        validators: sortUtf8([...validators]),
+        body_mode: bodyMode,
+      });
+    }
+
+    for (const mount of router.mounts) {
+      const child = resolveMountedJsRouter(router.filePath, mount.targetVarName);
+      if (!child) continue;
+      emitJsRouterTree(
+        child,
+        joinRoutePath(accumPrefix, mount.prefix),
+        [...combinedMws, ...mount.middlewares],
+        nextVisited,
+      );
+    }
+  }
+
+  for (const router of allJsRouters) {
+    if (!mountedJsRouters.has(router)) {
+      emitJsRouterTree(router, "", [], new Set());
+    }
+  }
+
+  // Pass 3: Resolve cross-file FastAPI / Flask router mounts (`include_router` / `register_blueprint`)
+  const mountedPyRouters = new Set<PyRouterInfo>();
+
+  function resolveMountedPyRouter(
+    parentFile: string,
+    targetExpr: string,
+  ): PyRouterInfo | null {
+    const localHit = pyRoutersByFileVar.get(`${parentFile}::${targetExpr}`);
+    if (localHit) return localHit;
+
+    // Handle `users_router` or `users.router`
+    const dotIdx = targetExpr.indexOf(".");
+    if (dotIdx > 0) {
+      const modAlias = targetExpr.slice(0, dotIdx);
+      const attrName = targetExpr.slice(dotIdx + 1);
+      const alias = aliasesByFile.get(parentFile)?.get(modAlias);
+      if (alias) {
+        return pyRoutersByFileVar.get(`${alias.dst_path}::${attrName}`) ?? null;
+      }
+    } else {
+      const alias = aliasesByFile.get(parentFile)?.get(targetExpr);
+      if (alias) {
+        return (
+          pyRoutersByFileVar.get(`${alias.dst_path}::${alias.imported_name}`) ??
+          allPyRouters.find((r) => r.filePath === alias.dst_path) ??
+          null
+        );
+      }
+    }
+    return null;
+  }
+
+  for (const r of allPyRouters) {
+    for (const m of r.mounts) {
+      const child = resolveMountedPyRouter(r.filePath, m.targetExpr);
+      if (child) mountedPyRouters.add(child);
+    }
+  }
+
+  function emitPyRouterTree(
+    router: PyRouterInfo,
+    accumPrefix: string,
+    accumGuards: readonly string[],
+    visited: Set<PyRouterInfo>,
+  ): void {
+    if (visited.has(router)) return;
+    const nextVisited = new Set(visited);
+    nextVisited.add(router);
+
+    const curPrefix = joinRoutePath(accumPrefix, router.prefix);
+    const curGuards = [...accumGuards, ...router.guards];
+
+    for (const rt of router.routes) {
+      const fullPath = joinRoutePath(curPrefix, rt.path);
+      entryPoints.push({
+        route_id: `${rt.method} ${fullPath}::${rt.handlerSymbolId}`,
+        framework: router.framework,
+        method: rt.method,
+        path: fullPath,
+        file_path: router.filePath,
+        handler_symbol_id: rt.handlerSymbolId,
+        start_line: rt.startLine,
+        middlewares: [],
+        guards: sortUtf8([...curGuards, ...rt.guards]),
+        validators: sortUtf8(rt.validators),
+        body_mode: rt.method === "GET" || rt.method === "HEAD" ? "none" : "json",
+      });
+    }
+
+    for (const m of router.mounts) {
+      const child = resolveMountedPyRouter(router.filePath, m.targetExpr);
+      if (!child) continue;
+      emitPyRouterTree(
+        child,
+        joinRoutePath(curPrefix, m.prefix),
+        [...curGuards, ...m.guards],
+        nextVisited,
+      );
+    }
+  }
+
+  for (const r of allPyRouters) {
+    if (!mountedPyRouters.has(r)) {
+      emitPyRouterTree(r, "", [], new Set());
+    }
+  }
+
+  // Pass 4: Emit Django urlpatterns routes with resolved view symbols & guards
+  for (const dj of djangoPendingUrls) {
+    let handlerId = `${dj.filePath}::${dj.handlerExpr}`;
+    const cleanExpr = dj.handlerExpr.endsWith(".as_view()")
+      ? dj.handlerExpr.slice(0, -".as_view()".length)
+      : dj.handlerExpr;
+
+    const dotIdx = cleanExpr.indexOf(".");
+    if (dotIdx > 0) {
+      const modAlias = cleanExpr.slice(0, dotIdx);
+      const viewName = cleanExpr.slice(dotIdx + 1);
+      const alias = aliasesByFile.get(dj.filePath)?.get(modAlias);
+      if (alias) {
+        const dstPf = parsedByPath.get(alias.dst_path);
+        const targetSym = dstPf?.symbols.find((s) => s.name === viewName);
+        handlerId = targetSym ? targetSym.symbol_id : `${alias.dst_path}::${viewName}`;
+      }
+    } else {
+      const alias = aliasesByFile.get(dj.filePath)?.get(cleanExpr);
+      if (alias) {
+        const dstPf = parsedByPath.get(alias.dst_path);
+        const targetSym = dstPf?.symbols.find(
+          (s) => s.name === alias.imported_name || s.name === cleanExpr,
+        );
+        handlerId = targetSym
+          ? targetSym.symbol_id
+          : `${alias.dst_path}::${alias.imported_name}`;
+      } else {
+        const localPf = parsedByPath.get(dj.filePath);
+        const localSym = localPf?.symbols.find((s) => s.name === cleanExpr);
+        if (localSym) handlerId = localSym.symbol_id;
+      }
+    }
+
+    const fullPath = joinRoutePath(dj.prefix, dj.routePath);
+    entryPoints.push({
+      route_id: `ANY ${fullPath}::${handlerId}`,
+      framework: "django",
+      method: "ANY",
+      path: fullPath,
+      file_path: dj.filePath,
+      handler_symbol_id: handlerId,
+      start_line: dj.startLine,
+      middlewares: [],
+      guards: pySymbolGuards.get(handlerId) ?? [],
+      validators: pySymbolValidators.get(handlerId) ?? [],
+      body_mode: "none",
+    });
+  }
+
+  // Pass 5: Enrich every entry point's guards[] from direct & transitive call-graph
+  // auth checks (cycle-safe `visited: Set<string>` over `graph.call_graph` + `call_sites`)
+  const outgoingCalls = new Map<string, string[]>();
+  for (const edge of graph.call_graph) {
+    let list = outgoingCalls.get(edge.caller_symbol_id);
+    if (!list) {
+      list = [];
+      outgoingCalls.set(edge.caller_symbol_id, list);
+    }
+    list.push(edge.callee_symbol_id);
+  }
+
+  const callSitesByEnclosing = new Map<string, string[]>();
+  for (const pf of graph.parsed_files) {
+    for (const cs of pf.call_sites) {
+      if (!cs.enclosing_symbol_id) continue;
+      let list = callSitesByEnclosing.get(cs.enclosing_symbol_id);
+      if (!list) {
+        list = [];
+        callSitesByEnclosing.set(cs.enclosing_symbol_id, list);
+      }
+      list.push(cs.callee);
+    }
+  }
+
+  for (const ep of entryPoints) {
+    const guardSet = new Set<string>(ep.guards);
+    const visited = new Set<string>();
+    const stack: string[] = [ep.handler_symbol_id];
+
+    while (stack.length > 0) {
+      const symId = stack.pop()!;
+      if (visited.has(symId)) continue;
+      visited.add(symId);
+
+      // Check reached helper symbol name itself (e.g. `src/lib/auth.ts::getAuthenticatedUser`)
+      const sepIdx = symId.indexOf("::");
+      if (sepIdx >= 0) {
+        const qual = symId.slice(sepIdx + 2);
+        const symShort = qual.split(".").pop() ?? qual;
+        if (COMMON_AUTH_HELPER_NAMES.has(symShort)) {
+          guardSet.add(symShort);
+        }
+      }
+
+      // Check direct call sites inside this symbol (e.g. `supabase.auth.getUser()`, `getServerSession()`)
+      const callees = callSitesByEnclosing.get(symId);
+      if (callees) {
+        for (const callee of callees) {
+          const matched = matchInHandlerAuthGuard(callee);
+          if (matched) {
+            guardSet.add(matched);
+          }
+        }
+      }
+
+      const nextSyms = outgoingCalls.get(symId);
+      if (nextSyms) {
+        for (const next of nextSyms) {
+          if (!visited.has(next)) {
+            stack.push(next);
+          }
+        }
+      }
+    }
+
+    ep.guards = sortUtf8([...guardSet]);
+  }
+
+  // Deduplicate and sort deterministically by UTF-8 byte order
+  const dedupedRoutes = new Map<string, RouteEntryPoint>();
+  for (const ep of entryPoints) {
+    if (!dedupedRoutes.has(ep.route_id)) {
+      dedupedRoutes.set(ep.route_id, ep);
+    }
+  }
+
+  const sortedRoutes = [...dedupedRoutes.values()].sort((a, b) =>
+    utf8Compare(a.route_id, b.route_id),
+  );
+  nextMiddlewares.sort(
+    (a, b) =>
+      utf8Compare(a.file_path, b.file_path) || utf8Compare(a.kind, b.kind),
+  );
+
+  return {
+    entry_points: sortedRoutes,
+    next_middlewares: nextMiddlewares,
+  };
+}
+
+function parseExpressMiddlewareArg(
+  arg: Node,
+  validatorVars: ReadonlySet<string>,
+): {
+  label: string;
+  isGuard: boolean;
+  bodyMode: HttpBodyMode | null;
+  validators: string[];
+} {
+  const label = extractMiddlewareLabel(arg);
+  const bodyMode = detectBodyModeFromExpr(arg);
+  const isGuard = isGuardName(label);
+  const validators: string[] = [];
+
+  if (arg.type === "call_expression") {
+    const fnName = arg.childForFieldName("function")?.text ?? "";
+    const callArgs = arg.childForFieldName("arguments");
+    if (fnName.toLowerCase().includes("validate") && callArgs) {
+      for (const ca of callArgs.namedChildren) {
+        if (!ca) continue;
+        if (ca.type === "identifier" && validatorVars.has(ca.text)) {
+          validators.push(`${fnName}(${ca.text})`);
+        } else if (ca.text.startsWith("z.") || ca.text.startsWith("Joi.") || ca.text.startsWith("v.")) {
+          validators.push(`${fnName}(inline)`);
+        }
+      }
+    }
+  }
+
+  return { label, isGuard, bodyMode, validators };
+}
+
+function findLocalFunctionDecl(rootNode: Node, fnName: string): Node | null {
+  for (const fn of rootNode.descendantsOfType([
+    "function_declaration",
+    "generator_function_declaration",
+  ])) {
+    if (fn && fn.childForFieldName("name")?.text === fnName) {
+      return fn;
+    }
+  }
+  for (const vd of rootNode.descendantsOfType("variable_declarator")) {
+    if (!vd) continue;
+    if (vd.childForFieldName("name")?.text === fnName) {
+      const val = vd.childForFieldName("value");
+      if (
+        val &&
+        (val.type === "arrow_function" ||
+          val.type === "function_expression" ||
+          val.type === "generator_function")
+      ) {
+        return val;
+      }
+    }
+  }
+  return null;
+}
+
+function extractPythonKwargString(argsNode: Node | null, kwName: string): string | null {
+  if (!argsNode) return null;
+  for (const arg of argsNode.namedChildren) {
+    if (!arg || arg.type !== "keyword_argument") continue;
+    if (arg.childForFieldName("name")?.text === kwName) {
+      const val = arg.childForFieldName("value");
+      return val ? unquoteAstString(val) : null;
+    }
+  }
+  return null;
+}
+
+function extractPythonMethodsKwarg(argsNode: Node | null): string[] {
+  if (!argsNode) return [];
+  const methods: string[] = [];
+  for (const arg of argsNode.namedChildren) {
+    if (!arg || arg.type !== "keyword_argument") continue;
+    if (arg.childForFieldName("name")?.text !== "methods") continue;
+    const val = arg.childForFieldName("value");
+    if (!val) continue;
+    for (const elem of val.namedChildren) {
+      if (!elem) continue;
+      const s = unquoteAstString(elem);
+      if (s) methods.push(s.toUpperCase());
+    }
+  }
+  return methods;
+}
+
+function extractPythonDependenciesKwarg(argsNode: Node | null): string[] {
+  if (!argsNode) return [];
+  const guards: string[] = [];
+  for (const arg of argsNode.namedChildren) {
+    if (!arg || arg.type !== "keyword_argument") continue;
+    if (arg.childForFieldName("name")?.text !== "dependencies") continue;
+    const val = arg.childForFieldName("value");
+    if (!val) continue;
+    for (const call of val.descendantsOfType("call")) {
+      if (!call) continue;
+      const fn = call.childForFieldName("function")?.text;
+      if (fn === "Depends" || fn === "Security") {
+        const subArgs = call.childForFieldName("arguments");
+        const first = subArgs?.namedChildren.find((c): c is Node => c !== null);
+        guards.push(first ? `${fn}(${first.text})` : fn);
+      }
+    }
+  }
+  return sortUtf8([...new Set(guards)]);
+}
+
+function collectDjangoUrlPatterns(
+  filePath: string,
+  prefix: string,
+  listNode: Node,
+  out: Array<{
+    filePath: string;
+    prefix: string;
+    routePath: string;
+    handlerExpr: string;
+    startLine: number;
+  }>,
+): void {
+  for (const call of listNode.descendantsOfType("call")) {
+    if (!call) continue;
+    const fnName = call.childForFieldName("function")?.text ?? "";
+    const shortFn = fnName.split(".").pop() ?? fnName;
+    if (shortFn !== "path" && shortFn !== "re_path") continue;
+
+    const argsNode = call.childForFieldName("arguments");
+    if (!argsNode) continue;
+    const posArgs = argsNode.namedChildren.filter(
+      (c): c is Node => c !== null && c.type !== "keyword_argument",
+    );
+    if (posArgs.length < 2) continue;
+
+    const rawRoute = unquoteAstString(posArgs[0]!);
+    if (rawRoute === null) continue;
+    const viewArg = posArgs[1]!;
+
+    // Skip `include(...)` calls as handlers (they delegate to sub-urls)
+    if (viewArg.type === "call") {
+      const innerFn = viewArg.childForFieldName("function")?.text ?? "";
+      if (innerFn === "include" || innerFn.endsWith(".include")) {
+        continue;
+      }
+    }
+
+    out.push({
+      filePath: toPosix(filePath),
+      prefix,
+      routePath: rawRoute,
+      handlerExpr: viewArg.text,
+      startLine: call.startPosition.row + 1,
+    });
+  }
+}

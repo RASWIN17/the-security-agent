@@ -1,0 +1,11 @@
+﻿node_modules/
+dist/
+.secplan/
+.env
+.env.*
+!.env.example
+*.db
+*.db-wal
+*.db-shm
+*.tmp
+.DS_Store

@@ -1,0 +1,1363 @@
+import fs from "node:fs";
+import path from "node:path";
+import { ResolverFactory } from "oxc-resolver";
+import {
+  openMapCache,
+  type FileEdgeRow,
+  type ImportAliasRow,
+  type MapCache,
+  type UnresolvedImportRow,
+} from "./cache.js";
+import {
+  extractFileSymbols,
+  type ExtractedImport,
+  type FileParseResult,
+} from "./extractors/symbols.js";
+import {
+  createWorkspaceJail,
+  JailEscapeError,
+  type WorkspaceJail,
+} from "./jail.js";
+import {
+  CodeParser,
+  createCodeParser,
+  detectLanguage,
+  type SupportedLanguage,
+} from "./parser.js";
+import { normalizeLF, sortUtf8, toPosix, utf8Compare } from "./utils/determinism.js";
+import {
+  walkWorkspace,
+  type SkippedFile,
+  type WalkedFile,
+} from "./walker.js";
+
+export interface OpaqueEdge {
+  src_path: string;
+  kind: "dynamic_import" | "dynamic_require";
+  specifier: string | null;
+  raw_expression: string;
+  resolved_target: string | null;
+  start_line: number;
+  start_col: number;
+}
+
+export interface CallEdge {
+  caller_symbol_id: string;
+  callee_symbol_id: string;
+  src_path: string;
+  dst_path: string;
+  call_expression: string;
+  start_line: number;
+  start_col: number;
+}
+
+export interface ResolvedExportTarget {
+  symbol_id: string;
+  file_path: string;
+  local_name: string;
+}
+
+export interface BarrelExportEntry {
+  target?: ResolvedExportTarget;
+  namespace_file?: string;
+}
+
+export type ModuleResolutionResult =
+  | { status: "resolved"; dstPaths: string[]; aliasTarget: string; resolvedAsModule?: boolean }
+  | { status: "external"; reason: "builtin" | "stdlib" | "package" }
+  | { status: "unresolved" };
+
+export interface WorkspaceGraphStats {
+  total_walked_files: number;
+  total_code_files: number;
+  parsed_files_count: number;
+  cached_files_count: number;
+  cache_was_wiped: boolean;
+}
+
+export interface WorkspaceGraph {
+  rootReal: string;
+  resolver_config_hash: string;
+  files: WalkedFile[];
+  skipped_files: SkippedFile[];
+  parsed_files: FileParseResult[];
+  file_edges: FileEdgeRow[];
+  unresolved_imports: UnresolvedImportRow[];
+  import_aliases: ImportAliasRow[];
+  opaque_edges: OpaqueEdge[];
+  call_graph: CallEdge[];
+  stats: WorkspaceGraphStats;
+}
+
+export interface BuildWorkspaceGraphOptions {
+  codeParser?: CodeParser;
+  engineFingerprint?: string;
+  queriesDir?: string;
+}
+
+const PYTHON_STDLIB_MODULES = new Set([
+  "abc", "argparse", "array", "ast", "asyncio", "base64", "bisect", "builtins",
+  "calendar", "cmath", "codecs", "collections", "colorsys", "concurrent",
+  "configparser", "contextlib", "contextvars", "copy", "csv", "ctypes",
+  "dataclasses", "datetime", "decimal", "difflib", "dis", "email", "enum",
+  "errno", "faulthandler", "fcntl", "filecmp", "fileinput", "fnmatch",
+  "fractions", "ftplib", "functools", "gc", "getopt", "getpass", "gettext",
+  "glob", "graphlib", "gzip", "hashlib", "heapq", "hmac", "html", "http",
+  "imaplib", "importlib", "inspect", "io", "ipaddress", "itertools", "json",
+  "keyword", "linecache", "locale", "logging", "lzma", "marshal", "math",
+  "mimetypes", "mmap", "multiprocessing", "netrc", "numbers", "operator", "os",
+  "pathlib", "pdb", "pickle", "pkgutil", "platform", "plistlib", "poplib",
+  "posixpath", "pprint", "profile", "pstats", "queue", "quopri", "random", "re",
+  "readline", "reprlib", "resource", "rlcompleter", "runpy", "sched", "secrets",
+  "select", "selectors", "shelve", "shlex", "shutil", "signal", "site",
+  "smtplib", "socket", "socketserver", "sqlite3", "ssl", "stat", "statistics",
+  "string", "struct", "subprocess", "sys", "sysconfig", "syslog", "tarfile",
+  "tempfile", "termios", "test", "textwrap", "threading", "time", "timeit",
+  "tkinter", "token", "tokenize", "tomllib", "trace", "traceback", "tracemalloc",
+  "tty", "turtle", "types", "typing", "unicodedata", "unittest", "urllib",
+  "uuid", "venv", "warnings", "wave", "weakref", "webbrowser", "winreg",
+  "winsound", "wsgiref", "xml", "xmlrpc", "zipapp", "zipfile", "zipimport",
+  "zlib", "zoneinfo", "__future__",
+]);
+
+interface GoModuleInfo {
+  modulePath: string;
+  dirPosix: string;
+  replaces: Map<string, string>; // oldModulePath -> target dirPosix inside root
+}
+
+function joinPosix(dir: string, rel: string): string {
+  if (!dir || dir === ".") return rel;
+  if (!rel || rel === ".") return dir;
+  return `${dir}/${rel}`;
+}
+
+function dirnamePosix(p: string): string {
+  const dir = path.posix.dirname(p);
+  return dir === "." ? "" : dir;
+}
+
+function parseGoModFile(
+  goModRelPosix: string,
+  content: string,
+  rootReal: string,
+): GoModuleInfo | null {
+  const dirPosix = dirnamePosix(goModRelPosix);
+  const lines = normalizeLF(content).split("\n");
+  let modulePath: string | null = null;
+  const replaces = new Map<string, string>();
+  let inReplaceBlock = false;
+
+  for (const rawLine of lines) {
+    const commentIdx = rawLine.indexOf("//");
+    const line = (commentIdx >= 0 ? rawLine.slice(0, commentIdx) : rawLine).trim();
+    if (!line) continue;
+
+    if (line.startsWith("module ")) {
+      const rest = line.slice("module ".length).trim();
+      modulePath = rest.replace(/^"|"$/g, "");
+      continue;
+    }
+
+    if (line === "replace (" || line.startsWith("replace (")) {
+      inReplaceBlock = true;
+      continue;
+    }
+    if (inReplaceBlock && line === ")") {
+      inReplaceBlock = false;
+      continue;
+    }
+
+    const replaceBody = inReplaceBlock
+      ? line
+      : line.startsWith("replace ")
+        ? line.slice("replace ".length).trim()
+        : null;
+
+    if (replaceBody) {
+      const arrowIdx = replaceBody.indexOf("=>");
+      if (arrowIdx > 0) {
+        const lhs = replaceBody.slice(0, arrowIdx).trim().split(/\s+/)[0];
+        const rhs = replaceBody.slice(arrowIdx + 2).trim().split(/\s+/)[0];
+        if (lhs && rhs && (rhs.startsWith("./") || rhs.startsWith("../"))) {
+          const baseAbs = path.resolve(rootReal, dirPosix);
+          const targetAbs = path.resolve(baseAbs, rhs);
+          const relFromRoot = toPosix(path.relative(rootReal, targetAbs));
+          if (!relFromRoot.startsWith("..") && !path.isAbsolute(relFromRoot)) {
+            replaces.set(lhs, relFromRoot === "." ? "" : relFromRoot);
+          }
+        }
+      }
+    }
+  }
+
+  if (!modulePath) return null;
+  return { modulePath, dirPosix, replaces };
+}
+
+/**
+ * Multi-language module resolver:
+ * - JS/TS/TSX via `oxc-resolver` with nearest in-jail `tsconfig.json`/`jsconfig.json`
+ * - Python native relative and search-root package resolution
+ * - Go native `go.mod` module & package-directory resolution
+ */
+export class WorkspaceResolver {
+  private readonly jail: WorkspaceJail;
+  private readonly workspaceFileSet: Set<string>;
+  private readonly nearestTsconfigCache = new Map<string, string | null>();
+  private readonly oxcResolvers = new Map<string, ResolverFactory>();
+  private readonly pythonSearchRoots: string[];
+  private readonly goModules: GoModuleInfo[];
+  private readonly goFilesByDir = new Map<string, string[]>();
+
+  constructor(jail: WorkspaceJail, walkedFiles: readonly WalkedFile[]) {
+    this.jail = jail;
+    this.workspaceFileSet = new Set(walkedFiles.map((f) => f.path));
+
+    // Discover Python search roots (repo root, `src`, plus any `pyproject.toml` dirs and their `src/`)
+    const pyRoots = new Set<string>(["", "src"]);
+    const goMods: GoModuleInfo[] = [];
+
+    for (const f of walkedFiles) {
+      const base = path.posix.basename(f.path);
+      if (base === "pyproject.toml") {
+        const dir = dirnamePosix(f.path);
+        pyRoots.add(dir);
+        pyRoots.add(joinPosix(dir, "src"));
+      } else if (base === "go.mod") {
+        try {
+          const text = fs.readFileSync(f.absPath, "utf8");
+          const mod = parseGoModFile(f.path, text, jail.rootReal);
+          if (mod) {
+            goMods.push(mod);
+          }
+        } catch {
+          // ignore unreadable go.mod
+        }
+      } else if (f.path.endsWith(".go") && !f.path.endsWith("_test.go")) {
+        const dir = dirnamePosix(f.path);
+        let list = this.goFilesByDir.get(dir);
+        if (!list) {
+          list = [];
+          this.goFilesByDir.set(dir, list);
+        }
+        list.push(f.path);
+      }
+    }
+
+    for (const [dir, list] of this.goFilesByDir.entries()) {
+      this.goFilesByDir.set(dir, sortUtf8(list));
+    }
+
+    this.pythonSearchRoots = sortUtf8([...pyRoots]);
+    // Longest modulePath first for monorepo nested go.mod precedence
+    this.goModules = goMods.sort(
+      (a, b) =>
+        b.modulePath.length - a.modulePath.length ||
+        utf8Compare(a.dirPosix, b.dirPosix),
+    );
+  }
+
+  /**
+   * Finds the nearest `tsconfig.json` (or `jsconfig.json`) walking upward from
+   * `dirAbs`, strictly bounded at `jail.rootReal`.
+   */
+  public findNearestTsconfig(dirAbs: string): string | null {
+    const normDir = path.resolve(dirAbs);
+    if (this.nearestTsconfigCache.has(normDir)) {
+      return this.nearestTsconfigCache.get(normDir) ?? null;
+    }
+
+    const rootNorm =
+      process.platform === "win32"
+        ? this.jail.rootReal.toLowerCase()
+        : this.jail.rootReal;
+
+    const visitedDirs: string[] = [];
+    let current = normDir;
+    let found: string | null = null;
+
+    for (;;) {
+      const curCmp =
+        process.platform === "win32" ? current.toLowerCase() : current;
+      const rootPrefix = rootNorm.endsWith(path.sep)
+        ? rootNorm
+        : rootNorm + path.sep;
+      if (curCmp !== rootNorm && !curCmp.startsWith(rootPrefix)) {
+        break;
+      }
+
+      if (this.nearestTsconfigCache.has(current)) {
+        found = this.nearestTsconfigCache.get(current) ?? null;
+        break;
+      }
+
+      visitedDirs.push(current);
+
+      const tsconfigCandidate = path.join(current, "tsconfig.json");
+      if (fs.existsSync(tsconfigCandidate)) {
+        try {
+          found = this.jail.assertExistingInsideJail(tsconfigCandidate);
+          break;
+        } catch {
+          // Outside jail symlink — ignore
+        }
+      }
+
+      const jsconfigCandidate = path.join(current, "jsconfig.json");
+      if (fs.existsSync(jsconfigCandidate)) {
+        try {
+          found = this.jail.assertExistingInsideJail(jsconfigCandidate);
+          break;
+        } catch {
+          // Outside jail symlink — ignore
+        }
+      }
+
+      if (curCmp === rootNorm) {
+        break;
+      }
+      const parent = path.dirname(current);
+      if (parent === current) {
+        break;
+      }
+      current = parent;
+    }
+
+    for (const d of visitedDirs) {
+      this.nearestTsconfigCache.set(d, found);
+    }
+    return found;
+  }
+
+  private getOxcResolver(tsconfigPath: string | null): ResolverFactory {
+    const key = tsconfigPath ?? "__NO_TSCONFIG__";
+    let factory = this.oxcResolvers.get(key);
+    if (!factory) {
+      factory = new ResolverFactory({
+        ...(tsconfigPath
+          ? { tsconfig: { configFile: tsconfigPath, references: "auto" } }
+          : {}),
+        extensions: [
+          ".ts",
+          ".tsx",
+          ".mts",
+          ".cts",
+          ".js",
+          ".jsx",
+          ".mjs",
+          ".cjs",
+          ".json",
+        ],
+        extensionAlias: {
+          ".js": [".ts", ".tsx", ".js", ".jsx"],
+          ".jsx": [".tsx", ".jsx"],
+          ".mjs": [".mts", ".mjs"],
+          ".cjs": [".cts", ".cjs"],
+        },
+        conditionNames: ["types", "import", "require", "node", "default"],
+        mainFields: ["types", "module", "main"],
+        exportsFields: [["exports"]],
+        importsFields: [["imports"]],
+        builtinModules: true,
+        nodePath: false,
+        symlinks: true,
+      });
+      this.oxcResolvers.set(key, factory);
+    }
+    return factory;
+  }
+
+  public resolveImport(
+    srcRelPosix: string,
+    language: SupportedLanguage,
+    imp: ExtractedImport,
+  ): ModuleResolutionResult {
+    if (!imp.specifier) {
+      return { status: "unresolved" };
+    }
+
+    if (
+      language === "typescript" ||
+      language === "tsx" ||
+      language === "javascript"
+    ) {
+      return this.resolveJsTs(srcRelPosix, imp.specifier);
+    }
+    if (language === "python") {
+      return this.resolvePython(srcRelPosix, imp.specifier, imp.imported_name);
+    }
+    if (language === "go") {
+      return this.resolveGo(srcRelPosix, imp.specifier);
+    }
+    return { status: "unresolved" };
+  }
+
+  private resolveJsTs(srcRelPosix: string, specifier: string): ModuleResolutionResult {
+    const absFile = path.resolve(this.jail.rootReal, srcRelPosix);
+    const absDir = path.dirname(absFile);
+    const nearestTsconfig = this.findNearestTsconfig(absDir);
+    const resolver = this.getOxcResolver(nearestTsconfig);
+    const result = resolver.sync(absDir, specifier);
+
+    if (result.builtin) {
+      return { status: "external", reason: "builtin" };
+    }
+
+    if (result.path) {
+      let resolvedInside: string;
+      try {
+        resolvedInside = this.jail.assertExistingInsideJail(result.path);
+      } catch (err) {
+        if (err instanceof JailEscapeError) {
+          return { status: "unresolved" };
+        }
+        throw err;
+      }
+
+      const relPosix = toPosix(path.relative(this.jail.rootReal, resolvedInside));
+      if (relPosix.split("/").includes("node_modules")) {
+        return { status: "external", reason: "package" };
+      }
+
+      return { status: "resolved", dstPaths: [relPosix], aliasTarget: relPosix };
+    }
+
+    return { status: "unresolved" };
+  }
+
+  private resolvePythonCandidate(basePosix: string): string | null {
+    const cleanBase = basePosix.replace(/^\/+|\/+$/g, "");
+    const candidates = cleanBase
+      ? [
+          `${cleanBase}.py`,
+          `${cleanBase}.pyi`,
+          `${cleanBase}/__init__.py`,
+          `${cleanBase}/__init__.pyi`,
+        ]
+      : ["__init__.py", "__init__.pyi"];
+
+    for (const candidate of candidates) {
+      if (this.workspaceFileSet.has(candidate)) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  private resolvePython(
+    srcRelPosix: string,
+    specifier: string,
+    importedName: string | null,
+  ): ModuleResolutionResult {
+    // Relative import: `.`, `..`, `.foo`, `..bar.baz`
+    if (specifier.startsWith(".")) {
+      let dots = 0;
+      while (dots < specifier.length && specifier[dots] === ".") {
+        dots++;
+      }
+      const remainder = specifier.slice(dots);
+      const srcDir = dirnamePosix(srcRelPosix);
+      const parts = srcDir ? srcDir.split("/") : [];
+      const levelsUp = dots - 1;
+      if (levelsUp > parts.length) {
+        return { status: "unresolved" };
+      }
+      const baseDir = parts.slice(0, parts.length - levelsUp).join("/");
+      const modRelPath = remainder ? remainder.split(".").join("/") : "";
+      const targetBase = joinPosix(baseDir, modRelPath);
+
+      // Handle `from . import submod` or `from .pkg import submod`
+      if (importedName && importedName !== "*") {
+        const submodHit = this.resolvePythonCandidate(
+          joinPosix(targetBase, importedName),
+        );
+        if (submodHit) {
+          return {
+            status: "resolved",
+            dstPaths: [submodHit],
+            aliasTarget: submodHit,
+            resolvedAsModule: true,
+          };
+        }
+      }
+
+      const directHit = this.resolvePythonCandidate(targetBase);
+      if (directHit) {
+        return { status: "resolved", dstPaths: [directHit], aliasTarget: directHit };
+      }
+      return { status: "unresolved" };
+    }
+
+    // Absolute / package import
+    const segments = specifier.split(".").filter(Boolean);
+    const modRelPath = segments.join("/");
+
+    for (const root of this.pythonSearchRoots) {
+      const targetBase = joinPosix(root, modRelPath);
+
+      if (importedName && importedName !== "*") {
+        const submodHit = this.resolvePythonCandidate(
+          joinPosix(targetBase, importedName),
+        );
+        if (submodHit) {
+          return {
+            status: "resolved",
+            dstPaths: [submodHit],
+            aliasTarget: submodHit,
+            resolvedAsModule: true,
+          };
+        }
+      }
+
+      const directHit = this.resolvePythonCandidate(targetBase);
+      if (directHit) {
+        return { status: "resolved", dstPaths: [directHit], aliasTarget: directHit };
+      }
+    }
+
+    const topPkg = segments[0] ?? "";
+    if (PYTHON_STDLIB_MODULES.has(topPkg)) {
+      return { status: "external", reason: "stdlib" };
+    }
+
+    return { status: "unresolved" };
+  }
+
+  private resolveGo(srcRelPosix: string, specifier: string): ModuleResolutionResult {
+    // Rare relative Go import
+    if (specifier.startsWith("./") || specifier.startsWith("../")) {
+      const baseAbs = path.resolve(this.jail.rootReal, dirnamePosix(srcRelPosix));
+      const targetAbs = path.resolve(baseAbs, specifier);
+      const relDir = toPosix(path.relative(this.jail.rootReal, targetAbs));
+      if (!relDir.startsWith("..")) {
+        const cleanDir = relDir === "." ? "" : relDir;
+        const files = this.goFilesByDir.get(cleanDir);
+        if (files && files.length > 0) {
+          const aliasTarget = files.length === 1 ? files[0]! : cleanDir;
+          return { status: "resolved", dstPaths: files, aliasTarget };
+        }
+      }
+      return { status: "unresolved" };
+    }
+
+    // Match against discovered go.mod modules & local replace directives
+    for (const mod of this.goModules) {
+      for (const [oldMod, replaceDir] of mod.replaces.entries()) {
+        if (specifier === oldMod || specifier.startsWith(`${oldMod}/`)) {
+          const suffix =
+            specifier === oldMod ? "" : specifier.slice(oldMod.length + 1);
+          const targetDir = joinPosix(replaceDir, suffix);
+          const files = this.goFilesByDir.get(targetDir);
+          if (files && files.length > 0) {
+            const aliasTarget = files.length === 1 ? files[0]! : targetDir;
+            return { status: "resolved", dstPaths: files, aliasTarget };
+          }
+          return { status: "unresolved" };
+        }
+      }
+
+      if (
+        specifier === mod.modulePath ||
+        specifier.startsWith(`${mod.modulePath}/`)
+      ) {
+        const suffix =
+          specifier === mod.modulePath
+            ? ""
+            : specifier.slice(mod.modulePath.length + 1);
+        const targetDir = joinPosix(mod.dirPosix, suffix);
+        const files = this.goFilesByDir.get(targetDir);
+        if (files && files.length > 0) {
+          const aliasTarget = files.length === 1 ? files[0]! : targetDir;
+          return { status: "resolved", dstPaths: files, aliasTarget };
+        }
+        return { status: "unresolved" };
+      }
+    }
+
+    // Go stdlib packages have no '.' in their first path element
+    const firstSeg = specifier.split("/")[0] ?? "";
+    if (!firstSeg.includes(".")) {
+      return { status: "external", reason: "stdlib" };
+    }
+
+    return { status: "external", reason: "package" };
+  }
+
+  public getGoFilesInPackage(dirPosix: string): string[] {
+    return this.goFilesByDir.get(dirPosix) ?? [];
+  }
+}
+
+/**
+ * Cycle-safe barrel flattener for `export *`, `export * as ns`, and
+ * `export { a as b } from ...` re-export chains.
+ */
+export class BarrelExportResolver {
+  private readonly parsedMap: Map<string, FileParseResult>;
+  private readonly resolver: WorkspaceResolver;
+  private readonly aliasMapByFile: Map<string, Map<string, ImportAliasRow>>;
+  private readonly cleanCache = new Map<string, Map<string, BarrelExportEntry>>();
+
+  constructor(
+    parsedMap: Map<string, FileParseResult>,
+    resolver: WorkspaceResolver,
+    importAliases: readonly ImportAliasRow[],
+  ) {
+    this.parsedMap = parsedMap;
+    this.resolver = resolver;
+    this.aliasMapByFile = new Map();
+    for (const alias of importAliases) {
+      let byLocal = this.aliasMapByFile.get(alias.src_path);
+      if (!byLocal) {
+        byLocal = new Map();
+        this.aliasMapByFile.set(alias.src_path, byLocal);
+      }
+      byLocal.set(alias.local_name, alias);
+    }
+  }
+
+  /**
+   * Returns flattened exported symbol map for `filePath`, safely breaking any
+   * `export *` or re-export cycles via `visited: Set<string>`.
+   */
+  public getFlattenedExports(
+    filePath: string,
+    visited: Set<string> = new Set(),
+  ): Map<string, BarrelExportEntry> {
+    if (visited.size === 0) {
+      const cached = this.cleanCache.get(filePath);
+      if (cached) return cached;
+    }
+
+    const { exportsMap, hitCycle } = this.collectExportsInternal(filePath, visited);
+    if (visited.size === 0 && !hitCycle) {
+      this.cleanCache.set(filePath, exportsMap);
+    }
+    return exportsMap;
+  }
+
+  private collectExportsInternal(
+    filePath: string,
+    visited: Set<string>,
+  ): { exportsMap: Map<string, BarrelExportEntry>; hitCycle: boolean } {
+    if (visited.has(filePath)) {
+      return { exportsMap: new Map(), hitCycle: true };
+    }
+
+    const parsed = this.parsedMap.get(filePath);
+    if (!parsed) {
+      return { exportsMap: new Map(), hitCycle: false };
+    }
+
+    const nextVisited = new Set(visited);
+    nextVisited.add(filePath);
+
+    const exportsMap = new Map<string, BarrelExportEntry>();
+    let hitCycle = false;
+
+    const localAliasMap = this.aliasMapByFile.get(filePath);
+
+    // 1. Direct local exports take highest precedence
+    for (const exp of parsed.exports) {
+      if (exp.source !== null) continue;
+
+      if (exp.kind === "default" || exp.kind === "cjs_default") {
+        if (exp.symbol_id) {
+          exportsMap.set("default", {
+            target: {
+              symbol_id: exp.symbol_id,
+              file_path: filePath,
+              local_name: exp.local_name ?? "default",
+            },
+          });
+        } else if (exp.local_name && localAliasMap) {
+          // `import x from "./a"; export default x;`
+          const alias = localAliasMap.get(exp.local_name);
+          if (alias) {
+            const sub = this.collectExportsInternal(alias.dst_path, nextVisited);
+            if (sub.hitCycle) hitCycle = true;
+            const entry = sub.exportsMap.get(alias.imported_name);
+            if (entry) {
+              exportsMap.set("default", entry);
+            }
+          }
+        }
+        continue;
+      }
+
+      if (exp.exported_name) {
+        if (exp.symbol_id) {
+          exportsMap.set(exp.exported_name, {
+            target: {
+              symbol_id: exp.symbol_id,
+              file_path: filePath,
+              local_name: exp.local_name ?? exp.exported_name,
+            },
+          });
+        } else if (exp.local_name && localAliasMap) {
+          // `import { x } from "./a"; export { x as y };`
+          const alias = localAliasMap.get(exp.local_name);
+          if (alias) {
+            if (alias.imported_name === "*") {
+              exportsMap.set(exp.exported_name, {
+                namespace_file: alias.dst_path,
+              });
+            } else {
+              const sub = this.collectExportsInternal(alias.dst_path, nextVisited);
+              if (sub.hitCycle) hitCycle = true;
+              const entry = sub.exportsMap.get(alias.imported_name);
+              if (entry) {
+                exportsMap.set(exp.exported_name, entry);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // 2. Named re-exports (`export { a as b } from "./mod"`)
+    for (const exp of parsed.exports) {
+      if (exp.kind !== "reexport_named" || !exp.source || !exp.exported_name) {
+        continue;
+      }
+      if (exportsMap.has(exp.exported_name)) continue;
+
+      const resolved = this.resolver.resolveImport(filePath, parsed.language, {
+        specifier: exp.source,
+        is_dynamic: false,
+        kind: "reexport_named",
+        imported_name: exp.local_name,
+        local_name: exp.exported_name,
+        is_type_only: false,
+        start_line: exp.start_line,
+        start_col: exp.start_col,
+      });
+      if (resolved.status !== "resolved") continue;
+
+      const sub = this.collectExportsInternal(resolved.aliasTarget, nextVisited);
+      if (sub.hitCycle) hitCycle = true;
+      const lookupName = exp.local_name ?? exp.exported_name;
+      const entry = sub.exportsMap.get(lookupName);
+      if (entry) {
+        exportsMap.set(exp.exported_name, entry);
+      }
+    }
+
+    // 3. Namespace re-exports (`export * as ns from "./mod"`)
+    for (const exp of parsed.exports) {
+      if (exp.kind !== "export_namespace" || !exp.source || !exp.exported_name) {
+        continue;
+      }
+      if (exportsMap.has(exp.exported_name)) continue;
+
+      const resolved = this.resolver.resolveImport(filePath, parsed.language, {
+        specifier: exp.source,
+        is_dynamic: false,
+        kind: "export_namespace",
+        imported_name: "*",
+        local_name: exp.exported_name,
+        is_type_only: false,
+        start_line: exp.start_line,
+        start_col: exp.start_col,
+      });
+      if (resolved.status === "resolved") {
+        exportsMap.set(exp.exported_name, {
+          namespace_file: resolved.aliasTarget,
+        });
+      }
+    }
+
+    // 4. Wildcard re-exports (`export * from "./mod"`) — does NOT re-export `default`
+    for (const exp of parsed.exports) {
+      if (exp.kind !== "export_all" || !exp.source) {
+        continue;
+      }
+      const resolved = this.resolver.resolveImport(filePath, parsed.language, {
+        specifier: exp.source,
+        is_dynamic: false,
+        kind: "export_all",
+        imported_name: "*",
+        local_name: null,
+        is_type_only: false,
+        start_line: exp.start_line,
+        start_col: exp.start_col,
+      });
+      if (resolved.status !== "resolved") continue;
+
+      const sub = this.collectExportsInternal(resolved.aliasTarget, nextVisited);
+      if (sub.hitCycle) hitCycle = true;
+      for (const [expName, entry] of sub.exportsMap.entries()) {
+        if (expName === "default") continue;
+        if (!exportsMap.has(expName)) {
+          exportsMap.set(expName, entry);
+        }
+      }
+    }
+
+    return { exportsMap, hitCycle };
+  }
+}
+
+function resolveGoPackageExport(
+  targetPathOrDir: string,
+  symbolName: string,
+  parsedMap: Map<string, FileParseResult>,
+  resolver: WorkspaceResolver,
+): ResolvedExportTarget | null {
+  const candidateFiles = targetPathOrDir.endsWith(".go")
+    ? [targetPathOrDir]
+    : resolver.getGoFilesInPackage(targetPathOrDir);
+
+  for (const file of candidateFiles) {
+    const parsed = parsedMap.get(file);
+    if (!parsed) continue;
+    for (const sym of parsed.symbols) {
+      if (sym.exported && sym.name === symbolName && sym.kind !== "method") {
+        return {
+          symbol_id: sym.symbol_id,
+          file_path: file,
+          local_name: sym.name,
+        };
+      }
+    }
+  }
+  return null;
+}
+
+function buildCallGraph(
+  parsedFiles: readonly FileParseResult[],
+  parsedMap: Map<string, FileParseResult>,
+  importAliases: readonly ImportAliasRow[],
+  barrelResolver: BarrelExportResolver,
+  resolver: WorkspaceResolver,
+): CallEdge[] {
+  const aliasByFile = new Map<string, Map<string, ImportAliasRow>>();
+  const wildcardAliasesByFile = new Map<string, ImportAliasRow[]>();
+
+  for (const alias of importAliases) {
+    if (alias.local_name === "*" || alias.local_name === ".") {
+      let list = wildcardAliasesByFile.get(alias.src_path);
+      if (!list) {
+        list = [];
+        wildcardAliasesByFile.set(alias.src_path, list);
+      }
+      list.push(alias);
+      continue;
+    }
+    let map = aliasByFile.get(alias.src_path);
+    if (!map) {
+      map = new Map();
+      aliasByFile.set(alias.src_path, map);
+    }
+    map.set(alias.local_name, alias);
+  }
+
+  // Index local symbols per file for O(1) lookup
+  const symbolsByQualifiedPerFile = new Map<string, Map<string, string>>();
+  const topLevelSymbolsPerFile = new Map<string, Map<string, string>>();
+
+  for (const pf of parsedFiles) {
+    const byQual = new Map<string, string>();
+    const byTop = new Map<string, string>();
+    for (const sym of pf.symbols) {
+      if (!byQual.has(sym.qualified_name)) {
+        byQual.set(sym.qualified_name, sym.symbol_id);
+      }
+      if (!sym.qualified_name.includes(".") && !byTop.has(sym.name)) {
+        byTop.set(sym.name, sym.symbol_id);
+      }
+    }
+    symbolsByQualifiedPerFile.set(pf.path, byQual);
+    topLevelSymbolsPerFile.set(pf.path, byTop);
+  }
+
+  const edges: CallEdge[] = [];
+  const dedup = new Set<string>();
+
+  function addEdge(edge: CallEdge): void {
+    const key = `${edge.caller_symbol_id}\0${edge.callee_symbol_id}\0${edge.start_line}\0${edge.start_col}\0${edge.call_expression}`;
+    if (dedup.has(key)) return;
+    dedup.add(key);
+    edges.push(edge);
+  }
+
+  for (const pf of parsedFiles) {
+    const localTop = topLevelSymbolsPerFile.get(pf.path)!;
+    const localQual = symbolsByQualifiedPerFile.get(pf.path)!;
+    const fileAliases = aliasByFile.get(pf.path);
+    const wildcardAliases = wildcardAliasesByFile.get(pf.path);
+
+    for (const cs of pf.call_sites) {
+      const callerSymbolId = cs.enclosing_symbol_id ?? `${pf.path}::<module>`;
+      let target: ResolvedExportTarget | null = null;
+
+      if (cs.receiver === null) {
+        // Bare call: `fn()` or `new Foo()`
+        const localSymId = localTop.get(cs.callee);
+        if (localSymId) {
+          target = {
+            symbol_id: localSymId,
+            file_path: pf.path,
+            local_name: cs.callee,
+          };
+        } else if (fileAliases) {
+          const alias = fileAliases.get(cs.callee);
+          if (alias) {
+            if (pf.language === "go") {
+              target = resolveGoPackageExport(
+                alias.dst_path,
+                alias.imported_name,
+                parsedMap,
+                resolver,
+              );
+            } else {
+              const exportsMap = barrelResolver.getFlattenedExports(alias.dst_path);
+              const lookupName =
+                alias.imported_name === "*" ? "default" : alias.imported_name;
+              const entry = exportsMap.get(lookupName);
+              if (entry?.target) {
+                target = entry.target;
+              }
+            }
+          }
+        }
+
+        // Check wildcard/dot imports (`from .mod import *`, Go `import . "pkg"`)
+        if (!target && wildcardAliases) {
+          for (const wa of wildcardAliases) {
+            if (pf.language === "go") {
+              target = resolveGoPackageExport(
+                wa.dst_path,
+                cs.callee,
+                parsedMap,
+                resolver,
+              );
+            } else {
+              const exportsMap = barrelResolver.getFlattenedExports(wa.dst_path);
+              const entry = exportsMap.get(cs.callee);
+              if (entry?.target) {
+                target = entry.target;
+              }
+            }
+            if (target) break;
+          }
+        }
+      } else if (cs.property !== null) {
+        // Member call: `receiver.property(...)`
+        // 1. `this.method()` / `self.method()` inside a class method
+        if (
+          (cs.receiver === "this" || cs.receiver === "self") &&
+          cs.enclosing_symbol_id
+        ) {
+          const sepIdx = cs.enclosing_symbol_id.indexOf("::");
+          if (sepIdx >= 0) {
+            const enclosingQual = cs.enclosing_symbol_id.slice(sepIdx + 2);
+            const dotIdx = enclosingQual.indexOf(".");
+            if (dotIdx > 0) {
+              const className = enclosingQual.slice(0, dotIdx);
+              const methodSymId = localQual.get(`${className}.${cs.property}`);
+              if (methodSymId) {
+                target = {
+                  symbol_id: methodSymId,
+                  file_path: pf.path,
+                  local_name: `${className}.${cs.property}`,
+                };
+              }
+            }
+          }
+        }
+
+        // 2. Same-file static/class method call: `MyClass.method()`
+        if (!target) {
+          const sameFileMember = localQual.get(`${cs.receiver}.${cs.property}`);
+          if (sameFileMember) {
+            target = {
+              symbol_id: sameFileMember,
+              file_path: pf.path,
+              local_name: `${cs.receiver}.${cs.property}`,
+            };
+          }
+        }
+
+        // 3. Imported namespace (`ns.fn()`, `barrelNs.sub.fn()`), default/CJS (`mod.fn()`),
+        //    or imported class static call (`UserService.create()`)
+        if (!target && fileAliases) {
+          const receiverSegments = cs.receiver.split(".");
+          const rootAliasName = receiverSegments[0];
+          const alias = rootAliasName ? fileAliases.get(rootAliasName) : undefined;
+
+          if (alias) {
+            if (pf.language === "go" && receiverSegments.length === 1) {
+              target = resolveGoPackageExport(
+                alias.dst_path,
+                cs.property,
+                parsedMap,
+                resolver,
+              );
+            } else {
+              // Follow chained namespace re-exports if `receiverSegments.length > 1`
+              let currentFile: string | null = alias.dst_path;
+              let resolvedToTarget: ResolvedExportTarget | null = null;
+
+              if (alias.imported_name === "*") {
+                // `import * as ns from "./mod"` -> follow remaining receiver segments then cs.property
+                let ok = true;
+                for (let i = 1; i < receiverSegments.length; i++) {
+                  const seg = receiverSegments[i]!;
+                  const exportsMap = barrelResolver.getFlattenedExports(currentFile!);
+                  const nextEntry = exportsMap.get(seg);
+                  if (nextEntry?.namespace_file) {
+                    currentFile = nextEntry.namespace_file;
+                  } else {
+                    ok = false;
+                    break;
+                  }
+                }
+                if (ok && currentFile) {
+                  const exportsMap = barrelResolver.getFlattenedExports(currentFile);
+                  const hit = exportsMap.get(cs.property);
+                  if (hit?.target) {
+                    resolvedToTarget = hit.target;
+                  }
+                }
+              } else if (alias.imported_name === "default" && receiverSegments.length === 1) {
+                // CJS `const lib = require("./lib"); lib.fn()` or default-exported class `Svc.run()`
+                const exportsMap = barrelResolver.getFlattenedExports(alias.dst_path);
+                const directNamed = exportsMap.get(cs.property);
+                if (directNamed?.target) {
+                  resolvedToTarget = directNamed.target;
+                } else {
+                  const defEntry = exportsMap.get("default");
+                  if (defEntry?.target) {
+                    const dstQualMap = symbolsByQualifiedPerFile.get(defEntry.target.file_path);
+                    const staticMember = dstQualMap?.get(
+                      `${defEntry.target.local_name}.${cs.property}`,
+                    );
+                    if (staticMember) {
+                      resolvedToTarget = {
+                        symbol_id: staticMember,
+                        file_path: defEntry.target.file_path,
+                        local_name: `${defEntry.target.local_name}.${cs.property}`,
+                      };
+                    }
+                  }
+                }
+              } else if (receiverSegments.length === 1) {
+                // Named import: either `export * as sub` namespace re-export OR imported class static method
+                const exportsMap = barrelResolver.getFlattenedExports(alias.dst_path);
+                const namedEntry = exportsMap.get(alias.imported_name);
+                if (namedEntry?.namespace_file) {
+                  const subExports = barrelResolver.getFlattenedExports(
+                    namedEntry.namespace_file,
+                  );
+                  const hit = subExports.get(cs.property);
+                  if (hit?.target) {
+                    resolvedToTarget = hit.target;
+                  }
+                } else if (namedEntry?.target) {
+                  const dstQualMap = symbolsByQualifiedPerFile.get(namedEntry.target.file_path);
+                  const staticMember = dstQualMap?.get(
+                    `${namedEntry.target.local_name}.${cs.property}`,
+                  );
+                  if (staticMember) {
+                    resolvedToTarget = {
+                      symbol_id: staticMember,
+                      file_path: namedEntry.target.file_path,
+                      local_name: `${namedEntry.target.local_name}.${cs.property}`,
+                    };
+                  }
+                }
+              }
+
+              target = resolvedToTarget;
+            }
+          }
+        }
+      }
+
+      if (target) {
+        addEdge({
+          caller_symbol_id: callerSymbolId,
+          callee_symbol_id: target.symbol_id,
+          src_path: pf.path,
+          dst_path: target.file_path,
+          call_expression: cs.callee,
+          start_line: cs.start_line,
+          start_col: cs.start_col,
+        });
+      }
+    }
+  }
+
+  edges.sort(
+    (a, b) =>
+      utf8Compare(a.caller_symbol_id, b.caller_symbol_id) ||
+      utf8Compare(a.callee_symbol_id, b.callee_symbol_id) ||
+      a.start_line - b.start_line ||
+      a.start_col - b.start_col ||
+      utf8Compare(a.call_expression, b.call_expression),
+  );
+
+  return edges;
+}
+
+function isFileParseResult(obj: unknown): obj is FileParseResult {
+  return (
+    obj !== null &&
+    typeof obj === "object" &&
+    "symbols" in obj &&
+    "imports" in obj &&
+    "exports" in obj &&
+    "call_sites" in obj
+  );
+}
+
+/**
+ * Full incremental workspace mapping pipeline (Phases 1 + 2 + 3):
+ * Walks workspace, syncs SQLite WAL cache with incremental invalidation,
+ * parses only dirty code files via WASM Tree-Sitter, resolves imports & barrels,
+ * persists `file_edges`, `unresolved_imports`, and `import_aliases`,
+ * records dynamic imports in `opaque_edges[]`, and constructs the symbol call graph.
+ */
+export async function buildWorkspaceGraph(
+  fixedRootOrJail: string | WorkspaceJail,
+  options: BuildWorkspaceGraphOptions = {},
+): Promise<WorkspaceGraph> {
+  const jail =
+    typeof fixedRootOrJail === "string"
+      ? createWorkspaceJail(fixedRootOrJail)
+      : fixedRootOrJail;
+
+  const walkResult = walkWorkspace(jail);
+  const walkedByPath = new Map(walkResult.files.map((f) => [f.path, f]));
+
+  const ownsParser = !options.codeParser;
+  const codeParser = options.codeParser ?? createCodeParser({ queriesDir: options.queriesDir });
+
+  const cache: MapCache = openMapCache(jail, {
+    resolverConfigHash: walkResult.resolver_config_hash,
+    engineFingerprint: options.engineFingerprint,
+    queriesDir: options.queriesDir,
+  });
+
+  try {
+    const plan = cache.applyIncrementalInvalidation(
+      walkResult.files.map((f) => ({ path: f.path, contentHash: f.contentHash })),
+    );
+
+    const dirtySet = new Set<string>(plan.dirtyFiles);
+
+    // If a new `.go` file was added to an existing Go package directory,
+    // also invalidate any Go importers of sibling `.go` files in that package dir.
+    const existingGoSiblings: string[] = [];
+    for (const added of plan.addedFiles) {
+      if (added.endsWith(".go") && !added.endsWith("_test.go")) {
+        const addedDir = dirnamePosix(added);
+        for (const f of walkResult.files) {
+          if (
+            f.path !== added &&
+            f.path.endsWith(".go") &&
+            !f.path.endsWith("_test.go") &&
+            dirnamePosix(f.path) === addedDir
+          ) {
+            existingGoSiblings.push(f.path);
+          }
+        }
+      }
+    }
+    if (existingGoSiblings.length > 0) {
+      for (const revDep of cache.getReverseDependents(existingGoSiblings)) {
+        if (walkedByPath.has(revDep)) {
+          dirtySet.add(revDep);
+        }
+      }
+    }
+
+    const dirtyFiles = sortUtf8([...dirtySet]);
+    let parsedFilesCount = 0;
+
+    // 1. Parse only dirty files and persist into SQLite `files` table
+    for (const relPath of dirtyFiles) {
+      const walked = walkedByPath.get(relPath);
+      if (!walked) continue;
+
+      const lang = detectLanguage(relPath);
+      if (!lang || walked.isEnvFile) {
+        cache.upsertFile(relPath, walked.contentHash, '{"non_code":true}');
+        continue;
+      }
+
+      const absSafe = jail.assertExistingInsideJail(relPath);
+      const sourceText = fs.readFileSync(absSafe, "utf8");
+      const parsed = await extractFileSymbols(relPath, sourceText, codeParser, lang);
+      cache.upsertFile(relPath, walked.contentHash, JSON.stringify(parsed));
+      parsedFilesCount++;
+    }
+
+    // 2. Load all current parsed code files from SQLite
+    const allCachedRows = cache.getAllFiles();
+    const parsedMap = new Map<string, FileParseResult>();
+    for (const row of allCachedRows) {
+      if (!walkedByPath.has(row.path)) continue;
+      const parsedObj: unknown = JSON.parse(row.parsed_json);
+      if (isFileParseResult(parsedObj)) {
+        parsedMap.set(row.path, parsedObj);
+      }
+    }
+
+    const parsedFiles = [...parsedMap.values()].sort((a, b) =>
+      utf8Compare(a.path, b.path),
+    );
+
+    // 3. Resolve imports for dirty code files and persist file_edges, unresolved_imports, import_aliases
+    const resolver = new WorkspaceResolver(jail, walkResult.files);
+
+    for (const relPath of dirtyFiles) {
+      const parsed = parsedMap.get(relPath);
+      if (!parsed) {
+        cache.replaceFileEdges(relPath, []);
+        cache.replaceUnresolvedImports(relPath, []);
+        cache.replaceImportAliases(relPath, []);
+        continue;
+      }
+
+      const edgesForFile = new Set<string>();
+      const unresolvedForFile = new Set<string>();
+      const aliasesForFile = new Map<string, Omit<ImportAliasRow, "src_path">>();
+
+      for (const imp of parsed.imports) {
+        if (imp.is_dynamic) {
+          // Static string inside dynamic import("./x") still resolves edges/unresolved
+          if (imp.specifier) {
+            const res = resolver.resolveImport(relPath, parsed.language, imp);
+            if (res.status === "resolved") {
+              for (const dst of res.dstPaths) {
+                edgesForFile.add(dst);
+              }
+            } else if (res.status === "unresolved") {
+              unresolvedForFile.add(imp.specifier);
+            }
+          }
+          continue;
+        }
+
+        if (!imp.specifier) continue;
+
+        const res = resolver.resolveImport(relPath, parsed.language, imp);
+        if (res.status === "resolved") {
+          for (const dst of res.dstPaths) {
+            edgesForFile.add(dst);
+          }
+
+          // Persist import_aliases for local bindings (not re-exports)
+          if (
+            imp.local_name &&
+            imp.kind !== "export_all" &&
+            imp.kind !== "export_namespace" &&
+            imp.kind !== "reexport_named" &&
+            imp.kind !== "side_effect"
+          ) {
+            const importedName =
+              imp.kind === "namespace" || res.resolvedAsModule
+                ? "*"
+                : imp.kind === "default" || imp.kind === "require"
+                  ? "default"
+                  : (imp.imported_name ?? imp.local_name);
+
+            aliasesForFile.set(imp.local_name, {
+              local_name: imp.local_name,
+              imported_name: importedName,
+              dst_path: res.aliasTarget,
+            });
+          }
+        } else if (res.status === "unresolved") {
+          unresolvedForFile.add(imp.specifier);
+        }
+      }
+
+      cache.replaceFileEdges(relPath, [...edgesForFile]);
+      cache.replaceUnresolvedImports(relPath, [...unresolvedForFile]);
+      cache.replaceImportAliases(relPath, [...aliasesForFile.values()]);
+    }
+
+    // 4. Read canonical sorted tables from SQLite
+    const fileEdges = cache.getFileEdges();
+    const unresolvedImports = cache.getUnresolvedImports();
+    const importAliases = cache.getImportAliases();
+
+    // 5. Collect opaque_edges[] deterministically from all parsed files' dynamic imports
+    const opaqueEdges: OpaqueEdge[] = [];
+    for (const pf of parsedFiles) {
+      for (const imp of pf.imports) {
+        if (!imp.is_dynamic) continue;
+        let resolvedTarget: string | null = null;
+        if (imp.specifier) {
+          const res = resolver.resolveImport(pf.path, pf.language, imp);
+          if (res.status === "resolved") {
+            resolvedTarget = res.aliasTarget;
+          }
+        }
+        opaqueEdges.push({
+          src_path: pf.path,
+          kind: imp.kind === "require" ? "dynamic_require" : "dynamic_import",
+          specifier: imp.specifier,
+          raw_expression:
+            imp.raw_specifier_expr ??
+            (imp.specifier !== null ? JSON.stringify(imp.specifier) : ""),
+          resolved_target: resolvedTarget,
+          start_line: imp.start_line,
+          start_col: imp.start_col,
+        });
+      }
+    }
+    opaqueEdges.sort(
+      (a, b) =>
+        utf8Compare(a.src_path, b.src_path) ||
+        a.start_line - b.start_line ||
+        a.start_col - b.start_col ||
+        utf8Compare(a.raw_expression, b.raw_expression),
+    );
+
+    // 6. Flatten barrels & construct call graph
+    const barrelResolver = new BarrelExportResolver(
+      parsedMap,
+      resolver,
+      importAliases,
+    );
+    const callGraph = buildCallGraph(
+      parsedFiles,
+      parsedMap,
+      importAliases,
+      barrelResolver,
+      resolver,
+    );
+
+    const cachedFilesCount = parsedFiles.length - parsedFilesCount;
+
+    return {
+      rootReal: walkResult.rootReal,
+      resolver_config_hash: walkResult.resolver_config_hash,
+      files: walkResult.files,
+      skipped_files: walkResult.skipped_files,
+      parsed_files: parsedFiles,
+      file_edges: fileEdges,
+      unresolved_imports: unresolvedImports,
+      import_aliases: importAliases,
+      opaque_edges: opaqueEdges,
+      call_graph: callGraph,
+      stats: {
+        total_walked_files: walkResult.files.length,
+        total_code_files: parsedFiles.length,
+        parsed_files_count: parsedFilesCount,
+        cached_files_count: cachedFilesCount,
+        cache_was_wiped: cache.wasWiped,
+      },
+    };
+  } finally {
+    cache.close();
+    if (ownsParser) {
+      codeParser.dispose();
+    }
+  }
+}
