@@ -5,6 +5,7 @@ import {
   type ExcludedCategory,
   type NonRuntimeEnvVar,
   type RouteAuthClassification,
+  type SqlDialect,
   type UnmappedSurfaceWarning,
 } from "../schemas/architecture-output.js";
 import type { Engine1StructuralMap } from "../schemas/engine1-input.js";
@@ -21,6 +22,7 @@ import {
   singularizeWord,
 } from "../utils/canonicalize.js";
 import {
+  byteCompare,
   sortExcludedCategories,
   sortNonRuntimeEnvVars,
   sortStrings,
@@ -169,9 +171,19 @@ function routeHasSegment(
   return false;
 }
 
+export type SqlTableDialect = SqlDialect;
+
+export interface TableColumnRecord {
+  name: string;
+  sensitive_hint?: string;
+}
+
 export interface TableRecord {
+  dialect: SqlTableDialect;
   name: string;
   columns: string[];
+  column_records?: TableColumnRecord[];
+  rls_enabled?: boolean;
 }
 
 export interface PartitionedEnvVar {
@@ -517,21 +529,62 @@ export function detectFeatures(map: Engine1StructuralMap): FeatureDetectionResul
   // 2. Classify all entry points (routes)
   const routeAuthClassifications = classifyAllRoutes(map.entry_points);
 
-  // 3. Collect unified table + column records from sql_tables[] and prisma_models[]
-  const tables: TableRecord[] = [];
-  for (const t of map.sql_tables) {
-    tables.push({
-      name: stripControlChars(t.name),
-      columns: t.columns.map((c) => stripControlChars(c.name)),
+  // 3. Collect unified table + column records from sql_tables[] and prisma_models[],
+  //    keyed by (dialect, name) so dual-DB Postgres and SQLite tables stay distinct.
+  const tableMap = new Map<string, TableRecord>();
+  const addTableRecord = (
+    dialect: SqlTableDialect,
+    name: string,
+    cols: readonly TableColumnRecord[],
+    rlsEnabled?: boolean,
+  ): void => {
+    const cleanName = stripControlChars(name);
+    if (!cleanName) return;
+    const key = `${dialect}::${cleanName}`;
+    const existing = tableMap.get(key);
+    const mergedCols = existing ? [...(existing.column_records ?? [])] : [];
+    const seenCol = new Set(mergedCols.map((c) => c.name));
+    for (const c of cols) {
+      const colName = stripControlChars(c.name);
+      if (!colName) continue;
+      if (!seenCol.has(colName)) {
+        seenCol.add(colName);
+        mergedCols.push({
+          name: colName,
+          ...(c.sensitive_hint ? { sensitive_hint: stripControlChars(c.sensitive_hint) } : {}),
+        });
+      }
+    }
+    tableMap.set(key, {
+      dialect,
+      name: cleanName,
+      columns: sortUniqueStrings(mergedCols.map((c) => c.name)),
+      column_records: [...mergedCols].sort((a, b) => byteCompare(a.name, b.name)),
+      rls_enabled: Boolean(existing?.rls_enabled || rlsEnabled),
     });
+  };
+
+  for (const t of map.sql_tables) {
+    const dialect: SqlTableDialect = t.dialect === "sqlite" ? "sqlite" : "postgres";
+    addTableRecord(
+      dialect,
+      t.name,
+      t.columns.map((c) => ({ name: c.name, sensitive_hint: c.sensitive_hint })),
+      dialect === "postgres" && t.rls_enabled,
+    );
   }
   for (const pm of map.prisma_models) {
-    const tableName = stripControlChars(pm.mapped_table || pm.name);
-    tables.push({
-      name: tableName,
-      columns: pm.fields.map((f) => stripControlChars(f.name)),
-    });
+    const tableName = pm.mapped_table || pm.name;
+    addTableRecord(
+      "postgres",
+      tableName,
+      pm.fields.map((f) => ({ name: f.name })),
+      false,
+    );
   }
+  const tables: TableRecord[] = [...tableMap.values()].sort(
+    (a, b) => byteCompare(a.dialect, b.dialect) || byteCompare(a.name, b.name),
+  );
 
   const tableNameTokens = new Set<string>();
   const tableAndColumnTokens = new Set<string>();
@@ -681,7 +734,8 @@ export function detectFeatures(map: Engine1StructuralMap): FeatureDetectionResul
     MULTITENANCY_RBAC_TERMS,
   );
   const f9Rls =
-    map.sql_policies.length > 0 || map.sql_tables.some((t) => t.rls_enabled);
+    map.sql_policies.length > 0 ||
+    map.sql_tables.some((t) => t.dialect !== "sqlite" && t.rls_enabled);
   const f9Routes = routeHasSegment(
     routeAuthClassifications,
     MULTITENANCY_ROUTE_SEGMENTS,
@@ -716,12 +770,17 @@ export function detectFeatures(map: Engine1StructuralMap): FeatureDetectionResul
 
   // F12_CRYPTO_PII
   const f12Pkgs = findMatchingDirectPackages("F12_CRYPTO_PII", deps);
-  const f12PiiTablesOrCols = hasAnyToken(
-    tableAndColumnTokens,
-    PII_TABLE_OR_COLUMN_TERMS,
-  );
-  const f12EncryptedCols = tables.some((t) =>
-    t.columns.some(isEncryptedColumnName),
+  const f12PiiTablesOrCols =
+    hasAnyToken(tableAndColumnTokens, PII_TABLE_OR_COLUMN_TERMS) ||
+    tables.some((t) =>
+      (t.column_records ?? []).some((cr) => cr.sensitive_hint === "pii"),
+    );
+  const f12EncryptedCols = tables.some(
+    (t) =>
+      t.columns.some(isEncryptedColumnName) ||
+      (t.column_records ?? []).some(
+        (cr) => cr.sensitive_hint === "encryption_key",
+      ),
   );
   const f12RuntimeEncryptionEnv = runtimeEnvVars.some((ev) =>
     RUNTIME_ENCRYPTION_ENV_REGEX.test(ev.name.trim()),

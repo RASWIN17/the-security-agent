@@ -145,6 +145,15 @@ export const StandardsSchema = z.object({
 });
 export type Standards = z.infer<typeof StandardsSchema>;
 
+export const SqlDialectSchema = z.enum(["postgres", "sqlite"]);
+export type SqlDialect = z.infer<typeof SqlDialectSchema>;
+
+export const SqlTableTargetSchema = z.object({
+  dialect: SqlDialectSchema,
+  name: z.string().min(1),
+});
+export type SqlTableTarget = z.infer<typeof SqlTableTargetSchema>;
+
 export const RealtimeStreamTargetSchema = z.object({
   route_id: z.string().min(1),
   kinds: z.array(z.string().min(1)),
@@ -156,6 +165,7 @@ export type RealtimeStreamTarget = z.infer<typeof RealtimeStreamTargetSchema>;
 export const RequirementTargetsSchema = z.object({
   route_ids: z.array(z.string()),
   sql_tables: z.array(z.string()),
+  sql_table_targets: z.array(SqlTableTargetSchema).optional(),
   env_vars: z.array(z.string()),
   sdk_calls: z.array(z.string()),
   files: z.array(z.string()),

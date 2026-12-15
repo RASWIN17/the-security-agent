@@ -164,15 +164,22 @@ export const Engine1SqlColumnSchema = z.object({
   name: z.string(),
   type: z.string().optional(),
   nullable: z.boolean().optional(),
+  not_null: z.boolean().optional(),
+  unique: z.boolean().optional(),
   primary_key: z.boolean().optional(),
+  references: z.string().nullable().optional(),
+  sensitive_hint: z.string().optional(),
 });
 
 export const Engine1SqlTableSchema = z.object({
+  dialect: z.string().optional(),
   name: z.string(),
   schema: z.string().nullable().optional(),
   columns: z.array(Engine1SqlColumnSchema).default([]),
   rls_enabled: z.boolean().default(false),
   rls_forced: z.boolean().default(false),
+  source_kind: z.string().optional(),
+  temporary: z.boolean().optional(),
   file_path: z.string().optional(),
 });
 

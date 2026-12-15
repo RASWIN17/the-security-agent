@@ -56,6 +56,11 @@ function renderRequirementBlock(req: Requirement): string[] {
         `  - **SQL Tables:** ${req.targets.sql_tables.map((v) => escapeMarkdown(v)).join(", ")}`,
       );
     }
+    if (req.targets.sql_table_targets && req.targets.sql_table_targets.length > 0) {
+      lines.push(
+        `  - **SQL Table Targets (By Dialect):** ${req.targets.sql_table_targets.map((t) => `${escapeMarkdown(t.dialect)}:${escapeMarkdown(t.name)}`).join(", ")}`,
+      );
+    }
     if (req.targets.env_vars.length > 0) {
       lines.push(
         `  - **Env Vars:** ${req.targets.env_vars.map((v) => escapeMarkdown(v)).join(", ")}`,

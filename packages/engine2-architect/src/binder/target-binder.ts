@@ -8,6 +8,7 @@ import {
   type Requirement,
   type RequirementTargets,
   type RouteAuthClassification,
+  type SqlTableTarget,
   type TargetScope,
 } from "../schemas/architecture-output.js";
 import type {
@@ -34,6 +35,7 @@ import {
   detectFeatures,
   isEncryptedColumnName,
   type FeatureDetectionResult,
+  type TableRecord,
 } from "../detectors/features.js";
 import {
   canonicalizeIdentifier,
@@ -50,7 +52,16 @@ import {
 } from "../utils/hash.js";
 import { UNTRUSTED_DATA_NOTICE, stripControlChars } from "../utils/sanitize.js";
 
-const AUTH_TABLE_TERMS = new Set(["user", "session", "account"]);
+const AUTH_TABLE_TERMS = new Set([
+  "user",
+  "session",
+  "account",
+  "credential",
+  "login",
+]);
+const AUTH_RATE_LIMIT_TABLE_REGEX =
+  /(?:^|_)(?:auth|login|session|credential).*rate[_-]?limit|rate[_-]?limit.*(?:auth|login|session|credential)/i;
+const PASSWORD_COLUMN_REGEX = /^password(?:_hash|_digest)?$/i;
 const AUTH_ENV_REGEX =
   /^(?:AUTH|JWT|SESSION|NEXTAUTH|CLERK|SUPABASE|OAUTH|OIDC|SSO|SAML|COOKIE|SIGNING)[A-Z0-9_]*$|_(?:AUTH|JWT|SESSION|TOKEN)_/i;
 
@@ -178,13 +189,32 @@ function emptyTargets(): RequirementTargets {
 }
 
 function finalizeTargets(raw: RequirementTargets): RequirementTargets {
+  const dedupSqlTargets = new Map<string, SqlTableTarget>();
+  for (const st of raw.sql_table_targets ?? []) {
+    const cleanName = stripControlChars(st.name);
+    if (!cleanName) continue;
+    dedupSqlTargets.set(`${st.dialect}::${cleanName}`, {
+      dialect: st.dialect,
+      name: cleanName,
+    });
+  }
+  const sortedSqlTargets = [...dedupSqlTargets.values()].sort(
+    (a, b) => byteCompare(a.dialect, b.dialect) || byteCompare(a.name, b.name),
+  );
   const out: RequirementTargets = {
     route_ids: sortUniqueStrings(raw.route_ids.map(stripControlChars).filter(Boolean)),
-    sql_tables: sortUniqueStrings(raw.sql_tables.map(stripControlChars).filter(Boolean)),
+    sql_tables: sortUniqueStrings(
+      [...raw.sql_tables, ...sortedSqlTargets.map((t) => t.name)]
+        .map(stripControlChars)
+        .filter(Boolean),
+    ),
     env_vars: sortUniqueStrings(raw.env_vars.map(stripControlChars).filter(Boolean)),
     sdk_calls: sortUniqueStrings(raw.sdk_calls.map(stripControlChars).filter(Boolean)),
     files: sortUniqueStrings(raw.files.map(stripControlChars).filter(Boolean)),
   };
+  if (sortedSqlTargets.length > 0) {
+    out.sql_table_targets = sortedSqlTargets;
+  }
   if (raw.realtime_streams && raw.realtime_streams.length > 0) {
     out.realtime_streams = [...raw.realtime_streams]
       .map((s) => ({
@@ -199,6 +229,30 @@ function finalizeTargets(raw: RequirementTargets): RequirementTargets {
       .sort((a, b) => byteCompare(a.route_id, b.route_id));
   }
   return out;
+}
+
+function bindTablesList(tables: readonly TableRecord[]): {
+  sql_tables: string[];
+  sql_table_targets: SqlTableTarget[];
+} {
+  return {
+    sql_tables: tables.map((t) => t.name),
+    sql_table_targets: tables.map((t) => ({ dialect: t.dialect, name: t.name })),
+  };
+}
+
+function isAuthSecurityTable(table: TableRecord): boolean {
+  if (identifierHasAnyTerm(table.name, AUTH_TABLE_TERMS)) return true;
+  if (AUTH_RATE_LIMIT_TABLE_REGEX.test(table.name)) return true;
+  if (table.columns.some((col) => PASSWORD_COLUMN_REGEX.test(col))) return true;
+  if (
+    (table.column_records ?? []).some(
+      (cr) => cr.sensitive_hint === "password",
+    )
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function countTargets(t: RequirementTargets): number {
@@ -348,7 +402,7 @@ function bindTargetsForRequirement(
     .filter((r) => r.auth_class === "public_webhook_signature_required")
     .map((r) => r.route_id);
 
-  const allTableNames = features.tables.map((t) => t.name);
+  const allTablesBound = bindTablesList(features.tables);
   const allEnvNames = features.runtime_env_vars.map((e) => e.name);
 
   // Precompute server outbound SDK calls
@@ -362,7 +416,7 @@ function bindTargetsForRequirement(
     case "U1_ACCESS_CONTROL":
       return finalizeTargets({
         route_ids: protectedOrGraphqlRouteIds,
-        sql_tables: allTableNames,
+        ...allTablesBound,
         env_vars: [],
         sdk_calls: [],
         files: [],
@@ -371,7 +425,7 @@ function bindTargetsForRequirement(
     case "U2_INPUT_VALIDATION_INJECTION":
       return finalizeTargets({
         route_ids: allRouteIds,
-        sql_tables: allTableNames,
+        ...allTablesBound,
         env_vars: [],
         sdk_calls: [],
         files: [],
@@ -410,27 +464,34 @@ function bindTargetsForRequirement(
           files: [],
         });
       }
-      const authTables = features.tables
-        .filter((t) => identifierHasAnyTerm(t.name, AUTH_TABLE_TERMS))
-        .map((t) => t.name);
+      const authTables = bindTablesList(
+        features.tables.filter(isAuthSecurityTable),
+      );
       const authEnvs = allEnvNames.filter((n) => AUTH_ENV_REGEX.test(n));
       return finalizeTargets({
         route_ids: authOrProtectedRouteIds,
-        sql_tables: authTables,
+        ...authTables,
         env_vars: authEnvs,
         sdk_calls: [],
         files: [],
       });
     }
 
-    case "F2_DATABASE_SQL_ORM":
+    case "F2_DATABASE_SQL_ORM": {
+      // Per docs/finding-dialect-matrix.md: F2-02 (TLS DB transport + service accounts) is postgres-only;
+      // F2-01 and F2-03 are dialect-agnostic across Postgres and SQLite.
+      const dbTables =
+        req.id === "F2-02"
+          ? bindTablesList(features.tables.filter((t) => t.dialect === "postgres"))
+          : allTablesBound;
       return finalizeTargets({
         route_ids: [],
-        sql_tables: allTableNames,
+        ...dbTables,
         env_vars: allEnvNames.filter((n) => DB_ENV_REGEX.test(n)),
         sdk_calls: [],
         files: [],
       });
+    }
 
     case "F3_PAYMENTS_BILLING": {
       const paymentRoutes = routes
@@ -438,13 +499,13 @@ function bindTargetsForRequirement(
           routePathHasAnySegment(r.normalized_path, PAYMENT_ROUTE_SEGMENTS, true),
         )
         .map((r) => r.route_id);
-      const paymentTables = features.tables
-        .filter((t) => identifierHasAnyTerm(t.name, PAYMENT_TABLE_TERMS))
-        .map((t) => t.name);
+      const paymentTables = bindTablesList(
+        features.tables.filter((t) => identifierHasAnyTerm(t.name, PAYMENT_TABLE_TERMS)),
+      );
       const paymentEnvs = allEnvNames.filter((n) => PAYMENT_ENV_REGEX.test(n));
       return finalizeTargets({
         route_ids: paymentRoutes,
-        sql_tables: paymentTables,
+        ...paymentTables,
         env_vars: paymentEnvs,
         sdk_calls: [],
         files: [],
@@ -532,23 +593,25 @@ function bindTargetsForRequirement(
       });
 
     case "F9_MULTITENANCY_RBAC": {
-      const rlsTables = new Set<string>([
+      // RLS policies and `rls_enabled` apply strictly to postgres tables (SQLite has no RLS);
+      // tenant/org/workspace/role/permission columns/tables match across both dialects.
+      const postgresRlsTables = new Set<string>([
         ...map.sql_tables
-          .filter((t) => t.rls_enabled)
+          .filter((t) => t.dialect !== "sqlite" && t.rls_enabled)
           .map((t) => stripControlChars(t.name)),
         ...map.sql_policies.map((p) => stripControlChars(p.table)),
       ]);
-      const tenantTables = features.tables
-        .filter(
+      const tenantTables = bindTablesList(
+        features.tables.filter(
           (t) =>
-            rlsTables.has(t.name) ||
+            (t.dialect === "postgres" && postgresRlsTables.has(t.name)) ||
             identifierHasAnyTerm(t.name, MULTITENANCY_TERMS) ||
             t.columns.some((c) => identifierHasAnyTerm(c, MULTITENANCY_TERMS)),
-        )
-        .map((t) => t.name);
+        ),
+      );
       return finalizeTargets({
         route_ids: protectedRouteIds,
-        sql_tables: tenantTables,
+        ...tenantTables,
         env_vars: [],
         sdk_calls: [],
         files: [],
@@ -577,19 +640,22 @@ function bindTargetsForRequirement(
       });
 
     case "F12_CRYPTO_PII": {
-      const piiOrEncryptedTables = features.tables
-        .filter(
+      const piiOrEncryptedTables = bindTablesList(
+        features.tables.filter(
           (t) =>
             identifierHasAnyTerm(t.name, PII_TERMS) ||
             t.columns.some(
               (c) => identifierHasAnyTerm(c, PII_TERMS) || isEncryptedColumnName(c),
+            ) ||
+            (t.column_records ?? []).some(
+              (cr) => cr.sensitive_hint === "pii" || cr.sensitive_hint === "encryption_key",
             ),
-        )
-        .map((t) => t.name);
+        ),
+      );
       const cryptoEnvs = allEnvNames.filter((n) => CRYPTO_ENV_REGEX.test(n));
       return finalizeTargets({
         route_ids: [],
-        sql_tables: piiOrEncryptedTables,
+        ...piiOrEncryptedTables,
         env_vars: cryptoEnvs,
         sdk_calls: [],
         files: [],
