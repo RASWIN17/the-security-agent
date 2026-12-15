@@ -1,3 +1,4 @@
+import path from "node:path";
 import {
   ALL_CATEGORY_IDS,
   type CategoryId,
@@ -188,25 +189,160 @@ export interface FeatureDetectionResult {
   active_categories: CategoryId[];
   excluded_categories: ExcludedCategory[];
   unmapped_surface_warnings: UnmappedSurfaceWarning[];
+  non_runtime_summary: Record<string, number>;
   runtime_env_vars: PartitionedEnvVar[];
   non_runtime_env_vars: NonRuntimeEnvVar[];
   tables: TableRecord[];
 }
 
+function buildScopeLookup(map: Engine1StructuralMap): (rawPath: string) => FileScope {
+  const fileScopes = new Map<string, FileScope>();
+  for (const file of map.files) {
+    const normPath = normalizeRepoFilePath(stripControlChars(file.path));
+    const framework = resolveFrameworkForFile(normPath, map.packages);
+    const classifiedScope = classifyFileScope({
+      path: normPath,
+      directives: file.directives,
+      framework,
+    });
+    const scope: FileScope =
+      file.non_runtime === true && classifiedScope !== "infra_config"
+        ? "non_runtime"
+        : classifiedScope;
+    fileScopes.set(normPath, scope);
+    fileScopes.set(file.path, scope);
+  }
+  return (rawPath: string): FileScope => {
+    const norm = normalizeRepoFilePath(stripControlChars(rawPath));
+    const cached = fileScopes.get(norm) ?? fileScopes.get(rawPath);
+    if (cached) return cached;
+    const framework = resolveFrameworkForFile(norm, map.packages);
+    return classifyFileScope({ path: norm, directives: [], framework });
+  };
+}
+
+function getNonRuntimeDirBucket(rawPath: string): string {
+  const norm = normalizeRepoFilePath(stripControlChars(rawPath));
+  if (!norm) return "(root)";
+  const slashIdx = norm.indexOf("/");
+  return slashIdx > 0 ? norm.slice(0, slashIdx) : "(root)";
+}
+
+function matchesCandidateModulePath(dstPath: string, candidateNoExt: string): boolean {
+  const cleanCandidate = normalizeRepoFilePath(candidateNoExt).replace(/\/+$/, "");
+  if (!cleanCandidate) return false;
+  return (
+    dstPath === cleanCandidate ||
+    dstPath.startsWith(`${cleanCandidate}.`) ||
+    dstPath.startsWith(`${cleanCandidate}/index.`)
+  );
+}
+
+function isDynamicImportResolved(
+  edge: Engine1StructuralMap["opaque_edges"][number],
+  edgesBySrc: ReadonlyMap<string, readonly string[]>,
+  unresolvedKeys: ReadonlySet<string>,
+): boolean {
+  const spec = edge.specifier ? stripControlChars(edge.specifier).trim() : "";
+  if (!spec) {
+    // Non-literal specifier (e.g. import(varName)) stays severity:"warn"
+    return false;
+  }
+
+  const normSrc = normalizeRepoFilePath(stripControlChars(edge.src_path));
+  if (unresolvedKeys.has(`${normSrc}::${spec}`)) {
+    return false;
+  }
+
+  if (edge.resolved_target && stripControlChars(edge.resolved_target).trim().length > 0) {
+    return true;
+  }
+
+  const isLocalSpecifier =
+    spec.startsWith(".") ||
+    spec.startsWith("/") ||
+    spec.startsWith("@/") ||
+    spec.startsWith("~/") ||
+    spec.startsWith("#");
+
+  if (!isLocalSpecifier) {
+    // Static-string bare package / builtin import resolved as external by Engine 1
+    return true;
+  }
+
+  const dsts = edgesBySrc.get(normSrc) ?? [];
+  if (dsts.length === 0) return false;
+
+  const candidates: string[] = [];
+  if (spec.startsWith(".")) {
+    const srcDir = path.posix.dirname(normSrc);
+    candidates.push(
+      path.posix.normalize(
+        srcDir === "." ? spec : path.posix.join(srcDir, spec),
+      ),
+    );
+  } else if (spec.startsWith("/")) {
+    candidates.push(spec.slice(1));
+  } else if (spec.startsWith("@/") || spec.startsWith("~/")) {
+    const tail = spec.slice(2);
+    candidates.push(tail, `src/${tail}`);
+  }
+
+  for (const cand of candidates) {
+    for (const dst of dsts) {
+      if (matchesCandidateModulePath(dst, cand)) return true;
+    }
+  }
+  return false;
+}
+
 /**
- * Extracts Engine 1's four static blind-spot categories into sorted, sanitized
- * `unmapped_surface_warnings[]`:
- * 1. `env_vars_dynamic[]` -> `DYNAMIC_ENV_LOOKUP`
- * 2. `opaque_edges[]` -> `OPAQUE_DYNAMIC_EDGE`
- * 3. `unresolved_imports[]` -> `UNRESOLVED_IMPORT`
- * 4. `skipped_files[]` -> `SKIPPED_FILE`
+ * Extracts runtime-only Engine 1 blind spots (`warnings[]`) and aggregates
+ * non-runtime blind spots by top-level directory (`non_runtime_summary`).
+ * Resolved static-string dynamic imports are downgraded to `severity: "info"`
+ * with `reason: "lazy_import_resolved"`.
  */
-export function collectEngine1BlindSpotWarnings(
+export function collectEngine1BlindSpotWarningsAndSummary(
   map: Engine1StructuralMap,
-): UnmappedSurfaceWarning[] {
+  getScopeForPath: (rawPath: string) => FileScope = buildScopeLookup(map),
+): {
+  warnings: UnmappedSurfaceWarning[];
+  non_runtime_summary: Record<string, number>;
+} {
   const warnings: UnmappedSurfaceWarning[] = [];
+  const nonRuntimeCounts = new Map<string, number>();
+
+  const edgesBySrc = new Map<string, string[]>();
+  for (const edge of map.file_edges ?? []) {
+    const src = normalizeRepoFilePath(stripControlChars(edge.src_path));
+    const dst = normalizeRepoFilePath(stripControlChars(edge.dst_path));
+    const list = edgesBySrc.get(src) ?? [];
+    list.push(dst);
+    edgesBySrc.set(src, list);
+  }
+
+  const unresolvedKeys = new Set<string>();
+  for (const unres of map.unresolved_imports) {
+    const src = normalizeRepoFilePath(stripControlChars(unres.src_path));
+    const spec = stripControlChars(unres.specifier).trim();
+    unresolvedKeys.add(`${src}::${spec}`);
+  }
+
+  const isRuntimeFile = (rawPath: string): boolean => {
+    const scope = getScopeForPath(rawPath);
+    return scope === "runtime_server" || scope === "runtime_client";
+  };
+
+  const bumpNonRuntime = (rawPath: string): void => {
+    const bucket = getNonRuntimeDirBucket(rawPath);
+    nonRuntimeCounts.set(bucket, (nonRuntimeCounts.get(bucket) ?? 0) + 1);
+  };
 
   for (const dyn of map.env_vars_dynamic) {
+    if (!isRuntimeFile(dyn.file_path)) {
+      bumpNonRuntime(dyn.file_path);
+      continue;
+    }
     const src = stripControlChars(dyn.file_path) || "unknown";
     const expr = stripControlChars(dyn.expression) || "dynamic_env";
     const linePart = dyn.start_line !== undefined ? ` (line ${dyn.start_line})` : "";
@@ -216,24 +352,47 @@ export function collectEngine1BlindSpotWarnings(
       message: stripControlChars(
         `Dynamic environment variable lookup \`${expr}\`${linePart} could not be statically resolved.`,
       ),
+      severity: "warn",
     });
   }
 
   for (const edge of map.opaque_edges) {
+    if (!isRuntimeFile(edge.src_path)) {
+      bumpNonRuntime(edge.src_path);
+      continue;
+    }
     const src = stripControlChars(edge.src_path) || "unknown";
     const kind = stripControlChars(edge.kind) || "dynamic_import";
     const expr = stripControlChars(edge.raw_expression) || "unknown";
     const linePart = edge.start_line !== undefined ? ` (line ${edge.start_line})` : "";
-    warnings.push({
-      code: "OPAQUE_DYNAMIC_EDGE",
-      source: src,
-      message: stripControlChars(
-        `Opaque dynamic edge (${kind}) \`${expr}\`${linePart} could not be statically resolved.`,
-      ),
-    });
+    const resolved = isDynamicImportResolved(edge, edgesBySrc, unresolvedKeys);
+    if (resolved) {
+      warnings.push({
+        code: "OPAQUE_DYNAMIC_EDGE",
+        source: src,
+        message: stripControlChars(
+          `Dynamic edge (${kind}) \`${expr}\`${linePart} resolved statically.`,
+        ),
+        severity: "info",
+        reason: "lazy_import_resolved",
+      });
+    } else {
+      warnings.push({
+        code: "OPAQUE_DYNAMIC_EDGE",
+        source: src,
+        message: stripControlChars(
+          `Opaque dynamic edge (${kind}) \`${expr}\`${linePart} could not be statically resolved.`,
+        ),
+        severity: "warn",
+      });
+    }
   }
 
   for (const unres of map.unresolved_imports) {
+    if (!isRuntimeFile(unres.src_path)) {
+      bumpNonRuntime(unres.src_path);
+      continue;
+    }
     const src = stripControlChars(unres.src_path) || "unknown";
     const spec = stripControlChars(unres.specifier) || "unknown";
     warnings.push({
@@ -242,20 +401,45 @@ export function collectEngine1BlindSpotWarnings(
       message: stripControlChars(
         `Unresolved import specifier \`${spec}\` in structural map.`,
       ),
+      severity: "warn",
     });
   }
 
   for (const skipped of map.skipped_files) {
+    if (!isRuntimeFile(skipped.path)) {
+      bumpNonRuntime(skipped.path);
+      continue;
+    }
     const src = stripControlChars(skipped.path) || "unknown";
     const reason = stripControlChars(skipped.reason) || "unknown";
     warnings.push({
       code: "SKIPPED_FILE",
       source: src,
       message: stripControlChars(`File skipped by Engine 1 (reason: ${reason}).`),
+      severity: "warn",
     });
   }
 
-  return sortUnmappedSurfaceWarnings(warnings);
+  const nonRuntimeSummary: Record<string, number> = {};
+  for (const key of sortStrings([...nonRuntimeCounts.keys()])) {
+    nonRuntimeSummary[key] = nonRuntimeCounts.get(key) ?? 0;
+  }
+
+  return {
+    warnings: sortUnmappedSurfaceWarnings(warnings),
+    non_runtime_summary: nonRuntimeSummary,
+  };
+}
+
+/**
+ * Extracts Engine 1's four static blind-spot categories (runtime-filtered and
+ * downgraded where lazy imports resolve) into sorted, sanitized
+ * `unmapped_surface_warnings[]`.
+ */
+export function collectEngine1BlindSpotWarnings(
+  map: Engine1StructuralMap,
+): UnmappedSurfaceWarning[] {
+  return collectEngine1BlindSpotWarningsAndSummary(map).warnings;
 }
 
 /**
@@ -592,6 +776,11 @@ export function detectFeatures(map: Engine1StructuralMap): FeatureDetectionResul
     throw new Error("Internal invariant error: category partition mismatch");
   }
 
+  const blindSpots = collectEngine1BlindSpotWarningsAndSummary(
+    map,
+    getScopeForPath,
+  );
+
   return {
     file_scopes: fileScopes,
     runtime_server_files: sortStrings(runtimeServerFiles),
@@ -601,7 +790,8 @@ export function detectFeatures(map: Engine1StructuralMap): FeatureDetectionResul
     route_auth_classifications: routeAuthClassifications,
     active_categories: activeCategories,
     excluded_categories: excludedCategories,
-    unmapped_surface_warnings: collectEngine1BlindSpotWarnings(map),
+    unmapped_surface_warnings: blindSpots.warnings,
+    non_runtime_summary: blindSpots.non_runtime_summary,
     runtime_env_vars: runtimeEnvVars,
     non_runtime_env_vars: nonRuntimeEnvVars,
     tables,

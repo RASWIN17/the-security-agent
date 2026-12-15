@@ -240,6 +240,9 @@ export const Engine1StructuralMapSchema = z.object({
   packages: z.array(Engine1PackageSchema),
   files: z.array(Engine1FileSchema),
   skipped_files: z.array(Engine1SkippedFileSchema).default([]),
+  file_edges: z
+    .array(z.object({ src_path: z.string(), dst_path: z.string() }))
+    .default([]),
   unresolved_imports: z.array(Engine1UnresolvedImportSchema).default([]),
   opaque_edges: z.array(Engine1OpaqueEdgeSchema).default([]),
   entry_points: z.array(Engine1EntryPointSchema).default([]),

@@ -473,6 +473,7 @@ export function classifyDomain(
         code: "BELOW_L3_THRESHOLD",
         source: l3Domain,
         message: `Domain ${l3Domain} scored ${score} (3 <= score < 6, below L3 activation threshold); L3 assurance was not automatically activated.`,
+        severity: "warn",
       });
     }
   }

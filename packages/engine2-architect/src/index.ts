@@ -57,6 +57,7 @@ export {
   RouteAuthClassificationSchema,
   ExcludedCategorySchema,
   UnmappedSurfaceWarningCodeSchema,
+  UnmappedSurfaceWarningSeveritySchema,
   UnmappedSurfaceWarningSchema,
   NonRuntimeEnvVarSchema,
   StandardsSchema,
@@ -76,6 +77,7 @@ export {
   type RouteAuthClassification,
   type ExcludedCategory,
   type UnmappedSurfaceWarningCode,
+  type UnmappedSurfaceWarningSeverity,
   type UnmappedSurfaceWarning,
   type NonRuntimeEnvVar,
   type Standards,
@@ -160,6 +162,7 @@ export {
 
 export {
   collectEngine1BlindSpotWarnings,
+  collectEngine1BlindSpotWarningsAndSummary,
   detectFeatures,
   type TableRecord,
   type PartitionedEnvVar,

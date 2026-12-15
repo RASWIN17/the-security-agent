@@ -200,18 +200,35 @@ export function renderArchitectureMarkdown(output: ArchitectureOutput): string {
   }
 
   // Unmapped Surface Warnings
-  lines.push(`## 6. Unmapped Surface Warnings (${output.unmapped_surface_warnings.length})`);
+  const warnCount = output.unmapped_surface_warnings.filter(
+    (w) => w.severity !== "info",
+  ).length;
+  lines.push(`## 6. Unmapped Surface Warnings (${warnCount})`);
   lines.push("");
   if (output.unmapped_surface_warnings.length === 0) {
     lines.push("_No static blind spots or below-threshold L3 warnings reported._");
     lines.push("");
   } else {
-    lines.push("| Code | Source | Details |");
-    lines.push("| --- | --- | --- |");
+    lines.push("| Code | Severity | Reason | Source | Details |");
+    lines.push("| --- | --- | --- | --- | --- |");
     for (const warn of output.unmapped_surface_warnings) {
+      const sev = warn.severity ?? "warn";
+      const reason = warn.reason ? `\`${escapeMarkdown(warn.reason)}\`` : "—";
       lines.push(
-        `| \`${warn.code}\` | ${escapeMarkdown(warn.source)} | ${escapeMarkdown(warn.message)} |`,
+        `| \`${warn.code}\` | \`${sev}\` | ${reason} | ${escapeMarkdown(warn.source)} | ${escapeMarkdown(warn.message)} |`,
       );
+    }
+    lines.push("");
+  }
+
+  const nonRuntimeSummaryEntries = Object.entries(output.non_runtime_summary ?? {});
+  if (nonRuntimeSummaryEntries.length > 0) {
+    lines.push("### Non-Runtime Blind Spots Summary");
+    lines.push("");
+    lines.push("| Directory | Count |");
+    lines.push("| --- | --- |");
+    for (const [dir, count] of nonRuntimeSummaryEntries) {
+      lines.push(`| ${escapeMarkdown(dir)} | ${count} |`);
     }
     lines.push("");
   }

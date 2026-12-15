@@ -184,7 +184,9 @@ export function runCli(
       active_categories: architecture.active_categories.length,
       excluded_categories: architecture.excluded_categories.length,
       requirements: architecture.requirements.length,
-      unmapped_surface_warnings: architecture.unmapped_surface_warnings.length,
+      unmapped_surface_warnings: architecture.unmapped_surface_warnings.filter(
+        (w) => w.severity !== "info",
+      ).length,
       json_path: ".secplan/security-architecture.json",
       markdown_path: ".secplan/security-architecture.md",
     };

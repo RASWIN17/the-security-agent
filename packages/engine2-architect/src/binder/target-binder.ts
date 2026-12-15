@@ -722,6 +722,7 @@ export function compileSecurityArchitecture(
     active_categories: features.active_categories,
     excluded_categories: features.excluded_categories,
     unmapped_surface_warnings: allWarnings,
+    non_runtime_summary: features.non_runtime_summary,
     non_runtime_env_vars: features.non_runtime_env_vars,
     requirements,
   };

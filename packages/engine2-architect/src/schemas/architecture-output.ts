@@ -120,10 +120,17 @@ export type UnmappedSurfaceWarningCode = z.infer<
   typeof UnmappedSurfaceWarningCodeSchema
 >;
 
+export const UnmappedSurfaceWarningSeveritySchema = z.enum(["warn", "info"]);
+export type UnmappedSurfaceWarningSeverity = z.infer<
+  typeof UnmappedSurfaceWarningSeveritySchema
+>;
+
 export const UnmappedSurfaceWarningSchema = z.object({
   code: UnmappedSurfaceWarningCodeSchema,
   source: z.string().min(1),
   message: z.string().min(1),
+  severity: UnmappedSurfaceWarningSeveritySchema.default("warn"),
+  reason: z.string().min(1).optional(),
 });
 export type UnmappedSurfaceWarning = z.infer<
   typeof UnmappedSurfaceWarningSchema
@@ -183,6 +190,7 @@ export const ArchitectureOutputSchema = z.object({
   active_categories: z.array(CategoryIdSchema),
   excluded_categories: z.array(ExcludedCategorySchema),
   unmapped_surface_warnings: z.array(UnmappedSurfaceWarningSchema),
+  non_runtime_summary: z.record(z.string(), z.number().int().nonnegative()).default({}),
   non_runtime_env_vars: z.array(NonRuntimeEnvVarSchema).default([]),
   requirements: z.array(RequirementSchema),
 });

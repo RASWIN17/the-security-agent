@@ -121,13 +121,21 @@ export function sortExcludedCategories<T extends { category: string }>(
 }
 
 export function sortUnmappedSurfaceWarnings<
-  T extends { code: string; source: string; message: string },
+  T extends {
+    code: string;
+    source: string;
+    message: string;
+    severity?: string;
+    reason?: string;
+  },
 >(items: readonly T[]): T[] {
   return [...items].sort(
     (a, b) =>
       byteCompare(a.code, b.code) ||
       byteCompare(a.source, b.source) ||
-      byteCompare(a.message, b.message),
+      byteCompare(a.message, b.message) ||
+      byteCompare(a.severity ?? "warn", b.severity ?? "warn") ||
+      byteCompare(a.reason ?? "", b.reason ?? ""),
   );
 }
 

@@ -541,9 +541,9 @@ describe("Phase 2.4 — Multi-Language Feature Detector (U1–U3, F1–F15) & Bl
         "DYNAMIC_ENV_LOOKUP",
         "OPAQUE_DYNAMIC_EDGE",
         "UNRESOLVED_IMPORT",
-        "SKIPPED_FILE",
       ]),
     );
+    expect(res.non_runtime_summary).toEqual({ public: 1 });
   });
 
   it("activates F4 (multipart), F6 (AI env), F9 (RLS), F12 (PII column), and F14 (realtime) from grounded Engine 1 signals", () => {

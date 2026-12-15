@@ -21,7 +21,7 @@ const INFRA_PATH_REGEX =
 
 // AI, IDE, editor & build-cache dotfolders (checked right after infra_config)
 const DOTFOLDER_NON_RUNTIME_REGEX =
-  /(?:^|\/)(?:\.agents|\.agent|\.cursor|\.claude|\.windsurf|\.codex|\.gemini|\.copilot|\.aider|\.roo|\.cline|\.kiro|\.antigravity|\.vscode|\.idea|\.devcontainer|\.husky|\.changeset|\.storybook|\.next|\.nuxt|\.svelte-kit|\.turbo|\.cache|\.parcel-cache|\.vite|\.gradle|\.mvn|\.pytest_cache|\.mypy_cache|\.ruff_cache|__pycache__)\//i;
+  /(?:^|\/)(?:\.agents|\.agent|\.cursor|\.claude|\.windsurf|\.codex|\.gemini|\.copilot|\.aider(?:-desk)?|\.roo|\.cline|\.kiro|\.antigravity|\.vscode|\.idea|\.devcontainer|\.husky|\.changeset|\.storybook|\.next|\.nuxt|\.svelte-kit|\.turbo|\.cache|\.parcel-cache|\.vite|\.gradle|\.mvn|\.pytest_cache|\.mypy_cache|\.ruff_cache|__pycache__)\//i;
 
 // Repo dot-config & meta files (checked right after infra_config)
 const META_DOTFILE_NON_RUNTIME_REGEX =
@@ -46,9 +46,11 @@ const UNANCHORED_NON_RUNTIME_DIR_REGEX =
   /(?:^|\/)(?:tests?|__tests__|__mocks__|mocks|e2e|cypress|spec|src\/test)\//i;
 
 const ROOT_ANCHORED_NON_RUNTIME_DIR_REGEX =
-  /^(?:(?:apps|packages|services)\/[^/]+\/)?(?:fixtures|benchmarks|docs|scripts|migrations|db\/migrate|prisma\/migrations|alembic\/versions|examples|samples|demos|storybook|stories|coverage|reports|dist|build|out|target|vendor)\//i;
+  /^(?:(?:apps|packages|services)\/[^/]+\/)?(?:fixtures|benchmarks|baselines|docs|scripts|migrations|db\/migrate|prisma\/migrations|alembic\/versions|examples|samples|demos|storybook|stories|coverage|reports|dist|build|out|target|vendor)\//i;
 
 const REPO_ROOT_ONLY_NON_RUNTIME_DIR_REGEX = /^(?:audit|scratch)\//i;
+const ROOT_DATA_ARTIFACT_REGEX =
+  /^data\/.*\.(?:json|jsonl|ndjson|db|sqlite3?|bak(?:-[^/]+)?)$/i;
 
 const BUILD_TOOLING_CONFIG_REGEX =
   /(?:^|\/)(?:vite|next|tailwind|postcss|jest|vitest|webpack|rollup|eslint|prettier|babel|tsconfig|playwright|cypress)\.config\.[a-z0-9]+$/i;
@@ -178,7 +180,8 @@ export function classifyFileScope(input: ClassifyFileScopeInput): FileScope {
     if (
       UNANCHORED_NON_RUNTIME_DIR_REGEX.test(norm) ||
       ROOT_ANCHORED_NON_RUNTIME_DIR_REGEX.test(norm) ||
-      REPO_ROOT_ONLY_NON_RUNTIME_DIR_REGEX.test(norm)
+      REPO_ROOT_ONLY_NON_RUNTIME_DIR_REGEX.test(norm) ||
+      ROOT_DATA_ARTIFACT_REGEX.test(norm)
     ) {
       return "non_runtime";
     }
