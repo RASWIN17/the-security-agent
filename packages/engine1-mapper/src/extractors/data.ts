@@ -1357,8 +1357,16 @@ export async function extractDataAccessAndSchemas(
   entryPoints: readonly RouteEntryPoint[],
   jail: WorkspaceJail,
   codeParser: CodeParser,
-  options: { config?: Engine1Config } = {},
+  options: {
+    config?: Engine1Config;
+    readSource?: (relPath: string) => string;
+    onJsTsTree?: (pf: FileParseResult, tree: Tree, normalizedSource: string) => void;
+  } = {},
 ): Promise<DataExtractionResult> {
+  const readSourceText =
+    options.readSource ??
+    ((relPath: string) =>
+      fs.readFileSync(jail.assertExistingInsideJail(relPath), "utf8"));
   const directOps: DirectDbOperation[] = [];
   const externalSdkCalls: ExternalSdkCall[] = [];
   const schemaDdl: SchemaDdlRecord[] = [];
@@ -1383,10 +1391,9 @@ export async function extractDataAccessAndSchemas(
   for (const f of graph.files) {
     if (f.skipParse) continue;
     if (/\.sql$/i.test(f.path)) {
-      const safeAbs = jail.assertExistingInsideJail(f.path);
       sqlFileInputs.push({
         path: f.path,
-        content: fs.readFileSync(safeAbs, "utf8"),
+        content: readSourceText(f.path),
       });
     }
   }
@@ -1414,8 +1421,16 @@ export async function extractDataAccessAndSchemas(
   }
 
   // Parse JS/TS files ONCE and share trees across Drizzle pre-pass, Supabase client tracker, and main pass
-  const tsParsedList: Array<{ pf: FileParseResult; tree: Tree; root: Node }> = [];
-  const tsParsedByPath = new Map<string, { pf: FileParseResult; tree: Tree; root: Node }>();
+  const tsParsedList: Array<{
+    pf: FileParseResult;
+    tree: Tree;
+    root: Node;
+    normalizedSource: string;
+  }> = [];
+  const tsParsedByPath = new Map<
+    string,
+    { pf: FileParseResult; tree: Tree; root: Node; normalizedSource: string }
+  >();
 
   try {
     for (const pf of graph.parsed_files) {
@@ -1426,10 +1441,14 @@ export async function extractDataAccessAndSchemas(
       ) {
         continue;
       }
-      const absSafe = jail.assertExistingInsideJail(pf.path);
-      const source = fs.readFileSync(absSafe, "utf8");
+      const source = readSourceText(pf.path);
       const parsed = await codeParser.parse(source, pf.language);
-      const bundle = { pf, tree: parsed.tree, root: parsed.tree.rootNode };
+      const bundle = {
+        pf,
+        tree: parsed.tree,
+        root: parsed.tree.rootNode,
+        normalizedSource: parsed.normalizedSource,
+      };
       tsParsedList.push(bundle);
       tsParsedByPath.set(pf.path, bundle);
 
@@ -2448,9 +2467,8 @@ export async function extractDataAccessAndSchemas(
       if (cachedTs) {
         analyzeRoot(cachedTs.root);
       } else {
-        const absSafe = jail.assertExistingInsideJail(pf.path);
-        const source = fs.readFileSync(absSafe, "utf8");
-        await codeParser.withParsedTree(source, pf.language, (parsed) => {
+        const source = readSourceText(pf.path);
+        await codeParser.withParsedAst(source, pf.language, (parsed) => {
           analyzeRoot(parsed.tree.rootNode);
         });
       }
@@ -2619,6 +2637,11 @@ export async function extractDataAccessAndSchemas(
       }
     }
   }
+    if (options.onJsTsTree) {
+      for (const bundle of tsParsedList) {
+        options.onJsTsTree(bundle.pf, bundle.tree, bundle.normalizedSource);
+      }
+    }
   } finally {
     for (const item of tsParsedList) {
       item.tree.delete();
@@ -2812,8 +2835,7 @@ export async function extractDataAccessAndSchemas(
   for (const f of graph.files) {
     if (f.skipParse) continue;
     if (path.posix.basename(f.path) === "schema.prisma" || f.path.endsWith(".prisma")) {
-      const safeAbs = jail.assertExistingInsideJail(f.path);
-      const content = fs.readFileSync(safeAbs, "utf8");
+      const content = readSourceText(f.path);
       prismaModels.push(...parsePrismaSchema(f.path, content));
     }
   }

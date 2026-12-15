@@ -20,6 +20,7 @@ import {
 } from "./adapter.js";
 import YAML from "yaml";
 import { normalizeLF } from "../utils/determinism.js";
+import type { SupportedLanguage } from "../parser.js";
 
 const MULTIPART_PACKAGES = new Set([
   "multer",
@@ -101,7 +102,10 @@ export function extractJsDirectivesFromTree(rootNode: Node): DirectiveKind[] {
  * Inspects a JS/TS/JSX/TSX AST for multipart upload signals and SSE/WebSocket
  * realtime signals (zero regex on source code).
  */
-export function detectJsMultipartAndRealtime(rootNode: Node): {
+export function detectJsMultipartAndRealtime(
+  rootNode: Node,
+  options: { hasRealtimeOverride?: boolean } = {},
+): {
   hasMultipart: boolean;
   hasRealtime: boolean;
 } {
@@ -167,8 +171,122 @@ export function detectJsMultipartAndRealtime(rootNode: Node): {
     cursor.delete();
   }
 
-  const hasRealtime = extractJsRealtimeAndRouteConfig(rootNode, "").hasFileRealtime;
+  const hasRealtime =
+    options.hasRealtimeOverride !== undefined
+      ? options.hasRealtimeOverride
+      : extractJsRealtimeAndRouteConfig(rootNode, "").hasFileRealtime;
   return { hasMultipart, hasRealtime };
+}
+
+function extractDirectivesAndMultipartSinglePass(
+  rootNode: Node,
+  hasRealtimeOverride?: boolean,
+): {
+  directives: DirectiveKind[];
+  hasMultipart: boolean;
+  hasRealtime: boolean;
+} {
+  const directives = new Set<DirectiveKind>();
+  let hasMultipart = false;
+
+  // 1. Module prologue directives
+  for (const child of rootNode.namedChildren) {
+    if (!child) continue;
+    if (child.type === "comment" || child.type === "hash_bang_line") continue;
+    if (child.type === "expression_statement") {
+      const expr = child.namedChildren.find((c): c is Node => c !== null);
+      const val = expr ? unquoteJsString(expr) : null;
+      if (val === "use client" || val === "use server") {
+        directives.add(val);
+        continue;
+      }
+    }
+    break;
+  }
+
+  // 2. Single AST walk for both inline `"use server"` statement blocks and multipart signals
+  const cursor = rootNode.walk();
+  try {
+    let visiting = true;
+    while (visiting) {
+      const node = cursor.currentNode;
+      if (!directives.has("use server") && node.type === "statement_block") {
+        for (const child of node.namedChildren) {
+          if (!child) continue;
+          if (child.type === "comment") continue;
+          if (child.type === "expression_statement") {
+            const expr = child.namedChildren.find((c): c is Node => c !== null);
+            if (expr && unquoteJsString(expr) === "use server") {
+              directives.add("use server");
+            }
+          }
+          break;
+        }
+      } else if (!hasMultipart) {
+        if (node.type === "import_statement") {
+          const src = node.childForFieldName("source");
+          const spec = src ? unquoteJsString(src) : null;
+          if (spec && MULTIPART_PACKAGES.has(spec)) {
+            hasMultipart = true;
+          }
+        } else if (node.type === "call_expression") {
+          const fn = node.childForFieldName("function");
+          const args = node.childForFieldName("arguments");
+          if (fn?.type === "identifier") {
+            if (fn.text === "require" && args) {
+              const first = args.namedChildren.find((c): c is Node => c !== null);
+              const spec = first ? unquoteJsString(first) : null;
+              if (spec && MULTIPART_PACKAGES.has(spec)) {
+                hasMultipart = true;
+              }
+            } else if (MULTIPART_PACKAGES.has(fn.text)) {
+              hasMultipart = true;
+            }
+          } else if (fn?.type === "member_expression") {
+            const prop = fn.childForFieldName("property")?.text;
+            if (prop === "formData") {
+              hasMultipart = true;
+            }
+          }
+        } else if (node.type === "new_expression") {
+          const ctor = node.childForFieldName("constructor")?.text ?? "";
+          const leaf = ctor.split(".").pop() ?? ctor;
+          if (leaf === "FormData" || leaf === "Busboy" || leaf === "IncomingForm") {
+            hasMultipart = true;
+          }
+        } else if (node.type === "string" || node.type === "template_string") {
+          const strVal = unquoteJsString(node);
+          if (strVal !== null && strVal.toLowerCase().includes("multipart/form-data")) {
+            hasMultipart = true;
+          }
+        }
+      }
+
+      if (directives.has("use server") && hasMultipart) {
+        break;
+      }
+
+      if (cursor.gotoFirstChild()) continue;
+      while (!cursor.gotoNextSibling()) {
+        if (!cursor.gotoParent()) {
+          visiting = false;
+          break;
+        }
+      }
+    }
+  } finally {
+    cursor.delete();
+  }
+
+  const hasRealtime =
+    hasRealtimeOverride !== undefined
+      ? hasRealtimeOverride
+      : extractJsRealtimeAndRouteConfig(rootNode, "").hasFileRealtime;
+  return {
+    directives: sortUtf8([...directives]) as DirectiveKind[],
+    hasMultipart,
+    hasRealtime,
+  };
 }
 
 function detectNpmFramework(allDepNames: ReadonlySet<string>): PackageFramework {
@@ -582,14 +700,17 @@ export class JavaScriptLanguageAdapter implements LanguageAdapter {
     ast: Tree | null,
     _source: string,
     _filePath: string,
+    options?: { language?: SupportedLanguage; hasRealtimeOverride?: boolean },
   ): AdapterFileResult {
     const result = emptyAdapterFileResult();
     if (!ast) return result;
-    const root = ast.rootNode;
-    result.directives = extractJsDirectivesFromTree(root);
-    const signals = detectJsMultipartAndRealtime(root);
-    result.hasMultipart = signals.hasMultipart;
-    result.hasRealtime = signals.hasRealtime;
+    const single = extractDirectivesAndMultipartSinglePass(
+      ast.rootNode,
+      options?.hasRealtimeOverride,
+    );
+    result.directives = single.directives;
+    result.hasMultipart = single.hasMultipart;
+    result.hasRealtime = single.hasRealtime;
     return result;
   }
 

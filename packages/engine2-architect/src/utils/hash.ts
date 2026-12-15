@@ -4,7 +4,17 @@ import crypto from "node:crypto";
  * True UTF-8 byte-order comparator (`Buffer.compare`), NEVER `localeCompare` or `Intl.Collator`.
  */
 export function byteCompare(a: string, b: string): number {
-  return Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
+  if (a === b) return 0;
+  const len = a.length < b.length ? a.length : b.length;
+  for (let i = 0; i < len; i++) {
+    const ca = a.charCodeAt(i);
+    const cb = b.charCodeAt(i);
+    if (ca >= 0x80 || cb >= 0x80) {
+      return Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
+    }
+    if (ca !== cb) return ca - cb;
+  }
+  return a.length - b.length;
 }
 
 /**
@@ -30,20 +40,27 @@ export function canonicalJson(value: unknown): string {
     return JSON.stringify(value);
   }
   if (Array.isArray(value)) {
-    const parts = value.map((item) =>
-      item === undefined ? "null" : canonicalJson(item),
-    );
-    return `[${parts.join(",")}]`;
+    let out = "[";
+    for (let i = 0; i < value.length; i++) {
+      if (i > 0) out += ",";
+      const item = value[i];
+      out += item === undefined ? "null" : canonicalJson(item);
+    }
+    return out + "]";
   }
   const rec = value as Record<string, unknown>;
   const keys = Object.keys(rec).sort(byteCompare);
-  const entries: string[] = [];
-  for (const key of keys) {
+  let out = "{";
+  let first = true;
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i]!;
     const propVal = rec[key];
     if (propVal === undefined) continue;
-    entries.push(`${JSON.stringify(key)}:${canonicalJson(propVal)}`);
+    if (!first) out += ",";
+    first = false;
+    out += JSON.stringify(key) + ":" + canonicalJson(propVal);
   }
-  return `{${entries.join(",")}}`;
+  return out + "}";
 }
 
 /**

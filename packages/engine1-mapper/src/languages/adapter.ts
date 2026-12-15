@@ -122,7 +122,7 @@ export interface LanguageAdapter {
     ast: Tree | null,
     source: string,
     filePath: string,
-    options?: { language?: SupportedLanguage },
+    options?: { language?: SupportedLanguage; hasRealtimeOverride?: boolean },
   ): AdapterFileResult | Promise<AdapterFileResult>;
   parseManifests(
     repoFiles: readonly RepoFileInput[],

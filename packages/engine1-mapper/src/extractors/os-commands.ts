@@ -358,6 +358,7 @@ export function extractJsOsCommandCalls(
   const defaultCallableBindings = new Map<string, string>();
   const namedSinkBindings = new Map<string, { api: string; module: string }>();
   const localConstObjects = new Map<string, Node>();
+  let sawPotentialDirectSink = false;
 
   const registerPatternFromModule = (pattern: Node | null, modName: string): void => {
     if (!pattern) return;
@@ -471,6 +472,20 @@ export function extractJsOsCommandCalls(
           }
         }
       } else if (node.type === "call_expression") {
+        // Track direct inline `require("<pkg>").spawn(...)` / `require("execa")(...)`
+        const directFn = unwrapTransparent(node.childForFieldName("function"));
+        if (directFn?.type === "member_expression") {
+          const obj = unwrapAwaitAndTransparent(directFn.childForFieldName("object"));
+          if (obj && obj.type !== "identifier") {
+            const modSpec = extractRequireOrDynamicImportSpec(obj, allowedModules);
+            if (modSpec) sawPotentialDirectSink = true;
+          }
+        } else if (directFn?.type === "call_expression") {
+          const modSpec = extractRequireOrDynamicImportSpec(directFn, allowedModules);
+          if (modSpec && !isChildProcessModule(modSpec)) {
+            sawPotentialDirectSink = true;
+          }
+        }
         // `import("node:child_process").then(({ spawn }) => ...)`
         const fn = node.childForFieldName("function");
         const args = node.childForFieldName("arguments");
@@ -523,6 +538,15 @@ export function extractJsOsCommandCalls(
     }
   } finally {
     cursor1.delete();
+  }
+
+  if (
+    !sawPotentialDirectSink &&
+    namespaceBindings.size === 0 &&
+    defaultCallableBindings.size === 0 &&
+    namedSinkBindings.size === 0
+  ) {
+    return { calls: [], callsBySymbol: new Map() };
   }
 
   // Pass 2: Match sink call expressions

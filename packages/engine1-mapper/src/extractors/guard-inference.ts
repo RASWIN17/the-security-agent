@@ -203,10 +203,25 @@ function is401Or403NumberNode(node: Node | null): boolean {
 
 function nodeContainsProcessEnv(node: Node | null): boolean {
   if (!node) return false;
-  for (const me of node.descendantsOfType(["member_expression", "subscript_expression"])) {
-    if (!me) continue;
-    const obj = me.childForFieldName("object");
-    if (obj?.text === "process.env") return true;
+  const cursor = node.walk();
+  try {
+    let visiting = true;
+    while (visiting) {
+      const cur = cursor.currentNode;
+      if (cur.type === "member_expression" || cur.type === "subscript_expression") {
+        const obj = cur.childForFieldName("object");
+        if (obj?.text === "process.env") return true;
+      }
+      if (cursor.gotoFirstChild()) continue;
+      while (!cursor.gotoNextSibling()) {
+        if (!cursor.gotoParent()) {
+          visiting = false;
+          break;
+        }
+      }
+    }
+  } finally {
+    cursor.delete();
   }
   return false;
 }
@@ -409,120 +424,162 @@ function analyzeFunctionBodyFacts(fnNode: Node): SymbolGuardFacts {
 
   const body = fnNode.childForFieldName("body") ?? fnNode;
   const envDerivedVars = new Set<string>();
+  const timingSafeArgs: Node[] = [];
+  const binaryComparisons: Array<{ left: Node | null; right: Node | null }> = [];
 
-  // Pass 1: collect local variables initialized from `process.env.*`
-  const collectEnvVars = (n: Node): void => {
-    if (n.id !== body.id && FUNCTION_TYPES.has(n.type)) return;
-    if (n.type === "variable_declarator") {
-      const nm = n.childForFieldName("name");
-      const vl = n.childForFieldName("value");
-      if (nm?.type === "identifier" && nodeContainsProcessEnv(vl)) {
-        envDerivedVars.add(nm.text);
-      }
-    }
-    for (const c of n.namedChildren) {
-      if (c) collectEnvVars(c);
-    }
-  };
-  collectEnvVars(body);
+  // Single linear cursor pass over non-nested function body (eliminates O(N^2) sub-walkers)
+  const cursor = body.walk();
+  try {
+    let visiting = true;
+    while (visiting) {
+      const n = cursor.currentNode;
+      const isNestedFn = n.id !== body.id && FUNCTION_TYPES.has(n.type);
 
-  // Pass 2: collect AST facts
-  const visit = (n: Node): void => {
-    if (n.id !== body.id && FUNCTION_TYPES.has(n.type)) return;
+      if (!isNestedFn) {
+        if (n.type === "variable_declarator") {
+          const nm = n.childForFieldName("name");
+          const vl = n.childForFieldName("value");
+          if (nm?.type === "identifier" && vl && nodeContainsProcessEnv(vl)) {
+            envDerivedVars.add(nm.text);
+          }
+        } else if (n.type === "call_expression") {
+          const fn = n.childForFieldName("function");
+          const args = n.childForFieldName("arguments");
+          const fnText = fn?.text ?? "";
+          const leaf = fnText.split(".").pop() ?? fnText;
 
-    if (n.type === "call_expression") {
-      const fn = n.childForFieldName("function");
-      const args = n.childForFieldName("arguments");
-      const fnText = fn?.text ?? "";
-      const leaf = fnText.split(".").pop() ?? fnText;
+          if (leaf === "timingSafeEqual") {
+            facts.hasTimingSafeEqual = true;
+            if (args) timingSafeArgs.push(args);
+          }
 
-      if (leaf === "timingSafeEqual") {
-        facts.hasTimingSafeEqual = true;
-        if (args) {
-          const argText = args.text;
           if (
-            nodeContainsProcessEnv(args) ||
-            [...envDerivedVars].some((v) =>
-              new RegExp(`\\b${v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(argText),
-            )
+            (fn?.type === "member_expression" &&
+              ((fn.childForFieldName("property")?.text === "verify" &&
+                (fn.childForFieldName("object")?.text?.toLowerCase().includes("jwt") ||
+                  fn.childForFieldName("object")?.text?.toLowerCase().includes("argon2"))) ||
+                ((fn.childForFieldName("property")?.text === "compare" ||
+                  fn.childForFieldName("property")?.text === "compareSync") &&
+                  fn.childForFieldName("object")?.text?.toLowerCase().includes("bcrypt")))) ||
+            leaf === "jwtVerify" ||
+            leaf === "verifyJwt" ||
+            leaf === "verifyJWT"
           ) {
-            facts.hasEnvSecretCompare = true;
+            facts.hasJwtOrBcryptVerify = true;
+          }
+
+          if (fn?.type === "identifier" && leaf === "cookies") {
+            facts.readsCookie = true;
+          } else if (fn?.type === "member_expression") {
+            const prop = fn.childForFieldName("property")?.text ?? "";
+            const objText = fn.childForFieldName("object")?.text ?? "";
+            const objLower = objText.toLowerCase();
+
+            if ((prop === "getUser" || prop === "getSession") && objText.endsWith("auth")) {
+              facts.callsSessionAuth = true;
+              facts.readsCookie = true;
+            }
+            if (prop === "eq") {
+              if (objText.includes(".from(") || objText.includes(".select(")) {
+                facts.hasAstDbEqLookup = true;
+              }
+            }
+            if (prop === "get" && objLower.includes("header") && args) {
+              const first = args.namedChildren.find((c): c is Node => c !== null) ?? null;
+              const s = unquoteStaticString(unwrapExpr(first));
+              if (s) {
+                const sLower = s.trim().toLowerCase();
+                if (AUTH_HEADER_NAMES.has(sLower)) {
+                  facts.readsAuthHeader = true;
+                } else if (sLower === "cookie") {
+                  facts.readsCookie = true;
+                }
+              }
+            } else if (prop === "get" && objLower.includes("cookie")) {
+              facts.readsCookie = true;
+            }
+          }
+          if (leaf === "getServerSession") {
+            facts.callsSessionAuth = true;
+          }
+        } else if (n.type === "subscript_expression") {
+          const objText = n.childForFieldName("object")?.text ?? "";
+          const idx = n.childForFieldName("index");
+          if (idx && objText.toLowerCase().includes("header")) {
+            const s = unquoteStaticString(unwrapExpr(idx));
+            if (s && AUTH_HEADER_NAMES.has(s.trim().toLowerCase())) {
+              facts.readsAuthHeader = true;
+            }
+          }
+        } else if (n.type === "member_expression") {
+          const objText = n.childForFieldName("object")?.text ?? "";
+          const propLower = n.childForFieldName("property")?.text?.toLowerCase() ?? "";
+          if (objText.toLowerCase().includes("header")) {
+            if (propLower === "authorization") facts.readsAuthHeader = true;
+            else if (propLower === "cookie") facts.readsCookie = true;
+          }
+        } else if (n.type === "binary_expression") {
+          const op = n.childForFieldName("operator")?.text;
+          if (op === "===" || op === "!==" || op === "==" || op === "!=") {
+            binaryComparisons.push({
+              left: unwrapExpr(n.childForFieldName("left")),
+              right: unwrapExpr(n.childForFieldName("right")),
+            });
+          }
+        } else if (n.type === "pair" && !facts.returns401Or403) {
+          const k = n.childForFieldName("key")?.text;
+          const v = n.childForFieldName("value");
+          if ((k === "status" || k === "statusCode") && is401Or403NumberNode(v)) {
+            facts.returns401Or403 = true;
+          }
+        } else if (n.type === "return_statement" && !facts.returns401Or403) {
+          if (branchReturns401Or403(n).matched) {
+            facts.returns401Or403 = true;
           }
         }
+
+        if (cursor.gotoFirstChild()) continue;
       }
 
-      if (
-        (fn?.type === "member_expression" &&
-          ((fn.childForFieldName("property")?.text === "verify" &&
-            (fn.childForFieldName("object")?.text?.toLowerCase().includes("jwt") ||
-              fn.childForFieldName("object")?.text?.toLowerCase().includes("argon2"))) ||
-            ((fn.childForFieldName("property")?.text === "compare" ||
-              fn.childForFieldName("property")?.text === "compareSync") &&
-              fn.childForFieldName("object")?.text?.toLowerCase().includes("bcrypt")))) ||
-        leaf === "jwtVerify" ||
-        leaf === "verifyJwt" ||
-        leaf === "verifyJWT"
-      ) {
-        facts.hasJwtOrBcryptVerify = true;
-      }
-
-      if (
-        fn?.type === "member_expression" &&
-        (fn.childForFieldName("property")?.text === "getUser" ||
-          fn.childForFieldName("property")?.text === "getSession") &&
-        (fn.childForFieldName("object")?.text ?? "").endsWith("auth")
-      ) {
-        facts.callsSessionAuth = true;
-      }
-      if (leaf === "getServerSession") {
-        facts.callsSessionAuth = true;
-      }
-
-      if (fn?.type === "member_expression" && fn.childForFieldName("property")?.text === "eq") {
-        const chainText = fn.childForFieldName("object")?.text ?? "";
-        if (chainText.includes(".from(") || chainText.includes(".select(")) {
-          facts.hasAstDbEqLookup = true;
+      while (!cursor.gotoNextSibling()) {
+        if (!cursor.gotoParent()) {
+          visiting = false;
+          break;
         }
       }
+    }
+  } finally {
+    cursor.delete();
+  }
 
-      if (exprIsAuthHeaderRead(n)) facts.readsAuthHeader = true;
-      if (exprIsCookieOrSessionRead(n)) facts.readsCookie = true;
-    } else if (n.type === "member_expression" || n.type === "subscript_expression") {
-      if (exprIsAuthHeaderRead(n)) facts.readsAuthHeader = true;
-      if (exprIsCookieOrSessionRead(n)) facts.readsCookie = true;
-    } else if (n.type === "binary_expression") {
-      const op = n.childForFieldName("operator")?.text;
-      if (op === "===" || op === "!==" || op === "==" || op === "!=") {
-        const left = unwrapExpr(n.childForFieldName("left"));
-        const right = unwrapExpr(n.childForFieldName("right"));
-        const sideIsEnv = (s: Node | null): boolean => {
-          if (!s) return false;
-          if (nodeContainsProcessEnv(s)) return true;
-          if (s.type === "identifier" && envDerivedVars.has(s.text)) return true;
-          return false;
-        };
-        if (sideIsEnv(left) || sideIsEnv(right)) {
-          facts.hasEnvSecretCompare = true;
-        }
-      }
-    } else if (n.type === "pair") {
-      const k = n.childForFieldName("key")?.text;
-      const v = n.childForFieldName("value");
-      if ((k === "status" || k === "statusCode") && is401Or403NumberNode(v)) {
-        facts.returns401Or403 = true;
-      }
-    } else if (n.type === "return_statement") {
-      if (branchReturns401Or403(n).matched) {
-        facts.returns401Or403 = true;
+  for (const args of timingSafeArgs) {
+    const argText = args.text;
+    if (
+      nodeContainsProcessEnv(args) ||
+      [...envDerivedVars].some((v) =>
+        new RegExp(`\\b${v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(argText),
+      )
+    ) {
+      facts.hasEnvSecretCompare = true;
+      break;
+    }
+  }
+
+  if (!facts.hasEnvSecretCompare) {
+    const sideIsEnv = (s: Node | null): boolean => {
+      if (!s) return false;
+      if (nodeContainsProcessEnv(s)) return true;
+      if (s.type === "identifier" && envDerivedVars.has(s.text)) return true;
+      return false;
+    };
+    for (const cmp of binaryComparisons) {
+      if (sideIsEnv(cmp.left) || sideIsEnv(cmp.right)) {
+        facts.hasEnvSecretCompare = true;
+        break;
       }
     }
+  }
 
-    for (const c of n.namedChildren) {
-      if (c) visit(c);
-    }
-  };
-
-  visit(body);
   return facts;
 }
 
@@ -827,9 +884,21 @@ export function extractJsGuardInferenceData(
   rootNode: Node,
   filePath: string,
   symbols: readonly ExtractedSymbol[],
+  options: {
+    candidateHandlerIds?: ReadonlySet<string>;
+    neededSymbolIds?: ReadonlySet<string>;
+  } = {},
 ): FileGuardInferenceData {
   const factsBySymbol = new Map<string, SymbolGuardFacts>();
   const gateCandidatesByHandler = new Map<string, HandlerGuardGateCandidate[]>();
+  if (symbols.length === 0) {
+    return { factsBySymbol, gateCandidatesByHandler };
+  }
+  const hasCandidateFilter = options.candidateHandlerIds !== undefined;
+  const hasNeededFilter = options.neededSymbolIds !== undefined;
+  if (hasNeededFilter && !symbols.some((s) => options.neededSymbolIds!.has(s.symbol_id))) {
+    return { factsBySymbol, gateCandidatesByHandler };
+  }
 
   // Match AST function nodes to ExtractedSymbols by start_line + start_col
   const symbolByStart = new Map<string, ExtractedSymbol>();
@@ -865,10 +934,15 @@ export function extractJsGuardInferenceData(
           }
         }
         if (matchedSym) {
-          factsBySymbol.set(matchedSym.symbol_id, analyzeFunctionBodyFacts(node));
-          const gates = collectHandlerGateCandidates(node, matchedSym.symbol_id);
-          if (gates.length > 0) {
-            gateCandidatesByHandler.set(matchedSym.symbol_id, gates);
+          const symId = matchedSym.symbol_id;
+          if (!hasNeededFilter || options.neededSymbolIds!.has(symId)) {
+            factsBySymbol.set(symId, analyzeFunctionBodyFacts(node));
+          }
+          if (!hasCandidateFilter || options.candidateHandlerIds!.has(symId)) {
+            const gates = collectHandlerGateCandidates(node, symId);
+            if (gates.length > 0) {
+              gateCandidatesByHandler.set(symId, gates);
+            }
           }
         }
       }

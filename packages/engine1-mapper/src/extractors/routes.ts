@@ -495,8 +495,40 @@ function detectNextBodyModeFromNode(node: Node): HttpBodyMode {
   return "none";
 }
 
-function collectJsTsValidatorVars(rootNode: Node): Set<string> {
-  const vars = new Set<string>();
+function unwrapTsExprTop(node: Node | null): Node | null {
+  let cur = node;
+  while (cur) {
+    if (
+      cur.type === "parenthesized_expression" ||
+      cur.type === "as_expression" ||
+      cur.type === "satisfies_expression" ||
+      cur.type === "type_assertion" ||
+      cur.type === "non_null_expression"
+    ) {
+      const inner =
+        cur.childForFieldName("expression") ??
+        cur.namedChildren.find((c): c is Node => c !== null) ??
+        null;
+      if (!inner || inner.id === cur.id) break;
+      cur = inner;
+      continue;
+    }
+    break;
+  }
+  return cur;
+}
+
+interface JsTsPass1Ast {
+  validatorVars: Set<string>;
+  moduleExportsObjects: Array<{ right: Node; line: number }>;
+  expressFastifyDecls: Array<{ name: string; fnText: string }>;
+}
+
+function collectJsTsPass1Ast(rootNode: Node): JsTsPass1Ast {
+  const validatorVars = new Set<string>();
+  const moduleExportsObjects: Array<{ right: Node; line: number }> = [];
+  const expressFastifyDecls: Array<{ name: string; fnText: string }> = [];
+
   const cursor = rootNode.walk();
   try {
     let visiting = true;
@@ -515,13 +547,35 @@ function collectJsTsValidatorVars(rootNode: Node): Set<string> {
             valText.includes("Joi.object(") ||
             valText.includes("v.object(")
           ) {
-            vars.add(name.text);
+            validatorVars.add(name.text);
+          }
+          if (val.type === "call_expression") {
+            const fn = val.childForFieldName("function")?.text ?? "";
+            if (
+              fn === "express" ||
+              fn === "express.Router" ||
+              fn === "Router" ||
+              fn === "fastify" ||
+              fn === "Fastify"
+            ) {
+              expressFastifyDecls.push({ name: name.text, fnText: fn });
+            }
+          }
+        }
+      } else if (cur.type === "assignment_expression") {
+        const left = cur.childForFieldName("left");
+        if (left?.text === "module.exports") {
+          const right = unwrapTsExprTop(cur.childForFieldName("right"));
+          if (right?.type === "object") {
+            moduleExportsObjects.push({
+              right,
+              line: cur.startPosition.row + 1,
+            });
           }
         }
       } else if (cur.type === "class_declaration") {
         const name = cur.childForFieldName("name");
         if (name) {
-          // Check class-validator decorators inside class body
           const body = cur.childForFieldName("body");
           if (body) {
             for (const dec of body.descendantsOfType("decorator")) {
@@ -532,7 +586,7 @@ function collectJsTsValidatorVars(rootNode: Node): Set<string> {
                   ? firstNamed.childForFieldName("function")?.text
                   : firstNamed?.text;
               if (decName && CLASS_VALIDATOR_DECORATORS.has(decName)) {
-                vars.add(name.text);
+                validatorVars.add(name.text);
                 break;
               }
             }
@@ -550,7 +604,7 @@ function collectJsTsValidatorVars(rootNode: Node): Set<string> {
   } finally {
     cursor.delete();
   }
-  return vars;
+  return { validatorVars, moduleExportsObjects, expressFastifyDecls };
 }
 
 function collectPydanticModels(rootNode: Node): Set<string> {
@@ -768,6 +822,7 @@ function extractPagesBodyParserDisabled(rootNode: Node): boolean {
  */
 export interface ExtractRoutesOptions {
   config?: Engine1Config;
+  readSource?: (relPath: string) => string;
 }
 
 export async function extractRoutesAndGuards(
@@ -964,12 +1019,16 @@ export async function extractRoutesAndGuards(
     return `${filePath}::<anonymous>@L${exprNode.startPosition.row + 1}`;
   }
 
+  const readSourceText =
+    options.readSource ??
+    ((relPath: string) =>
+      fs.readFileSync(jail.assertExistingInsideJail(relPath), "utf8"));
+
   // Pass 1: Parse each code file AST once and extract framework constructs
   for (const pf of graph.parsed_files) {
-    const absSafe = jail.assertExistingInsideJail(pf.path);
-    const source = fs.readFileSync(absSafe, "utf8");
+    const source = readSourceText(pf.path);
 
-    await codeParser.withParsedTree(source, pf.language, (parsed) => {
+    await codeParser.withParsedAst(source, pf.language, (parsed) => {
       const root = parsed.tree.rootNode;
 
       if (
@@ -977,7 +1036,8 @@ export async function extractRoutesAndGuards(
         pf.language === "tsx" ||
         pf.language === "javascript"
       ) {
-        const validatorVars = collectJsTsValidatorVars(root);
+        const pass1Ast = collectJsTsPass1Ast(root);
+        const validatorVars = pass1Ast.validatorVars;
         jsValidatorVarsByFile.set(pf.path, validatorVars);
 
         // --- Next.js proxy.{ts,...} and middleware.{ts,...} ---
@@ -1429,13 +1489,8 @@ export async function extractRoutesAndGuards(
           }
 
           // Also support CommonJS `module.exports = { POST: ... }` default object props
-          for (const assign of root.descendantsOfType("assignment_expression")) {
-            if (!assign) continue;
-            const left = assign.childForFieldName("left");
-            const right = unwrapTsExpr(assign.childForFieldName("right"));
-            if (left?.text === "module.exports" && right?.type === "object") {
-              indexDefaultObjectProps(right, assign.startPosition.row + 1);
-            }
+          for (const expObj of pass1Ast.moduleExportsObjects) {
+            indexDefaultObjectProps(expObj.right, expObj.line);
           }
 
           // Record Next.js App Router route files for Pass 1.5 resolution
@@ -1583,13 +1638,8 @@ export async function extractRoutesAndGuards(
         const hasFastifyImport = pf.imports.some((i) => i.specifier === "fastify");
 
         // Discover `const app = express()`, `const router = express.Router()`, `const app = fastify()`
-        for (const vd of root.descendantsOfType("variable_declarator")) {
-          if (!vd) continue;
-          const nameNode = vd.childForFieldName("name");
-          const valNode = vd.childForFieldName("value");
-          if (!nameNode || nameNode.type !== "identifier" || !valNode) continue;
-          if (valNode.type !== "call_expression") continue;
-          const fn = valNode.childForFieldName("function")?.text ?? "";
+        for (const decl of pass1Ast.expressFastifyDecls) {
+          const fn = decl.fnText;
           if (
             fn === "express" ||
             fn === "express.Router" ||
@@ -1597,23 +1647,23 @@ export async function extractRoutesAndGuards(
           ) {
             const info: JsRouterInfo = {
               filePath: pf.path,
-              varName: nameNode.text,
+              varName: decl.name,
               framework: "express",
               middlewares: [],
               mounts: [],
               routes: [],
             };
-            localRouters.set(nameNode.text, info);
+            localRouters.set(decl.name, info);
           } else if (fn === "fastify" || fn === "Fastify") {
             const info: JsRouterInfo = {
               filePath: pf.path,
-              varName: nameNode.text,
+              varName: decl.name,
               framework: "fastify",
               middlewares: [],
               mounts: [],
               routes: [],
             };
-            localRouters.set(nameNode.text, info);
+            localRouters.set(decl.name, info);
           }
         }
 

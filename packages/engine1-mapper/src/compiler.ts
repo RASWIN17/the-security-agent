@@ -21,6 +21,7 @@ import {
 } from "./extractors/data.js";
 import {
   extractEnvAndConfigs,
+  extractJsTsEnvLookupsFromRoot,
   type DockerComposeService,
   type DockerfileConfig,
   type DynamicEnvLookup,
@@ -674,34 +675,226 @@ export async function compileCodebaseMap(
       config: options.config,
     });
 
+    const sourceTextCache = new Map<string, string>();
+    const walkedEnvSet = new Set(
+      graph.files.filter((f) => f.isEnvFile).map((f) => f.path),
+    );
+    const readSourceText = (relPath: string): string => {
+      let cached = sourceTextCache.get(relPath);
+      if (cached === undefined) {
+        const safeAbs = jail.assertExistingInsideJail(relPath);
+        cached = fs.readFileSync(safeAbs, "utf8");
+        if (!walkedEnvSet.has(relPath)) {
+          sourceTextCache.set(relPath, cached);
+        }
+      }
+      return cached;
+    };
+
     const routes = await extractRoutesAndGuards(graph, jail, codeParser, {
       config: options.config,
+      readSource: readSourceText,
     });
+
+    // Precompute route-reachable symbols/files from graph.call_graph for targeted guard-inference & body-mode extraction
+    const preCallAdj = new Map<string, string[]>();
+    for (const edge of graph.call_graph) {
+      let list = preCallAdj.get(edge.caller_symbol_id);
+      if (!list) {
+        list = [];
+        preCallAdj.set(edge.caller_symbol_id, list);
+      }
+      list.push(edge.callee_symbol_id);
+    }
+    const candidateHandlerIds = new Set<string>();
+    const guardNeededSymbolIds = new Set<string>();
+    const bodyModeNeededFiles = new Set<string>();
+    const symFileById = new Map<string, string>();
+    for (const pf of graph.parsed_files) {
+      for (const s of pf.symbols) symFileById.set(s.symbol_id, pf.path);
+    }
+    for (const ep of routes.entry_points) {
+      candidateHandlerIds.add(ep.handler_symbol_id);
+      // Guard inference examines handler + up to 3 call hops (1 to guard + 2 inside guard)
+      const gSeen = new Map<string, number>([[ep.handler_symbol_id, 0]]);
+      const gQueue: Array<{ id: string; d: number }> = [
+        { id: ep.handler_symbol_id, d: 0 },
+      ];
+      while (gQueue.length > 0) {
+        const cur = gQueue.shift()!;
+        guardNeededSymbolIds.add(cur.id);
+        if (cur.d >= 3) continue;
+        for (const nxt of preCallAdj.get(cur.id) ?? []) {
+          if (!gSeen.has(nxt)) {
+            gSeen.set(nxt, cur.d + 1);
+            gQueue.push({ id: nxt, d: cur.d + 1 });
+          }
+        }
+      }
+      if (ep.framework === "nextjs_app") {
+        bodyModeNeededFiles.add(ep.file_path);
+        if (ep.reexport_of) bodyModeNeededFiles.add(ep.reexport_of.file);
+        const bSeen = new Set<string>([ep.handler_symbol_id]);
+        const bStack = [ep.handler_symbol_id];
+        while (bStack.length > 0) {
+          const cur = bStack.pop()!;
+          const fPath = symFileById.get(cur);
+          if (fPath) bodyModeNeededFiles.add(fPath);
+          for (const nxt of preCallAdj.get(cur) ?? []) {
+            if (!bSeen.has(nxt)) {
+              bSeen.add(nxt);
+              bStack.push(nxt);
+            }
+          }
+        }
+      }
+    }
+
+    // State populated directly during data.ts's shared JS/TS AST pass
+    const fileMetaByPath = new Map<
+      string,
+      { directives: DirectiveKind[]; hasMultipart: boolean; hasRealtime: boolean }
+    >();
+    const parsedSymbolsByPath = new Map(
+      graph.parsed_files.map((pf) => [pf.path, pf.symbols]),
+    );
+    const realtimeSignalsBySymbol = new Map<string, RouteRealtimeSignal[]>();
+    const proxyBufferingDisabledSymbols = new Set<string>();
+    const moduleRealtimeSignalsByFile = new Map<string, RouteRealtimeSignal[]>();
+    const routeConfigByFile = new Map<string, RouteConfigRecord>();
+    const allowedOsCommandModules = resolveOsCommandModules(options.config);
+    const allOsCommandCalls: OsCommandCall[] = [];
+    const osCommandCallsBySymbol = new Map<string, OsCommandCall[]>();
+    const guardFactsBySymbol = new Map<string, SymbolGuardFacts>();
+    const gateCandidatesByHandler = new Map<string, HandlerGuardGateCandidate[]>();
+    const bodyReadSummariesBySymbol = new Map<string, FunctionBodyReadSummary>();
+    const processedJsTsFiles = new Set<string>();
+    const preEnvFilesProcessed = new Set<string>();
+    const preEnvOccurrences: Array<{ name: string; source: EnvVarSource }> = [];
+    const preEnvDynamicLookups: DynamicEnvLookup[] = [];
+
     const data = await extractDataAccessAndSchemas(
       graph,
       routes.entry_points,
       jail,
       codeParser,
-      { config: options.config },
+      {
+        config: options.config,
+        readSource: readSourceText,
+        onJsTsTree: (pf, tree, normSrc) => {
+          processedJsTsFiles.add(pf.path);
+          preEnvFilesProcessed.add(pf.path);
+          extractJsTsEnvLookupsFromRoot(
+            tree.rootNode,
+            normSrc,
+            pf,
+            (keyName, src) => preEnvOccurrences.push({ name: keyName, source: src }),
+            preEnvDynamicLookups,
+          );
+
+          const rt = extractJsRealtimeAndRouteConfig(
+            tree.rootNode,
+            pf.path,
+            pf.symbols,
+          );
+          for (const [symId, sigs] of rt.signalsBySymbol.entries()) {
+            realtimeSignalsBySymbol.set(symId, sigs);
+          }
+          for (const symId of rt.proxyBufferingDisabledSymbols) {
+            proxyBufferingDisabledSymbols.add(symId);
+          }
+          if (rt.moduleRuntimeSignals.length > 0) {
+            moduleRealtimeSignalsByFile.set(pf.path, rt.moduleRuntimeSignals);
+          }
+          if (rt.routeConfig) {
+            routeConfigByFile.set(pf.path, rt.routeConfig);
+          }
+
+          const osCmd = extractJsOsCommandCalls(
+            tree.rootNode,
+            pf.path,
+            pf.symbols,
+            allowedOsCommandModules,
+          );
+          if (osCmd.calls.length > 0) {
+            allOsCommandCalls.push(...osCmd.calls);
+            for (const [symId, list] of osCmd.callsBySymbol.entries()) {
+              let existing = osCommandCallsBySymbol.get(symId);
+              if (!existing) {
+                existing = [];
+                osCommandCallsBySymbol.set(symId, existing);
+              }
+              existing.push(...list);
+            }
+          }
+
+          if (guardNeededSymbolIds.size > 0) {
+            const gInf = extractJsGuardInferenceData(
+              tree.rootNode,
+              pf.path,
+              pf.symbols,
+              { candidateHandlerIds, neededSymbolIds: guardNeededSymbolIds },
+            );
+            for (const [symId, facts] of gInf.factsBySymbol.entries()) {
+              guardFactsBySymbol.set(symId, facts);
+            }
+            for (const [hId, cands] of gInf.gateCandidatesByHandler.entries()) {
+              gateCandidatesByHandler.set(hId, cands);
+            }
+          }
+
+          if (bodyModeNeededFiles.has(pf.path)) {
+            const bodyReads = extractJsBodyReadData(
+              tree.rootNode,
+              pf.path,
+              pf.symbols,
+            );
+            for (const [symId, summary] of bodyReads.entries()) {
+              bodyReadSummariesBySymbol.set(symId, summary);
+            }
+          }
+
+          const jsAdapter = getAdapterForLanguage(pf.language);
+          if (jsAdapter) {
+            const adapterRes = jsAdapter.parseFile(tree, normSrc, pf.path, {
+              language: pf.language,
+              hasRealtimeOverride: rt.hasFileRealtime,
+            });
+            if (typeof (adapterRes as Promise<unknown>).then === "function") {
+              throw new Error("JavaScript adapter parseFile unexpectedly returned a Promise");
+            }
+            const syncRes = adapterRes as Awaited<typeof adapterRes>;
+            fileMetaByPath.set(pf.path, {
+              directives: sortUtf8([...new Set(syncRes.directives)]) as DirectiveKind[],
+              hasMultipart: syncRes.hasMultipart,
+              hasRealtime: rt.hasFileRealtime,
+            });
+          } else {
+            fileMetaByPath.set(pf.path, {
+              directives: [],
+              hasMultipart: false,
+              hasRealtime: rt.hasFileRealtime,
+            });
+          }
+        },
+      },
     );
-    const envAndConfigs = await extractEnvAndConfigs(graph, jail, codeParser);
+    const envAndConfigs = await extractEnvAndConfigs(graph, jail, codeParser, {
+      readSource: readSourceText,
+      preExtractedJsTsEnv: {
+        filesProcessed: preEnvFilesProcessed,
+        envOccurrences: preEnvOccurrences,
+        dynamicLookups: preEnvDynamicLookups,
+      },
+    });
 
     // Prepare lazy content reader over walked non-env, non-skipParse files (never exposes .env values)
-    const contentCache = new Map<string, string>();
     const repoFiles: RepoFileInput[] = graph.files
       .filter((f) => !f.isEnvFile && !f.skipParse)
       .map((f) => ({
         path: f.path,
         absPath: f.absPath,
-        readContent: () => {
-          let cached = contentCache.get(f.path);
-          if (cached === undefined) {
-            const safeAbs = jail.assertExistingInsideJail(f.path);
-            cached = fs.readFileSync(safeAbs, "utf8");
-            contentCache.set(f.path, cached);
-          }
-          return cached;
-        },
+        readContent: () => readSourceText(f.path),
       }));
 
     // Collect packages[], lockfile_dependencies[], and warnings[] across all registered LanguageAdapters
@@ -738,25 +931,7 @@ export async function compileCodebaseMap(
       }
     }
 
-    // Per-file adapter pass: directives, multipart/realtime signals, plus authoritative multi-language extraction
-    const fileMetaByPath = new Map<
-      string,
-      { directives: DirectiveKind[]; hasMultipart: boolean; hasRealtime: boolean }
-    >();
-    const parsedSymbolsByPath = new Map(
-      graph.parsed_files.map((pf) => [pf.path, pf.symbols]),
-    );
-    const realtimeSignalsBySymbol = new Map<string, RouteRealtimeSignal[]>();
-    const proxyBufferingDisabledSymbols = new Set<string>();
-    const moduleRealtimeSignalsByFile = new Map<string, RouteRealtimeSignal[]>();
-    const routeConfigByFile = new Map<string, RouteConfigRecord>();
-    const allowedOsCommandModules = resolveOsCommandModules(options.config);
-    const allOsCommandCalls: OsCommandCall[] = [];
-    const osCommandCallsBySymbol = new Map<string, OsCommandCall[]>();
-    const guardFactsBySymbol = new Map<string, SymbolGuardFacts>();
-    const gateCandidatesByHandler = new Map<string, HandlerGuardGateCandidate[]>();
-    const bodyReadSummariesBySymbol = new Map<string, FunctionBodyReadSummary>();
-
+    // Per-file adapter pass for remaining non-JS/TS languages (JS/TS already processed in data.ts shared AST pass)
     const extraSymbolsById = new Map<string, StructuralMapSymbolRecord>();
     const authoritativeLanguages = new Set<SupportedLanguage>();
     const adapterEntryPoints: RouteEntryPoint[] = [];
@@ -775,14 +950,13 @@ export async function compileCodebaseMap(
 
     for (const f of graph.files) {
       if (f.isEnvFile || f.skipParse) continue;
+      if (processedJsTsFiles.has(f.path)) continue;
       const lang = detectLanguage(f.path);
       if (!lang) continue;
       const adapter = getAdapterForLanguage(lang);
       if (!adapter) continue;
 
-      const safeAbs = jail.assertExistingInsideJail(f.path);
-      const source = contentCache.get(f.path) ?? fs.readFileSync(safeAbs, "utf8");
-      contentCache.set(f.path, source);
+      const source = readSourceText(f.path);
 
       if (adapter.authoritativeExtractor) {
         authoritativeLanguages.add(lang);
@@ -844,6 +1018,7 @@ export async function compileCodebaseMap(
               parsed.tree.rootNode,
               f.path,
               parsedSymbolsByPath.get(f.path) ?? [],
+              { candidateHandlerIds, neededSymbolIds: guardNeededSymbolIds },
             );
             for (const [symId, facts] of gInf.factsBySymbol.entries()) {
               guardFactsBySymbol.set(symId, facts);
@@ -851,17 +1026,20 @@ export async function compileCodebaseMap(
             for (const [hId, cands] of gInf.gateCandidatesByHandler.entries()) {
               gateCandidatesByHandler.set(hId, cands);
             }
-            const bodyReads = extractJsBodyReadData(
-              parsed.tree.rootNode,
-              f.path,
-              parsedSymbolsByPath.get(f.path) ?? [],
-            );
-            for (const [symId, summary] of bodyReads.entries()) {
-              bodyReadSummariesBySymbol.set(symId, summary);
+            if (bodyModeNeededFiles.has(f.path)) {
+              const bodyReads = extractJsBodyReadData(
+                parsed.tree.rootNode,
+                f.path,
+                parsedSymbolsByPath.get(f.path) ?? [],
+              );
+              for (const [symId, summary] of bodyReads.entries()) {
+                bodyReadSummariesBySymbol.set(symId, summary);
+              }
             }
           }
           return adapter.parseFile(parsed.tree, parsed.normalizedSource, f.path, {
             language: lang,
+            ...(jsRtHasRealtime !== null ? { hasRealtimeOverride: jsRtHasRealtime } : {}),
           });
         },
       );

@@ -1674,26 +1674,38 @@ export async function buildWorkspaceGraph(
     const dirtyFiles = sortUtf8([...dirtySet]);
     let parsedFilesCount = 0;
 
-    // 1. Parse only dirty files and persist into SQLite `files` table
+    // 1. Parse only dirty files and persist into SQLite `files` table (single batch transaction)
+    const pendingUpserts: Array<{ path: string; contentHash: string; parsedJson: string }> = [];
     for (const relPath of dirtyFiles) {
       const walked = walkedByPath.get(relPath);
       if (!walked) continue;
 
       const lang = detectLanguage(relPath);
       if (!lang || walked.isEnvFile || walked.skipParse) {
-        cache.upsertFile(
-          relPath,
-          walked.contentHash,
-          walked.skipParse ? '{"skip_parse":true}' : '{"non_code":true}',
-        );
+        pendingUpserts.push({
+          path: relPath,
+          contentHash: walked.contentHash,
+          parsedJson: walked.skipParse ? '{"skip_parse":true}' : '{"non_code":true}',
+        });
         continue;
       }
 
       const absSafe = jail.assertExistingInsideJail(relPath);
       const sourceText = fs.readFileSync(absSafe, "utf8");
       const parsed = await extractFileSymbols(relPath, sourceText, codeParser, lang);
-      cache.upsertFile(relPath, walked.contentHash, JSON.stringify(parsed));
+      pendingUpserts.push({
+        path: relPath,
+        contentHash: walked.contentHash,
+        parsedJson: JSON.stringify(parsed),
+      });
       parsedFilesCount++;
+    }
+    if (pendingUpserts.length > 0) {
+      cache.runInTransaction(() => {
+        for (const item of pendingUpserts) {
+          cache.upsertFile(item.path, item.contentHash, item.parsedJson);
+        }
+      });
     }
 
     // 2. Load all current parsed code files from SQLite
@@ -1715,73 +1727,75 @@ export async function buildWorkspaceGraph(
     // 3. Resolve imports for dirty code files and persist file_edges, unresolved_imports, import_aliases
     const resolver = new WorkspaceResolver(jail, walkResult.files);
 
-    for (const relPath of dirtyFiles) {
-      const parsed = parsedMap.get(relPath);
-      if (!parsed) {
-        cache.replaceFileEdges(relPath, []);
-        cache.replaceUnresolvedImports(relPath, []);
-        cache.replaceImportAliases(relPath, []);
-        continue;
-      }
-
-      const edgesForFile = new Set<string>();
-      const unresolvedForFile = new Set<string>();
-      const aliasesForFile = new Map<string, Omit<ImportAliasRow, "src_path">>();
-
-      for (const imp of parsed.imports) {
-        if (imp.is_dynamic) {
-          // Static string inside dynamic import("./x") still resolves edges/unresolved
-          if (imp.specifier) {
-            const res = resolver.resolveImport(relPath, parsed.language, imp);
-            if (res.status === "resolved") {
-              for (const dst of res.dstPaths) {
-                edgesForFile.add(dst);
-              }
-            } else if (res.status === "unresolved") {
-              unresolvedForFile.add(imp.specifier);
-            }
-          }
+    cache.runInTransaction(() => {
+      for (const relPath of dirtyFiles) {
+        const parsed = parsedMap.get(relPath);
+        if (!parsed) {
+          cache.replaceFileEdges(relPath, []);
+          cache.replaceUnresolvedImports(relPath, []);
+          cache.replaceImportAliases(relPath, []);
           continue;
         }
 
-        if (!imp.specifier) continue;
+        const edgesForFile = new Set<string>();
+        const unresolvedForFile = new Set<string>();
+        const aliasesForFile = new Map<string, Omit<ImportAliasRow, "src_path">>();
 
-        const res = resolver.resolveImport(relPath, parsed.language, imp);
-        if (res.status === "resolved") {
-          for (const dst of res.dstPaths) {
-            edgesForFile.add(dst);
+        for (const imp of parsed.imports) {
+          if (imp.is_dynamic) {
+            // Static string inside dynamic import("./x") still resolves edges/unresolved
+            if (imp.specifier) {
+              const res = resolver.resolveImport(relPath, parsed.language, imp);
+              if (res.status === "resolved") {
+                for (const dst of res.dstPaths) {
+                  edgesForFile.add(dst);
+                }
+              } else if (res.status === "unresolved") {
+                unresolvedForFile.add(imp.specifier);
+              }
+            }
+            continue;
           }
 
-          // Persist import_aliases for local bindings (not re-exports)
-          if (
-            imp.local_name &&
-            imp.kind !== "export_all" &&
-            imp.kind !== "export_namespace" &&
-            imp.kind !== "reexport_named" &&
-            imp.kind !== "side_effect"
-          ) {
-            const importedName =
-              imp.kind === "namespace" || res.resolvedAsModule
-                ? "*"
-                : imp.kind === "default" || imp.kind === "require"
-                  ? "default"
-                  : (imp.imported_name ?? imp.local_name);
+          if (!imp.specifier) continue;
 
-            aliasesForFile.set(imp.local_name, {
-              local_name: imp.local_name,
-              imported_name: importedName,
-              dst_path: res.aliasTarget,
-            });
+          const res = resolver.resolveImport(relPath, parsed.language, imp);
+          if (res.status === "resolved") {
+            for (const dst of res.dstPaths) {
+              edgesForFile.add(dst);
+            }
+
+            // Persist import_aliases for local bindings (not re-exports)
+            if (
+              imp.local_name &&
+              imp.kind !== "export_all" &&
+              imp.kind !== "export_namespace" &&
+              imp.kind !== "reexport_named" &&
+              imp.kind !== "side_effect"
+            ) {
+              const importedName =
+                imp.kind === "namespace" || res.resolvedAsModule
+                  ? "*"
+                  : imp.kind === "default" || imp.kind === "require"
+                    ? "default"
+                    : (imp.imported_name ?? imp.local_name);
+
+              aliasesForFile.set(imp.local_name, {
+                local_name: imp.local_name,
+                imported_name: importedName,
+                dst_path: res.aliasTarget,
+              });
+            }
+          } else if (res.status === "unresolved") {
+            unresolvedForFile.add(imp.specifier);
           }
-        } else if (res.status === "unresolved") {
-          unresolvedForFile.add(imp.specifier);
         }
-      }
 
-      cache.replaceFileEdges(relPath, [...edgesForFile]);
-      cache.replaceUnresolvedImports(relPath, [...unresolvedForFile]);
-      cache.replaceImportAliases(relPath, [...aliasesForFile.values()]);
-    }
+        cache.replaceFileEdges(relPath, [...edgesForFile]);
+        cache.replaceUnresolvedImports(relPath, [...unresolvedForFile]);
+        cache.replaceImportAliases(relPath, [...aliasesForFile.values()]);
+      }
+    });
 
     // 4. Read canonical sorted tables from SQLite
     const fileEdges = cache.getFileEdges();

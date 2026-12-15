@@ -894,6 +894,109 @@ function isGithubWorkflowPath(relPosix: string): boolean {
   );
 }
 
+export interface ExtractEnvAndConfigsOptions {
+  readSource?: (relPath: string) => string;
+  preExtractedJsTsEnv?: {
+    filesProcessed: ReadonlySet<string>;
+    envOccurrences: Array<{ name: string; source: EnvVarSource }>;
+    dynamicLookups: DynamicEnvLookup[];
+  };
+}
+
+/**
+ * Extracts JS/TS `process.env` / `import.meta.env` static and dynamic lookups from an AST root
+ * in a single cursor pass (zero regex on source code).
+ */
+export function extractJsTsEnvLookupsFromRoot(
+  root: Node,
+  normSrc: string,
+  pf: FileParseResult,
+  addOccurrence: (keyName: string, source: EnvVarSource) => void,
+  dynamicLookups: DynamicEnvLookup[],
+): void {
+  const cursor = root.walk();
+  try {
+    let visiting = true;
+    while (visiting) {
+      const node = cursor.currentNode;
+      if (node.type === "member_expression") {
+        const obj = node.childForFieldName("object");
+        const prop = node.childForFieldName("property");
+        if (obj && prop && isProcessOrImportMetaEnv(obj)) {
+          addOccurrence(prop.text, {
+            file_path: pf.path,
+            kind: "code",
+            start_line: node.startPosition.row + 1,
+          });
+        }
+      } else if (node.type === "subscript_expression") {
+        const obj = node.childForFieldName("object");
+        const index = node.childForFieldName("index");
+        if (obj && index && isProcessOrImportMetaEnv(obj)) {
+          const staticKey = unquoteStaticString(index);
+          if (staticKey !== null) {
+            addOccurrence(staticKey, {
+              file_path: pf.path,
+              kind: "code",
+              start_line: node.startPosition.row + 1,
+            });
+          } else {
+            const line = node.startPosition.row + 1;
+            dynamicLookups.push({
+              file_path: pf.path,
+              expression: buildAstSkeleton(node, normSrc),
+              enclosing_symbol_id: findEnclosingSymbol(pf, line),
+              start_line: line,
+              start_col: node.startPosition.column,
+            });
+          }
+        }
+      } else if (node.type === "variable_declarator") {
+        const nameNode = node.childForFieldName("name");
+        const valNode = node.childForFieldName("value");
+        if (
+          nameNode?.type === "object_pattern" &&
+          valNode &&
+          isProcessOrImportMetaEnv(valNode)
+        ) {
+          for (const prop of nameNode.namedChildren) {
+            if (!prop) continue;
+            if (prop.type === "shorthand_property_identifier_pattern") {
+              addOccurrence(prop.text, {
+                file_path: pf.path,
+                kind: "code",
+                start_line: prop.startPosition.row + 1,
+              });
+            } else if (prop.type === "pair_pattern") {
+              const keyNode = prop.childForFieldName("key");
+              if (keyNode) {
+                const keyText =
+                  keyNode.type === "string"
+                    ? (unquoteStaticString(keyNode) ?? keyNode.text)
+                    : keyNode.text;
+                addOccurrence(keyText, {
+                  file_path: pf.path,
+                  kind: "code",
+                  start_line: prop.startPosition.row + 1,
+                });
+              }
+            }
+          }
+        }
+      }
+      if (cursor.gotoFirstChild()) continue;
+      while (!cursor.gotoNextSibling()) {
+        if (!cursor.gotoParent()) {
+          visiting = false;
+          break;
+        }
+      }
+    }
+  } finally {
+    cursor.delete();
+  }
+}
+
 /**
  * Extracts static env var key names (source AST + `.env*` keys ONLY), dynamic env lookups,
  * YAML configs (docker-compose, GitHub Actions, k8s manifests), Dockerfiles, and lockfile dependencies.
@@ -902,9 +1005,14 @@ export async function extractEnvAndConfigs(
   graph: WorkspaceGraph,
   jail: WorkspaceJail,
   codeParser: CodeParser,
+  options: ExtractEnvAndConfigsOptions = {},
 ): Promise<EnvAndConfigsResult> {
   const envMap = new Map<string, EnvVarSource[]>();
   const dynamicLookups: DynamicEnvLookup[] = [];
+  const readSourceText =
+    options.readSource ??
+    ((relPath: string) =>
+      fs.readFileSync(jail.assertExistingInsideJail(relPath), "utf8"));
 
   function addEnvKey(keyName: string, source: EnvVarSource): void {
     if (!keyName) return;
@@ -929,12 +1037,21 @@ export async function extractEnvAndConfigs(
     }
   }
 
+  if (options.preExtractedJsTsEnv) {
+    for (const occ of options.preExtractedJsTsEnv.envOccurrences) {
+      addEnvKey(occ.name, occ.source);
+    }
+    dynamicLookups.push(...options.preExtractedJsTsEnv.dynamicLookups);
+  }
+
   // 2. Extract static & dynamic env lookups from source code AST
   for (const pf of graph.parsed_files) {
-    const absSafe = jail.assertExistingInsideJail(pf.path);
-    const source = fs.readFileSync(absSafe, "utf8");
+    if (options.preExtractedJsTsEnv?.filesProcessed.has(pf.path)) {
+      continue;
+    }
+    const source = readSourceText(pf.path);
 
-    await codeParser.withParsedTree(source, pf.language, (parsed) => {
+    await codeParser.withParsedAst(source, pf.language, (parsed) => {
       const root = parsed.tree.rootNode;
       const normSrc = parsed.normalizedSource;
 
@@ -943,77 +1060,7 @@ export async function extractEnvAndConfigs(
         pf.language === "tsx" ||
         pf.language === "javascript"
       ) {
-        // `process.env.KEY` / `import.meta.env.KEY`
-        for (const mem of root.descendantsOfType("member_expression")) {
-          if (!mem) continue;
-          const obj = mem.childForFieldName("object");
-          const prop = mem.childForFieldName("property");
-          if (obj && prop && isProcessOrImportMetaEnv(obj)) {
-            addEnvKey(prop.text, {
-              file_path: pf.path,
-              kind: "code",
-              start_line: mem.startPosition.row + 1,
-            });
-          }
-        }
-
-        // `process.env["KEY"]` (static) vs `process.env[expr]` (dynamic)
-        for (const sub of root.descendantsOfType("subscript_expression")) {
-          if (!sub) continue;
-          const obj = sub.childForFieldName("object");
-          const index = sub.childForFieldName("index");
-          if (!obj || !index || !isProcessOrImportMetaEnv(obj)) continue;
-
-          const staticKey = unquoteStaticString(index);
-          if (staticKey !== null) {
-            addEnvKey(staticKey, {
-              file_path: pf.path,
-              kind: "code",
-              start_line: sub.startPosition.row + 1,
-            });
-          } else {
-            const line = sub.startPosition.row + 1;
-            dynamicLookups.push({
-              file_path: pf.path,
-              expression: buildAstSkeleton(sub, normSrc),
-              enclosing_symbol_id: findEnclosingSymbol(pf, line),
-              start_line: line,
-              start_col: sub.startPosition.column,
-            });
-          }
-        }
-
-        // `const { FOO, BAR: b } = process.env`
-        for (const vd of root.descendantsOfType("variable_declarator")) {
-          if (!vd) continue;
-          const nameNode = vd.childForFieldName("name");
-          const valNode = vd.childForFieldName("value");
-          if (nameNode?.type === "object_pattern" && valNode && isProcessOrImportMetaEnv(valNode)) {
-            for (const prop of nameNode.namedChildren) {
-              if (!prop) continue;
-              if (prop.type === "shorthand_property_identifier_pattern") {
-                addEnvKey(prop.text, {
-                  file_path: pf.path,
-                  kind: "code",
-                  start_line: prop.startPosition.row + 1,
-                });
-              } else if (prop.type === "pair_pattern") {
-                const keyNode = prop.childForFieldName("key");
-                if (keyNode) {
-                  const keyText =
-                    keyNode.type === "string"
-                      ? (unquoteStaticString(keyNode) ?? keyNode.text)
-                      : keyNode.text;
-                  addEnvKey(keyText, {
-                    file_path: pf.path,
-                    kind: "code",
-                    start_line: prop.startPosition.row + 1,
-                  });
-                }
-              }
-            }
-          }
-        }
+        extractJsTsEnvLookupsFromRoot(root, normSrc, pf, addEnvKey, dynamicLookups);
       } else if (pf.language === "python") {
         // `os.environ["KEY"]` vs `os.environ[key]`
         for (const sub of root.descendantsOfType("subscript")) {
@@ -1127,34 +1174,34 @@ export async function extractEnvAndConfigs(
     const base = path.posix.basename(f.path);
 
     if (isDockerfileName(base)) {
-      const content = fs.readFileSync(jail.assertExistingInsideJail(f.path), "utf8");
+      const content = readSourceText(f.path);
       dockerfiles.push(parseDockerfile(f.path, content));
       continue;
     }
 
     if (base === "package-lock.json") {
-      const content = fs.readFileSync(jail.assertExistingInsideJail(f.path), "utf8");
+      const content = readSourceText(f.path);
       dependencies.push(...parsePackageLockJson(f.path, content));
       continue;
     }
     if (base === "pnpm-lock.yaml") {
-      const content = fs.readFileSync(jail.assertExistingInsideJail(f.path), "utf8");
+      const content = readSourceText(f.path);
       dependencies.push(...parsePnpmLockYaml(f.path, content));
       continue;
     }
     if (base === "uv.lock") {
-      const content = fs.readFileSync(jail.assertExistingInsideJail(f.path), "utf8");
+      const content = readSourceText(f.path);
       dependencies.push(...parseUvLock(f.path, content));
       continue;
     }
     if (base === "go.sum") {
-      const content = fs.readFileSync(jail.assertExistingInsideJail(f.path), "utf8");
+      const content = readSourceText(f.path);
       dependencies.push(...parseGoSum(f.path, content));
       continue;
     }
 
     if (f.path.endsWith(".yml") || f.path.endsWith(".yaml")) {
-      const content = fs.readFileSync(jail.assertExistingInsideJail(f.path), "utf8");
+      const content = readSourceText(f.path);
       let docs: unknown[] = [];
       try {
         docs = YAML.parseAllDocuments(normalizeLF(content))
