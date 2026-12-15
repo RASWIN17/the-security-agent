@@ -159,6 +159,7 @@ export {
   type HttpBodyMode,
   type FrameworkKind,
   type NextMiddlewareRecord,
+  type ReexportOrigin,
   type RouteEntryPoint,
   type RoutesExtractionResult,
 } from "./extractors/routes.js";

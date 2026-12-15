@@ -674,7 +674,7 @@ export async function compileCodebaseMap(
     // Collect packages[], lockfile_dependencies[], and warnings[] across all registered LanguageAdapters
     const packageMap = new Map<string, PackageRecord>();
     const depMap = new Map<string, Engine2DependencyRecord>();
-    const rawWarnings: MapWarning[] = [...data.warnings];
+    const rawWarnings: MapWarning[] = [...routes.warnings, ...data.warnings];
     const adapters = getRegisteredAdapters();
 
     for (const adapter of adapters) {
@@ -945,9 +945,16 @@ export async function compileCodebaseMap(
         }
 
         const fileMeta = fileMetaByPath.get(ep.file_path);
+        const targetFileMeta = ep.reexport_of
+          ? fileMetaByPath.get(ep.reexport_of.file)
+          : undefined;
         const hasMultipart =
-          ep.body_mode === "multipart" || (fileMeta?.hasMultipart ?? false);
-        const hasRealtime = fileMeta?.hasRealtime ?? false;
+          ep.body_mode === "multipart" ||
+          (fileMeta?.hasMultipart ?? false) ||
+          (targetFileMeta?.hasMultipart ?? false);
+        const hasRealtime =
+          (fileMeta?.hasRealtime ?? false) ||
+          (targetFileMeta?.hasRealtime ?? false);
 
         return {
           ...ep,

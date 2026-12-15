@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { Node } from "web-tree-sitter";
+import type { MapWarning } from "../config.js";
 import type { WorkspaceJail } from "../jail.js";
 import type { CodeParser, SupportedLanguage } from "../parser.js";
 import {
@@ -41,6 +42,11 @@ export interface NextMiddlewareRecord {
   exported_symbol_id: string | null;
 }
 
+export interface ReexportOrigin {
+  file: string;
+  export: string;
+}
+
 export interface RouteEntryPoint {
   route_id: string;
   framework: FrameworkKind;
@@ -53,11 +59,13 @@ export interface RouteEntryPoint {
   guards: string[];
   validators: string[];
   body_mode: HttpBodyMode;
+  reexport_of?: ReexportOrigin;
 }
 
 export interface RoutesExtractionResult {
   entry_points: RouteEntryPoint[];
   next_middlewares: NextMiddlewareRecord[];
+  warnings: MapWarning[];
 }
 
 const HTTP_METHODS = new Set([
@@ -799,6 +807,77 @@ export async function extractRoutesAndGuards(
 
   const entryPoints: RouteEntryPoint[] = [];
   const nextMiddlewares: NextMiddlewareRecord[] = [];
+  const warnings: MapWarning[] = [];
+
+  // Per-file JS/TS export index for Next.js App Router re-export resolution (E1-05)
+  interface JsLocalHandlerDef {
+    symbolId: string;
+    guards: string[];
+    validators: string[];
+    bodyMode: HttpBodyMode;
+    startLine: number;
+  }
+
+  interface JsExportHop {
+    targetFile: string;
+    targetExport: string;
+    viaDefaultObjProp?: boolean;
+    startLine: number;
+  }
+
+  interface JsFileExportIndex {
+    filePath: string;
+    localDefs: Map<string, JsLocalHandlerDef>;
+    defaultObjProps: Map<string, JsLocalHandlerDef>;
+    hops: Map<string, JsExportHop>;
+    exportAllTargets: Array<{ targetFile: string; startLine: number }>;
+    explicitExports: Map<string, { startLine: number; symbolId: string | null }>;
+  }
+
+  const jsFileExports = new Map<string, JsFileExportIndex>();
+  const nextAppRouteFiles: Array<{ pf: FileParseResult; routePath: string }> = [];
+
+  function unwrapTsExpr(node: Node | null): Node | null {
+    let cur = node;
+    while (cur) {
+      if (
+        cur.type === "parenthesized_expression" ||
+        cur.type === "as_expression" ||
+        cur.type === "satisfies_expression" ||
+        cur.type === "type_assertion" ||
+        cur.type === "non_null_expression"
+      ) {
+        const inner =
+          cur.childForFieldName("expression") ??
+          cur.namedChildren.find((c): c is Node => c !== null) ??
+          null;
+        if (!inner || inner.id === cur.id) break;
+        cur = inner;
+        continue;
+      }
+      break;
+    }
+    return cur;
+  }
+
+  function resolveJsSpecifierToFile(
+    srcFile: string,
+    language: SupportedLanguage,
+    specifier: string,
+    startLine: number,
+  ): string | null {
+    const res = resolver.resolveImport(srcFile, language, {
+      specifier,
+      is_dynamic: false,
+      kind: "reexport_named",
+      imported_name: null,
+      local_name: null,
+      is_type_only: false,
+      start_line: startLine,
+      start_col: 0,
+    });
+    return res.status === "resolved" ? res.aliasTarget : null;
+  }
 
   // Cross-file Express/Fastify router registry: `${filePath}::${exportKey}` -> JsRouterInfo
   const jsRoutersByKey = new Map<string, JsRouterInfo>();
@@ -926,31 +1005,384 @@ export async function extractRoutesAndGuards(
           });
         }
 
-        // --- Next.js App Router: app/**/route.{ts,js} ---
-        const nextAppRoute = getNextAppRoutePath(pf.path);
-        if (nextAppRoute !== null) {
+        // --- Index JS/TS exports for Next.js App Router & re-export resolution (E1-05) ---
+        {
+          const fileIdx: JsFileExportIndex = {
+            filePath: pf.path,
+            localDefs: new Map(),
+            defaultObjProps: new Map(),
+            hops: new Map(),
+            exportAllTargets: [],
+            explicitExports: new Map(),
+          };
+          jsFileExports.set(pf.path, fileIdx);
+
+          const expSymbolByExportedName = new Map<string, string>();
           for (const exp of pf.exports) {
-            if (!exp.exported_name || !NEXT_APP_METHODS.has(exp.exported_name)) {
-              continue;
+            if (exp.exported_name && exp.symbol_id) {
+              expSymbolByExportedName.set(exp.exported_name, exp.symbol_id);
             }
-            const method = exp.exported_name;
-            let handlerId = exp.symbol_id ?? `${pf.path}::${method}`;
+          }
+
+          // Top-level local variable initializers for resolving `const P = mod.POST; export { P as POST }`
+          const topLevelVarInit = new Map<string, Node>();
+          const topLevelFnDecl = new Map<string, Node>();
+          for (const child of root.namedChildren) {
+            if (!child) continue;
+            const targetStmt =
+              child.type === "export_statement"
+                ? (child.childForFieldName("declaration") ?? null)
+                : child;
+            if (!targetStmt) continue;
+            if (
+              targetStmt.type === "function_declaration" ||
+              targetStmt.type === "generator_function_declaration"
+            ) {
+              const fnName = targetStmt.childForFieldName("name")?.text;
+              if (fnName) topLevelFnDecl.set(fnName, targetStmt);
+            } else if (
+              targetStmt.type === "lexical_declaration" ||
+              targetStmt.type === "variable_declaration"
+            ) {
+              for (const vd of targetStmt.namedChildren) {
+                if (!vd || vd.type !== "variable_declarator") continue;
+                const vn = vd.childForFieldName("name");
+                const vv = vd.childForFieldName("value");
+                if (vn?.type === "identifier" && vv) {
+                  topLevelVarInit.set(vn.text, vv);
+                }
+              }
+            }
+          }
+
+          const findLocalSymId = (name: string): string => {
+            const sym = pf.symbols.find(
+              (s) => s.qualified_name === name || s.name === name,
+            );
+            return sym?.symbol_id ?? `${pf.path}::${name}`;
+          };
+
+          const inspectHandlerDef = (
+            exprOrDecl: Node,
+            exportedName: string,
+            localName: string | null,
+            startLine: number,
+          ): JsLocalHandlerDef => {
             const guards = new Set<string>();
             const validators = new Set<string>();
             let bodyMode: HttpBodyMode = "none";
+            let symbolId =
+              expSymbolByExportedName.get(exportedName) ??
+              (localName ? findLocalSymId(localName) : `${pf.path}::${exportedName}`);
 
-            // Find corresponding AST declaration node to inspect wrappers/body
-            for (const stmt of root.namedChildren) {
-              if (!stmt || stmt.type !== "export_statement") continue;
-              const decl = stmt.childForFieldName("declaration");
-              if (!decl) continue;
-              if (decl.type === "function_declaration") {
-                if (decl.childForFieldName("name")?.text === method) {
-                  for (const g of extractBodyGuardsFromNode(decl, pf.language)) guards.add(g);
-                  for (const v of extractValidatorsFromNode(decl, pf.language, validatorVars, new Set())) {
+            if (
+              exprOrDecl.type === "function_declaration" ||
+              exprOrDecl.type === "generator_function_declaration"
+            ) {
+              for (const g of extractBodyGuardsFromNode(exprOrDecl, pf.language)) guards.add(g);
+              for (const v of extractValidatorsFromNode(exprOrDecl, pf.language, validatorVars, new Set())) {
+                validators.add(v);
+              }
+              bodyMode = detectNextBodyModeFromNode(exprOrDecl);
+            } else {
+              const unwrapped = unwrapGuardWrappers(exprOrDecl, validatorVars);
+              for (const g of unwrapped.guards) guards.add(g);
+              for (const v of unwrapped.validators) validators.add(v);
+              for (const g of extractBodyGuardsFromNode(unwrapped.innerNode, pf.language)) {
+                guards.add(g);
+              }
+              for (const v of extractValidatorsFromNode(unwrapped.innerNode, pf.language, validatorVars, new Set())) {
+                validators.add(v);
+              }
+              bodyMode = detectNextBodyModeFromNode(unwrapped.innerNode);
+
+              if (unwrapped.innerNode.type === "identifier") {
+                const innerName = unwrapped.innerNode.text;
+                const localFn = topLevelFnDecl.get(innerName) ?? findLocalFunctionDecl(root, innerName);
+                if (localFn) {
+                  for (const g of extractBodyGuardsFromNode(localFn, pf.language)) guards.add(g);
+                  for (const v of extractValidatorsFromNode(localFn, pf.language, validatorVars, new Set())) {
                     validators.add(v);
                   }
-                  bodyMode = detectNextBodyModeFromNode(decl);
+                  if (bodyMode === "none") {
+                    bodyMode = detectNextBodyModeFromNode(localFn);
+                  }
+                  if (!expSymbolByExportedName.has(exportedName)) {
+                    symbolId = findLocalSymId(innerName);
+                  }
+                } else if (!expSymbolByExportedName.has(exportedName)) {
+                  symbolId = resolveHandlerSymbolId(pf.path, unwrapped.innerNode, pf.language);
+                }
+              }
+            }
+
+            return {
+              symbolId,
+              guards: sortUtf8([...guards]),
+              validators: sortUtf8([...validators]),
+              bodyMode,
+              startLine,
+            };
+          };
+
+          const resolveExprToHop = (
+            expr: Node,
+            startLine: number,
+            seenVars: Set<string> = new Set(),
+          ): JsExportHop | null => {
+            const unwrapped = unwrapTsExpr(expr);
+            if (!unwrapped) return null;
+
+            if (unwrapped.type === "identifier") {
+              const idName = unwrapped.text;
+              const alias = aliasesByFile.get(pf.path)?.get(idName);
+              if (alias && alias.imported_name !== "*") {
+                return {
+                  targetFile: alias.dst_path,
+                  targetExport: alias.imported_name,
+                  startLine,
+                };
+              }
+              if (!seenVars.has(idName)) {
+                const localInit = topLevelVarInit.get(idName);
+                if (localInit) {
+                  const nextSeen = new Set(seenVars);
+                  nextSeen.add(idName);
+                  return resolveExprToHop(localInit, startLine, nextSeen);
+                }
+              }
+              return null;
+            }
+
+            if (unwrapped.type === "member_expression") {
+              const obj = unwrapTsExpr(unwrapped.childForFieldName("object"));
+              const prop = unwrapped.childForFieldName("property");
+              if (!obj || !prop) return null;
+              const propName = prop.text;
+
+              if (obj.type === "identifier") {
+                const alias = aliasesByFile.get(pf.path)?.get(obj.text);
+                if (alias) {
+                  if (alias.imported_name === "*") {
+                    return {
+                      targetFile: alias.dst_path,
+                      targetExport: propName,
+                      startLine,
+                    };
+                  }
+                  if (alias.imported_name === "default") {
+                    return {
+                      targetFile: alias.dst_path,
+                      targetExport: propName,
+                      viaDefaultObjProp: true,
+                      startLine,
+                    };
+                  }
+                }
+              } else if (obj.type === "call_expression") {
+                const reqFn = obj.childForFieldName("function")?.text;
+                const reqArgs = obj.childForFieldName("arguments");
+                if (reqFn === "require" && reqArgs) {
+                  const firstArg = reqArgs.namedChildren.find((c): c is Node => c !== null);
+                  const spec = firstArg ? unquoteAstString(firstArg) : null;
+                  if (spec) {
+                    const targetFile = resolveJsSpecifierToFile(
+                      pf.path,
+                      pf.language,
+                      spec,
+                      startLine,
+                    );
+                    if (targetFile) {
+                      return {
+                        targetFile,
+                        targetExport: propName,
+                        viaDefaultObjProp: true,
+                        startLine,
+                      };
+                    }
+                  }
+                }
+              }
+            }
+
+            return null;
+          };
+
+          const indexDefaultObjectProps = (objNode: Node, defaultLine: number): void => {
+            for (const prop of objNode.namedChildren) {
+              if (!prop) continue;
+              if (prop.type === "pair") {
+                const k = prop.childForFieldName("key");
+                const v = prop.childForFieldName("value");
+                if (!k || !v) continue;
+                const keyName =
+                  k.type === "string" ? unquoteAstString(k) : k.text;
+                if (!keyName) continue;
+                const propLine = prop.startPosition.row + 1;
+                const uv = unwrapTsExpr(v);
+                if (uv?.type === "identifier") {
+                  const localFn =
+                    topLevelFnDecl.get(uv.text) ??
+                    findLocalFunctionDecl(root, uv.text) ??
+                    topLevelVarInit.get(uv.text);
+                  if (localFn) {
+                    fileIdx.defaultObjProps.set(
+                      keyName,
+                      inspectHandlerDef(localFn, keyName, uv.text, propLine),
+                    );
+                    continue;
+                  }
+                }
+                fileIdx.defaultObjProps.set(
+                  keyName,
+                  inspectHandlerDef(v, keyName, null, propLine),
+                );
+              } else if (prop.type === "shorthand_property_identifier") {
+                const keyName = prop.text;
+                const propLine = prop.startPosition.row + 1;
+                const localFn =
+                  topLevelFnDecl.get(keyName) ??
+                  findLocalFunctionDecl(root, keyName) ??
+                  topLevelVarInit.get(keyName);
+                if (localFn) {
+                  fileIdx.defaultObjProps.set(
+                    keyName,
+                    inspectHandlerDef(localFn, keyName, keyName, propLine),
+                  );
+                }
+              } else if (prop.type === "method_definition") {
+                const keyName = prop.childForFieldName("name")?.text;
+                if (keyName) {
+                  fileIdx.defaultObjProps.set(
+                    keyName,
+                    inspectHandlerDef(prop, keyName, keyName, prop.startPosition.row + 1),
+                  );
+                }
+              }
+            }
+            void defaultLine;
+          };
+
+          for (const stmt of root.namedChildren) {
+            if (!stmt || stmt.type !== "export_statement") continue;
+            const stmtLine = stmt.startPosition.row + 1;
+            const sourceNode = stmt.childForFieldName("source");
+            const sourceSpec = sourceNode ? unquoteAstString(sourceNode) : null;
+            const isDefault = stmt.children.some((c) => c && !c.isNamed && c.text === "default");
+            const exportClause = stmt.namedChildren.find(
+              (c): c is Node => c !== null && c.type === "export_clause",
+            );
+            const nsExport = stmt.namedChildren.find(
+              (c): c is Node => c !== null && c.type === "namespace_export",
+            );
+            const decl = stmt.childForFieldName("declaration");
+            const valNode = stmt.childForFieldName("value");
+
+            if (sourceSpec !== null) {
+              const targetFile = resolveJsSpecifierToFile(
+                pf.path,
+                pf.language,
+                sourceSpec,
+                stmtLine,
+              );
+              if (exportClause) {
+                for (const spec of exportClause.namedChildren) {
+                  if (!spec || spec.type !== "export_specifier") continue;
+                  const origName = spec.childForFieldName("name")?.text;
+                  const aliasName = spec.childForFieldName("alias")?.text;
+                  const exportedName = aliasName ?? origName;
+                  if (!origName || !exportedName) continue;
+                  const specLine = spec.startPosition.row + 1;
+                  fileIdx.explicitExports.set(exportedName, {
+                    startLine: specLine,
+                    symbolId: null,
+                  });
+                  if (targetFile) {
+                    fileIdx.hops.set(exportedName, {
+                      targetFile,
+                      targetExport: origName,
+                      startLine: specLine,
+                    });
+                  }
+                }
+              } else if (
+                !nsExport &&
+                stmt.children.some((c) => c && !c.isNamed && c.text === "*")
+              ) {
+                if (targetFile) {
+                  fileIdx.exportAllTargets.push({ targetFile, startLine: stmtLine });
+                }
+              }
+              continue;
+            }
+
+            if (exportClause) {
+              for (const spec of exportClause.namedChildren) {
+                if (!spec || spec.type !== "export_specifier") continue;
+                const localName = spec.childForFieldName("name")?.text;
+                const aliasName = spec.childForFieldName("alias")?.text;
+                const exportedName = aliasName ?? localName;
+                if (!localName || !exportedName) continue;
+                const specLine = spec.startPosition.row + 1;
+                fileIdx.explicitExports.set(exportedName, {
+                  startLine: specLine,
+                  symbolId: expSymbolByExportedName.get(exportedName) ?? null,
+                });
+
+                const localFn = topLevelFnDecl.get(localName);
+                if (localFn) {
+                  fileIdx.localDefs.set(
+                    exportedName,
+                    inspectHandlerDef(localFn, exportedName, localName, specLine),
+                  );
+                  continue;
+                }
+                const localVar = topLevelVarInit.get(localName);
+                if (localVar) {
+                  const unwrappedVar = unwrapGuardWrappers(localVar, validatorVars);
+                  const hop =
+                    unwrappedVar.guards.length === 0 && unwrappedVar.validators.length === 0
+                      ? resolveExprToHop(localVar, specLine)
+                      : null;
+                  if (hop) {
+                    fileIdx.hops.set(exportedName, hop);
+                  } else {
+                    fileIdx.localDefs.set(
+                      exportedName,
+                      inspectHandlerDef(localVar, exportedName, localName, specLine),
+                    );
+                  }
+                  continue;
+                }
+                const alias = aliasesByFile.get(pf.path)?.get(localName);
+                if (alias && alias.imported_name !== "*") {
+                  fileIdx.hops.set(exportedName, {
+                    targetFile: alias.dst_path,
+                    targetExport: alias.imported_name,
+                    startLine: specLine,
+                  });
+                }
+              }
+              continue;
+            }
+
+            if (decl) {
+              if (
+                decl.type === "function_declaration" ||
+                decl.type === "generator_function_declaration"
+              ) {
+                const fnName = decl.childForFieldName("name")?.text;
+                const exportedName = isDefault ? "default" : fnName;
+                if (exportedName) {
+                  const dLine = decl.startPosition.row + 1;
+                  fileIdx.explicitExports.set(exportedName, {
+                    startLine: dLine,
+                    symbolId: expSymbolByExportedName.get(exportedName) ?? null,
+                  });
+                  fileIdx.localDefs.set(
+                    exportedName,
+                    inspectHandlerDef(decl, exportedName, fnName ?? null, dLine),
+                  );
                 }
               } else if (
                 decl.type === "lexical_declaration" ||
@@ -958,42 +1390,65 @@ export async function extractRoutesAndGuards(
               ) {
                 for (const vd of decl.namedChildren) {
                   if (!vd || vd.type !== "variable_declarator") continue;
-                  if (vd.childForFieldName("name")?.text !== method) continue;
+                  const nameNode = vd.childForFieldName("name");
                   const val = vd.childForFieldName("value");
-                  if (!val) continue;
+                  if (!nameNode || nameNode.type !== "identifier" || !val) continue;
+                  const exportedName = nameNode.text;
+                  const vdLine = vd.startPosition.row + 1;
+                  fileIdx.explicitExports.set(exportedName, {
+                    startLine: vdLine,
+                    symbolId: expSymbolByExportedName.get(exportedName) ?? null,
+                  });
                   const unwrapped = unwrapGuardWrappers(val, validatorVars);
-                  for (const g of unwrapped.guards) guards.add(g);
-                  for (const v of unwrapped.validators) validators.add(v);
-                  for (const g of extractBodyGuardsFromNode(unwrapped.innerNode, pf.language)) {
-                    guards.add(g);
-                  }
-                  for (const v of extractValidatorsFromNode(unwrapped.innerNode, pf.language, validatorVars, new Set())) {
-                    validators.add(v);
-                  }
-                  bodyMode = detectNextBodyModeFromNode(unwrapped.innerNode);
-                  if (
-                    unwrapped.innerNode.type === "identifier" &&
-                    !exp.symbol_id
-                  ) {
-                    handlerId = resolveHandlerSymbolId(pf.path, unwrapped.innerNode, pf.language);
+                  const hop =
+                    unwrapped.guards.length === 0 && unwrapped.validators.length === 0
+                      ? resolveExprToHop(val, vdLine)
+                      : null;
+                  if (hop) {
+                    fileIdx.hops.set(exportedName, hop);
+                  } else {
+                    fileIdx.localDefs.set(
+                      exportedName,
+                      inspectHandlerDef(val, exportedName, exportedName, vdLine),
+                    );
                   }
                 }
               }
+              continue;
             }
 
-            entryPoints.push({
-              route_id: `${method} ${nextAppRoute}::${handlerId}`,
-              framework: "nextjs_app",
-              method,
-              path: nextAppRoute,
-              file_path: pf.path,
-              handler_symbol_id: handlerId,
-              start_line: exp.start_line,
-              middlewares: [],
-              guards: sortUtf8([...guards]),
-              validators: sortUtf8([...validators]),
-              body_mode: bodyMode,
-            });
+            if (isDefault && valNode) {
+              const uv = unwrapTsExpr(valNode);
+              if (uv?.type === "object") {
+                indexDefaultObjectProps(uv, stmtLine);
+              } else if (uv) {
+                const hop = resolveExprToHop(uv, stmtLine);
+                if (hop) {
+                  fileIdx.hops.set("default", hop);
+                } else {
+                  fileIdx.localDefs.set(
+                    "default",
+                    inspectHandlerDef(uv, "default", uv.type === "identifier" ? uv.text : null, stmtLine),
+                  );
+                }
+              }
+            }
+          }
+
+          // Also support CommonJS `module.exports = { POST: ... }` default object props
+          for (const assign of root.descendantsOfType("assignment_expression")) {
+            if (!assign) continue;
+            const left = assign.childForFieldName("left");
+            const right = unwrapTsExpr(assign.childForFieldName("right"));
+            if (left?.text === "module.exports" && right?.type === "object") {
+              indexDefaultObjectProps(right, assign.startPosition.row + 1);
+            }
+          }
+
+          // Record Next.js App Router route files for Pass 1.5 resolution
+          const nextAppRoute = getNextAppRoutePath(pf.path);
+          if (nextAppRoute !== null) {
+            nextAppRouteFiles.push({ pf, routePath: nextAppRoute });
           }
         }
 
@@ -1780,6 +2235,241 @@ export async function extractRoutesAndGuards(
     });
   }
 
+  // Pass 1.5: Resolve Next.js App Router handlers & re-export chains (E1-05)
+  type ExportChainResult =
+    | {
+        kind: "resolved";
+        def: JsLocalHandlerDef;
+        definingFile: string;
+        definingExport: string;
+        hops: number;
+      }
+    | { kind: "cycle"; chain: string[] }
+    | { kind: "unresolved"; hops: number };
+
+  function resolveExportChain(
+    filePath: string,
+    exportName: string,
+    viaDefaultObjProp: boolean,
+    hops: number,
+    visited: Set<string>,
+    chain: string[],
+  ): ExportChainResult {
+    const key = `${filePath}::${exportName}`;
+    if (visited.has(key)) {
+      return { kind: "cycle", chain: [...chain, key] };
+    }
+    const idx = jsFileExports.get(filePath);
+    if (!idx) {
+      return { kind: "unresolved", hops };
+    }
+
+    const nextVisited = new Set(visited);
+    nextVisited.add(key);
+    const nextChain = [...chain, key];
+
+    if (viaDefaultObjProp) {
+      const propDef = idx.defaultObjProps.get(exportName);
+      if (propDef) {
+        return {
+          kind: "resolved",
+          def: propDef,
+          definingFile: filePath,
+          definingExport: exportName,
+          hops,
+        };
+      }
+    }
+
+    const localDef = idx.localDefs.get(exportName);
+    if (localDef) {
+      return {
+        kind: "resolved",
+        def: localDef,
+        definingFile: filePath,
+        definingExport: exportName,
+        hops,
+      };
+    }
+
+    const hop = idx.hops.get(exportName);
+    if (hop) {
+      return resolveExportChain(
+        hop.targetFile,
+        hop.targetExport,
+        hop.viaDefaultObjProp === true,
+        hops + 1,
+        nextVisited,
+        nextChain,
+      );
+    }
+
+    let seenCycle: string[] | null = null;
+    for (const star of idx.exportAllTargets) {
+      const sub = resolveExportChain(
+        star.targetFile,
+        exportName,
+        false,
+        hops + 1,
+        nextVisited,
+        nextChain,
+      );
+      if (sub.kind === "resolved") {
+        return sub;
+      }
+      if (sub.kind === "cycle" && !seenCycle) {
+        seenCycle = sub.chain;
+      }
+    }
+    if (seenCycle) {
+      return { kind: "cycle", chain: seenCycle };
+    }
+
+    return { kind: "unresolved", hops };
+  }
+
+  function collectStarExportedHttpMethods(
+    filePath: string,
+    visitedFiles: Set<string>,
+    chain: string[],
+    outMethods: Map<string, number>,
+    starStartLine: number,
+    originFile: string,
+  ): void {
+    if (visitedFiles.has(filePath)) {
+      warnings.push({
+        code: "reexport_cycle",
+        file_path: originFile,
+        line: starStartLine,
+        message: `Circular wildcard route re-export detected: ${[...chain, filePath].join(" -> ")}`,
+      });
+      return;
+    }
+    const idx = jsFileExports.get(filePath);
+    if (!idx) return;
+
+    const nextVisited = new Set(visitedFiles);
+    nextVisited.add(filePath);
+    const nextChain = [...chain, filePath];
+
+    for (const name of idx.explicitExports.keys()) {
+      if (NEXT_APP_METHODS.has(name) && !outMethods.has(name)) {
+        outMethods.set(name, starStartLine);
+      }
+    }
+    for (const name of idx.localDefs.keys()) {
+      if (NEXT_APP_METHODS.has(name) && !outMethods.has(name)) {
+        outMethods.set(name, starStartLine);
+      }
+    }
+    for (const name of idx.hops.keys()) {
+      if (NEXT_APP_METHODS.has(name) && !outMethods.has(name)) {
+        outMethods.set(name, starStartLine);
+      }
+    }
+    for (const star of idx.exportAllTargets) {
+      collectStarExportedHttpMethods(
+        star.targetFile,
+        nextVisited,
+        nextChain,
+        outMethods,
+        starStartLine,
+        originFile,
+      );
+    }
+  }
+
+  for (const { pf, routePath: nextAppRoute } of nextAppRouteFiles) {
+    const fileIdx = jsFileExports.get(pf.path);
+    if (!fileIdx) continue;
+
+    // Candidate HTTP method exports on this route file: explicit exports + `export *`
+    const candidateMethods = new Map<string, { startLine: number; fromStar: boolean }>();
+    for (const [expName, meta] of fileIdx.explicitExports.entries()) {
+      if (NEXT_APP_METHODS.has(expName)) {
+        candidateMethods.set(expName, { startLine: meta.startLine, fromStar: false });
+      }
+    }
+    for (const star of fileIdx.exportAllTargets) {
+      const starMethods = new Map<string, number>();
+      collectStarExportedHttpMethods(
+        star.targetFile,
+        new Set([pf.path]),
+        [pf.path],
+        starMethods,
+        star.startLine,
+        pf.path,
+      );
+      for (const [m, line] of starMethods.entries()) {
+        if (!candidateMethods.has(m)) {
+          candidateMethods.set(m, { startLine: line, fromStar: true });
+        }
+      }
+    }
+
+    const sortedMethods = sortUtf8([...candidateMethods.keys()]);
+    for (const method of sortedMethods) {
+      const meta = candidateMethods.get(method)!;
+      const resolved = resolveExportChain(
+        pf.path,
+        method,
+        false,
+        0,
+        new Set(),
+        [],
+      );
+
+      if (resolved.kind === "resolved") {
+        const isReexport = resolved.hops > 0;
+        const handlerId = resolved.def.symbolId;
+        entryPoints.push({
+          route_id: `${method} ${nextAppRoute}::${handlerId}`,
+          framework: "nextjs_app",
+          method,
+          path: nextAppRoute,
+          file_path: pf.path,
+          handler_symbol_id: handlerId,
+          start_line: meta.startLine,
+          middlewares: [],
+          guards: resolved.def.guards,
+          validators: resolved.def.validators,
+          body_mode: resolved.def.bodyMode,
+          ...(isReexport
+            ? {
+                reexport_of: {
+                  file: resolved.definingFile,
+                  export: resolved.definingExport,
+                },
+              }
+            : {}),
+        });
+      } else if (resolved.kind === "cycle") {
+        warnings.push({
+          code: "reexport_cycle",
+          file_path: pf.path,
+          line: meta.startLine,
+          message: `Circular route re-export detected for ${method}: ${resolved.chain.join(" -> ")}`,
+        });
+      } else if (!meta.fromStar) {
+        const expSymId = fileIdx.explicitExports.get(method)?.symbolId;
+        const handlerId = expSymId ?? `${pf.path}::${method}`;
+        entryPoints.push({
+          route_id: `${method} ${nextAppRoute}::${handlerId}`,
+          framework: "nextjs_app",
+          method,
+          path: nextAppRoute,
+          file_path: pf.path,
+          handler_symbol_id: handlerId,
+          start_line: meta.startLine,
+          middlewares: [],
+          guards: [],
+          validators: [],
+          body_mode: "none",
+        });
+      }
+    }
+  }
+
   // Pass 2: Resolve cross-file Express/Fastify mount chains
   const mountedJsRouters = new Set<JsRouterInfo>();
 
@@ -2101,6 +2791,7 @@ export async function extractRoutesAndGuards(
   return {
     entry_points: sortedRoutes,
     next_middlewares: nextMiddlewares,
+    warnings,
   };
 }
 
