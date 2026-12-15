@@ -166,6 +166,12 @@ export const RequirementSchema = z.object({
 });
 export type Requirement = z.infer<typeof RequirementSchema>;
 
+export const NonRuntimeEnvVarSchema = z.object({
+  name: z.string().min(1),
+  files: z.array(z.string().min(1)),
+});
+export type NonRuntimeEnvVar = z.infer<typeof NonRuntimeEnvVarSchema>;
+
 export const ArchitectureOutputSchema = z.object({
   schema_version: z.literal(ARCHITECTURE_SCHEMA_VERSION),
   untrusted_data_notice: z.literal(UNTRUSTED_DATA_NOTICE),
@@ -177,6 +183,7 @@ export const ArchitectureOutputSchema = z.object({
   active_categories: z.array(CategoryIdSchema),
   excluded_categories: z.array(ExcludedCategorySchema),
   unmapped_surface_warnings: z.array(UnmappedSurfaceWarningSchema),
+  non_runtime_env_vars: z.array(NonRuntimeEnvVarSchema).default([]),
   requirements: z.array(RequirementSchema),
 });
 

@@ -58,6 +58,7 @@ export {
   ExcludedCategorySchema,
   UnmappedSurfaceWarningCodeSchema,
   UnmappedSurfaceWarningSchema,
+  NonRuntimeEnvVarSchema,
   StandardsSchema,
   RequirementTargetsSchema,
   RequirementPrioritySchema,
@@ -76,6 +77,7 @@ export {
   type ExcludedCategory,
   type UnmappedSurfaceWarningCode,
   type UnmappedSurfaceWarning,
+  type NonRuntimeEnvVar,
   type Standards,
   type RequirementTargets,
   type RequirementPriority,
@@ -98,6 +100,7 @@ export {
   sortExcludedCategories,
   sortUnmappedSurfaceWarnings,
   sortRequirements,
+  sortNonRuntimeEnvVars,
 } from "./utils/hash.js";
 
 export {
@@ -159,6 +162,7 @@ export {
   collectEngine1BlindSpotWarnings,
   detectFeatures,
   type TableRecord,
+  type PartitionedEnvVar,
   type FeatureDetectionResult,
 } from "./detectors/features.js";
 

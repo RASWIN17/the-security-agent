@@ -560,7 +560,15 @@ describe("Phase 2.4 — Multi-Language Feature Detector (U1–U3, F1–F15) & Bl
           rls_forced: false,
         },
       ],
-      env_vars: [{ name: "OPENAI_API_KEY", sources: [{ file_path: ".env", kind: "dotenv" }] }],
+      env_vars: [
+        {
+          name: "OPENAI_API_KEY",
+          sources: [
+            { file_path: "src/stream.ts", kind: "code", start_line: 3 },
+            { file_path: ".env", kind: "dotenv" },
+          ],
+        },
+      ],
     });
 
     const res = detectFeatures(multiSignal);

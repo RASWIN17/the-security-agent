@@ -92,6 +92,7 @@ export const Engine1FileSchema = z.object({
   content_hash: z.string().optional(),
   language: z.string().nullable().optional(),
   is_env_file: z.boolean().optional(),
+  non_runtime: z.boolean().optional(),
   directives: z.array(z.string()),
   has_multipart: z.boolean().default(false),
   has_realtime: z.boolean().default(false),

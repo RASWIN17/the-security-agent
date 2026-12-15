@@ -355,8 +355,8 @@ export function classifyDomain(
     scanIdentifierTokens(route.normalized_path, "routes.normalized_path");
   }
 
-  // 4. env_vars[] (sorted by name)
-  const sortedEnvNames = sortStrings(map.env_vars.map((e) => e.name));
+  // 4. runtime env_vars[] (sorted by name; excludes non-runtime/dotenv-only env vars per E2-01)
+  const sortedEnvNames = sortStrings(features.runtime_env_vars.map((e) => e.name));
   for (const envName of sortedEnvNames) {
     scanIdentifierTokens(envName, "env_vars");
   }

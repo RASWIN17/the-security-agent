@@ -333,7 +333,7 @@ function bindTargetsForRequirement(
     .map((r) => r.route_id);
 
   const allTableNames = features.tables.map((t) => t.name);
-  const allEnvNames = map.env_vars.map((e) => stripControlChars(e.name));
+  const allEnvNames = features.runtime_env_vars.map((e) => e.name);
 
   // Precompute server outbound SDK calls
   const serverSdkCalls = map.external_sdk_calls.filter(
@@ -722,6 +722,7 @@ export function compileSecurityArchitecture(
     active_categories: features.active_categories,
     excluded_categories: features.excluded_categories,
     unmapped_surface_warnings: allWarnings,
+    non_runtime_env_vars: features.non_runtime_env_vars,
     requirements,
   };
 

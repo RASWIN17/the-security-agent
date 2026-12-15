@@ -136,3 +136,14 @@ export function sortRequirements<T extends { id: string }>(
 ): T[] {
   return [...items].sort((a, b) => byteCompare(a.id, b.id));
 }
+
+export function sortNonRuntimeEnvVars<
+  T extends { name: string; files: readonly string[] },
+>(items: readonly T[]): { name: string; files: string[] }[] {
+  return [...items]
+    .map((item) => ({
+      name: item.name,
+      files: sortUniqueStrings(item.files),
+    }))
+    .sort((a, b) => byteCompare(a.name, b.name));
+}

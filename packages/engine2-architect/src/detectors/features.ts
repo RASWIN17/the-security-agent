@@ -2,6 +2,7 @@ import {
   ALL_CATEGORY_IDS,
   type CategoryId,
   type ExcludedCategory,
+  type NonRuntimeEnvVar,
   type RouteAuthClassification,
   type UnmappedSurfaceWarning,
 } from "../schemas/architecture-output.js";
@@ -20,7 +21,9 @@ import {
 } from "../utils/canonicalize.js";
 import {
   sortExcludedCategories,
+  sortNonRuntimeEnvVars,
   sortStrings,
+  sortUniqueStrings,
   sortUnmappedSurfaceWarnings,
 } from "../utils/hash.js";
 import { stripControlChars } from "../utils/sanitize.js";
@@ -170,6 +173,11 @@ export interface TableRecord {
   columns: string[];
 }
 
+export interface PartitionedEnvVar {
+  name: string;
+  sources: Engine1StructuralMap["env_vars"][number]["sources"];
+}
+
 export interface FeatureDetectionResult {
   file_scopes: ReadonlyMap<string, FileScope>;
   runtime_server_files: string[];
@@ -180,6 +188,8 @@ export interface FeatureDetectionResult {
   active_categories: CategoryId[];
   excluded_categories: ExcludedCategory[];
   unmapped_surface_warnings: UnmappedSurfaceWarning[];
+  runtime_env_vars: PartitionedEnvVar[];
+  non_runtime_env_vars: NonRuntimeEnvVar[];
   tables: TableRecord[];
 }
 
@@ -264,11 +274,15 @@ export function detectFeatures(map: Engine1StructuralMap): FeatureDetectionResul
   for (const file of map.files) {
     const normPath = normalizeRepoFilePath(stripControlChars(file.path));
     const framework = resolveFrameworkForFile(normPath, map.packages);
-    const scope = classifyFileScope({
+    const classifiedScope = classifyFileScope({
       path: normPath,
       directives: file.directives,
       framework,
     });
+    const scope: FileScope =
+      file.non_runtime === true && classifiedScope !== "infra_config"
+        ? "non_runtime"
+        : classifiedScope;
     fileScopes.set(normPath, scope);
     fileScopes.set(file.path, scope);
 
@@ -285,6 +299,36 @@ export function detectFeatures(map: Engine1StructuralMap): FeatureDetectionResul
     const framework = resolveFrameworkForFile(norm, map.packages);
     return classifyFileScope({ path: norm, directives: [], framework });
   };
+
+  // 1b. Partition env_vars into runtime code env vars vs non-runtime / dotenv-only env vars
+  const runtimeEnvVars: PartitionedEnvVar[] = [];
+  const rawNonRuntimeEnvVars: NonRuntimeEnvVar[] = [];
+  for (const ev of map.env_vars) {
+    const cleanName = stripControlChars(ev.name).trim();
+    if (!cleanName) continue;
+    const runtimeCodeSources = ev.sources.filter((src) => {
+      if (src.kind !== "code") return false;
+      const scope = getScopeForPath(src.file_path);
+      return scope === "runtime_server" || scope === "runtime_client";
+    });
+    if (runtimeCodeSources.length > 0) {
+      runtimeEnvVars.push({ name: cleanName, sources: runtimeCodeSources });
+    } else {
+      const files = sortUniqueStrings(
+        ev.sources
+          .map((src) => normalizeRepoFilePath(stripControlChars(src.file_path)))
+          .filter(Boolean),
+      );
+      if (files.length > 0) {
+        rawNonRuntimeEnvVars.push({ name: cleanName, files });
+      }
+    }
+  }
+  const nonRuntimeEnvVars = sortNonRuntimeEnvVars(rawNonRuntimeEnvVars);
+  const runtimeDynamicEnvLookups = map.env_vars_dynamic.filter((dyn) => {
+    const scope = getScopeForPath(dyn.file_path);
+    return scope === "runtime_server" || scope === "runtime_client";
+  });
 
   // 2. Classify all entry points (routes)
   const routeAuthClassifications = classifyAllRoutes(map.entry_points);
@@ -421,13 +465,13 @@ export function detectFeatures(map: Engine1StructuralMap): FeatureDetectionResul
 
   // F6_AI_LLM_AGENTS
   const f6Pkgs = findMatchingDirectPackages("F6_AI_LLM_AGENTS", deps);
-  const f6Env = map.env_vars.some((ev) =>
+  const f6Env = runtimeEnvVars.some((ev) =>
     AI_ENV_VAR_NAMES.has(ev.name.trim().toUpperCase()),
   );
   recordCategory(
     "F6_AI_LLM_AGENTS",
     f6Pkgs.length > 0 || f6Env,
-    "No direct AI/LLM/MCP SDK packages and no AI provider API key env_vars detected.",
+    "No direct AI/LLM/MCP SDK packages and no runtime AI provider API key env_vars detected.",
   );
 
   // F7_PUBLIC_API_GRAPHQL
@@ -443,8 +487,8 @@ export function detectFeatures(map: Engine1StructuralMap): FeatureDetectionResul
   // F8_SECRETS_ENV_CONFIG
   recordCategory(
     "F8_SECRETS_ENV_CONFIG",
-    map.env_vars.length > 0 || map.env_vars_dynamic.length > 0,
-    "No static env_vars and no env_vars_dynamic entries detected in structural-map.json.",
+    runtimeEnvVars.length > 0 || runtimeDynamicEnvLookups.length > 0,
+    "No runtime code env_vars and no runtime env_vars_dynamic entries detected in structural-map.json.",
   );
 
   // F9_MULTITENANCY_RBAC
@@ -470,13 +514,13 @@ export function detectFeatures(map: Engine1StructuralMap): FeatureDetectionResul
     (r) => r.auth_class === "public_webhook_signature_required",
   );
   const f10Pkgs = findMatchingDirectPackages("F10_WEBHOOKS_ASYNC", deps);
-  const f10Env = map.env_vars.some((ev) =>
+  const f10Env = runtimeEnvVars.some((ev) =>
     WEBHOOK_ENV_VAR_REGEX.test(ev.name.trim()),
   );
   recordCategory(
     "F10_WEBHOOKS_ASYNC",
     f10WebhookRoutes || f10Pkgs.length > 0 || f10Env,
-    "No public_webhook_signature_required routes, no direct webhook verification SDKs, and no webhook secret env_vars detected.",
+    "No public_webhook_signature_required routes, no direct webhook verification SDKs, and no runtime webhook secret env_vars detected.",
   );
 
   // F11_SUPPLY_CHAIN_DEPS
@@ -495,14 +539,9 @@ export function detectFeatures(map: Engine1StructuralMap): FeatureDetectionResul
   const f12EncryptedCols = tables.some((t) =>
     t.columns.some(isEncryptedColumnName),
   );
-  const f12RuntimeEncryptionEnv = map.env_vars.some((ev) => {
-    if (!RUNTIME_ENCRYPTION_ENV_REGEX.test(ev.name.trim())) return false;
-    return ev.sources.some((src) => {
-      if (src.kind !== "code") return false;
-      const scope = getScopeForPath(src.file_path);
-      return scope === "runtime_server" || scope === "runtime_client";
-    });
-  });
+  const f12RuntimeEncryptionEnv = runtimeEnvVars.some((ev) =>
+    RUNTIME_ENCRYPTION_ENV_REGEX.test(ev.name.trim()),
+  );
   recordCategory(
     "F12_CRYPTO_PII",
     f12Pkgs.length > 0 ||
@@ -563,6 +602,8 @@ export function detectFeatures(map: Engine1StructuralMap): FeatureDetectionResul
     active_categories: activeCategories,
     excluded_categories: excludedCategories,
     unmapped_surface_warnings: collectEngine1BlindSpotWarnings(map),
+    runtime_env_vars: runtimeEnvVars,
+    non_runtime_env_vars: nonRuntimeEnvVars,
     tables,
   };
 }

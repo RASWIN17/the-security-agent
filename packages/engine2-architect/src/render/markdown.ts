@@ -216,5 +216,25 @@ export function renderArchitectureMarkdown(output: ArchitectureOutput): string {
     lines.push("");
   }
 
+  // Non-Runtime / Example-Only Environment Variables
+  const nonRuntimeEnvs = output.non_runtime_env_vars ?? [];
+  lines.push(`## 7. Non-Runtime & Example-Only Environment Variables (${nonRuntimeEnvs.length})`);
+  lines.push("");
+  if (nonRuntimeEnvs.length === 0) {
+    lines.push("_No non-runtime or example-only environment variables detected._");
+    lines.push("");
+  } else {
+    lines.push("| Environment Variable | Referenced Files |");
+    lines.push("| --- | --- |");
+    for (const item of nonRuntimeEnvs) {
+      const filesText =
+        item.files.length > 0
+          ? item.files.map((f) => escapeMarkdown(f)).join(", ")
+          : "—";
+      lines.push(`| ${escapeMarkdown(item.name)} | ${filesText} |`);
+    }
+    lines.push("");
+  }
+
   return lines.join("\n").replace(/\r\n/g, "\n");
 }

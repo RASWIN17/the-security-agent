@@ -177,9 +177,27 @@
     }
   ],
   "env_vars": [
-    { "name": "DATABASE_URL", "sources": [{ "file_path": ".env", "kind": "dotenv" }] },
-    { "name": "JWT_SIGNING_SECRET", "sources": [{ "file_path": ".env", "kind": "dotenv" }] },
-    { "name": "KMS_ENCRYPTION_KEY", "sources": [{ "file_path": ".env", "kind": "dotenv" }] }
+    {
+      "name": "DATABASE_URL",
+      "sources": [
+        { "file_path": "src/main/java/com/bank/WireTransferController.java", "kind": "code", "start_line": 10 },
+        { "file_path": ".env", "kind": "dotenv" }
+      ]
+    },
+    {
+      "name": "JWT_SIGNING_SECRET",
+      "sources": [
+        { "file_path": "src/main/java/com/bank/AuthController.java", "kind": "code", "start_line": 14 },
+        { "file_path": ".env", "kind": "dotenv" }
+      ]
+    },
+    {
+      "name": "KMS_ENCRYPTION_KEY",
+      "sources": [
+        { "file_path": "src/main/java/com/bank/WireTransferController.java", "kind": "code", "start_line": 18 },
+        { "file_path": ".env", "kind": "dotenv" }
+      ]
+    }
   ],
   "env_vars_dynamic": [],
   "lockfile_dependencies": [
