@@ -5,6 +5,7 @@ import {
   isRollbackMigrationPath,
   type Engine1Config,
   type ExcludedEntry,
+  type MapWarning,
 } from "../config.js";
 import type { WorkspaceJail } from "../jail.js";
 import {
@@ -15,6 +16,10 @@ import {
 import type { WorkspaceGraph } from "../resolver.js";
 import { normalizeLF, sortUtf8, utf8Compare } from "../utils/determinism.js";
 import type { RouteEntryPoint } from "./routes.js";
+import {
+  classifySqlStatement,
+  splitSqlStatementsWithLines,
+} from "./sql-statements.js";
 import type { FileParseResult } from "./symbols.js";
 
 export type DbOrmKind =
@@ -44,11 +49,29 @@ export interface DirectDbOperation {
   start_line: number;
 }
 
+export interface SchemaDdlRecord {
+  dialect: "sqlite" | "postgres";
+  verb: string;
+  table: string | null;
+  file: string;
+  line: number;
+  context: "init" | "runtime";
+}
+
+export interface DbDynamicRecord {
+  file: string;
+  line: number;
+  symbol_id: string;
+  expression: string;
+}
+
 export interface EntryPointDataTrace {
   route_id: string;
   handler_symbol_id: string;
   db_reads: string[];
   db_writes: string[];
+  db_ddl?: SchemaDdlRecord[];
+  db_dynamic?: DbDynamicRecord[];
   traced_symbols: string[];
 }
 
@@ -122,6 +145,9 @@ export interface DataExtractionResult {
   sql_policies: SqlPolicy[];
   external_sdk_calls: ExternalSdkCall[];
   excluded: ExcludedEntry[];
+  schema_ddl: SchemaDdlRecord[];
+  db_dynamic: DbDynamicRecord[];
+  warnings: MapWarning[];
 }
 
 const PRISMA_READ_METHODS = new Set([
@@ -156,18 +182,6 @@ const SUPABASE_WRITE_METHODS = new Set([
   "update",
   "upsert",
   "delete",
-]);
-
-const SQLITE_READ_KEYWORDS = new Set(["SELECT", "PRAGMA"]);
-
-const SQLITE_WRITE_KEYWORDS = new Set([
-  "INSERT",
-  "UPDATE",
-  "DELETE",
-  "REPLACE",
-  "CREATE",
-  "ALTER",
-  "DROP",
 ]);
 
 const RAW_SQL_METHOD_NAMES = new Set([
@@ -360,301 +374,177 @@ async function extractTablesFromRawSql(rawSql: string): Promise<RawSqlTables> {
   return { reads: sortUtf8([...reads]), writes: sortUtf8([...writes]) };
 }
 
-function splitSqlStatements(sql: string): string[] {
-  const statements: string[] = [];
-  let cur = "";
-  let inSingle = false;
-  let inDouble = false;
-  let inLineComment = false;
-  let inBlockComment = false;
+const DB_INIT_SYMBOL_NAME_RE =
+  /^(?:get|init|initialize|open|create|setup|ensure|bootstrap|migrate|make)(?:[A-Z0-9_].*)?(?:Db|Database|Sqlite|Schema|Tables?|Store|Connection)$/i;
 
-  for (let i = 0; i < sql.length; i++) {
-    const ch = sql[i]!;
-    const next = sql[i + 1];
-
-    if (inLineComment) {
-      if (ch === "\n") inLineComment = false;
-      cur += " ";
-      continue;
-    }
-    if (inBlockComment) {
-      if (ch === "*" && next === "/") {
-        inBlockComment = false;
-        i++;
-      }
-      cur += " ";
-      continue;
-    }
-    if (!inSingle && !inDouble) {
-      if (ch === "-" && next === "-") {
-        inLineComment = true;
-        i++;
-        continue;
-      }
-      if (ch === "/" && next === "*") {
-        inBlockComment = true;
-        i++;
-        continue;
-      }
-    }
-    if (ch === "'" && !inDouble) {
-      inSingle = !inSingle;
-      cur += ch;
-      continue;
-    }
-    if (ch === '"' && !inSingle) {
-      inDouble = !inDouble;
-      cur += ch;
-      continue;
-    }
-    if (ch === ";" && !inSingle && !inDouble) {
-      if (cur.trim().length > 0) statements.push(cur.trim());
-      cur = "";
-      continue;
-    }
-    cur += ch;
-  }
-  if (cur.trim().length > 0) {
-    statements.push(cur.trim());
-  }
-  return statements;
+function isDbInitSymbol(
+  symbolId: string,
+  dbInstantiatingSymbols: ReadonlySet<string>,
+): boolean {
+  if (dbInstantiatingSymbols.has(symbolId)) return true;
+  if (symbolId.endsWith("::<module>")) return true;
+  const sep = symbolId.indexOf("::");
+  const qual = sep >= 0 ? symbolId.slice(sep + 2) : symbolId;
+  const leaf = qual.split(".").pop() ?? qual;
+  return DB_INIT_SYMBOL_NAME_RE.test(leaf);
 }
 
-function tokenizeSqliteStatement(stmt: string): string[] {
-  const tokens: string[] = [];
-  let i = 0;
-  const n = stmt.length;
-
-  while (i < n) {
-    const ch = stmt[i]!;
-    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") {
-      i++;
-      continue;
-    }
-    if (ch === "'" || ch === '"' || ch === "`") {
-      const quote = ch;
-      let tok = quote;
-      i++;
-      while (i < n) {
-        const c = stmt[i]!;
-        tok += c;
-        i++;
-        if (c === quote) {
-          if (stmt[i] === quote) {
-            tok += stmt[i]!;
-            i++;
-          } else {
-            break;
+function findConstInitializerInScope(
+  identName: string,
+  refNode: Node,
+): Node | null {
+  let scope: Node | null = refNode.parent;
+  while (scope) {
+    if (
+      scope.type === "statement_block" ||
+      scope.type === "program" ||
+      scope.type === "switch_case"
+    ) {
+      for (const stmt of scope.namedChildren) {
+        if (!stmt) continue;
+        // For local blocks, only match declarations preceding the reference; for module top-level, allow any const
+        if (
+          scope.type !== "program" &&
+          stmt.startIndex >= refNode.startIndex
+        ) {
+          break;
+        }
+        const decl =
+          stmt.type === "export_statement"
+            ? stmt.namedChildren.find((c) => c?.type === "lexical_declaration") ??
+              null
+            : stmt.type === "lexical_declaration"
+              ? stmt
+              : null;
+        if (!decl) continue;
+        const kindTok = decl.children[0]?.text;
+        if (kindTok !== "const") continue;
+        for (const child of decl.namedChildren) {
+          if (child?.type !== "variable_declarator") continue;
+          const nameNode = child.childForFieldName("name");
+          if (nameNode?.type === "identifier" && nameNode.text === identName) {
+            return child.childForFieldName("value") ?? null;
           }
         }
       }
-      tokens.push(tok);
-      continue;
     }
-    if (ch === "[") {
-      let tok = "[";
-      i++;
-      while (i < n && stmt[i] !== "]") {
-        tok += stmt[i]!;
-        i++;
-      }
-      if (i < n && stmt[i] === "]") {
-        tok += "]";
-        i++;
-      }
-      tokens.push(tok);
-      continue;
-    }
-    if (ch === "(" || ch === ")" || ch === "," || ch === "=") {
-      tokens.push(ch);
-      i++;
-      continue;
-    }
-    let tok = "";
-    while (
-      i < n &&
-      stmt[i] !== " " &&
-      stmt[i] !== "\t" &&
-      stmt[i] !== "\n" &&
-      stmt[i] !== "\r" &&
-      stmt[i] !== "(" &&
-      stmt[i] !== ")" &&
-      stmt[i] !== "," &&
-      stmt[i] !== "="
-    ) {
-      tok += stmt[i]!;
-      i++;
-    }
-    if (tok.length > 0) tokens.push(tok);
-  }
-  return tokens;
-}
-
-function cleanSqlIdentifier(raw: string | undefined): string | null {
-  if (!raw) return null;
-  let trimmed = raw.trim();
-  if (
-    trimmed.length === 0 ||
-    trimmed === "(" ||
-    trimmed === ")" ||
-    trimmed === "," ||
-    trimmed.startsWith("$") ||
-    trimmed.startsWith("?") ||
-    trimmed.startsWith(":")
-  ) {
-    return null;
-  }
-  // Handle schema.table -> take table name
-  const dotIdx = trimmed.lastIndexOf(".");
-  if (dotIdx >= 0 && dotIdx < trimmed.length - 1) {
-    trimmed = trimmed.slice(dotIdx + 1);
-  }
-  if (
-    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-    (trimmed.startsWith("`") && trimmed.endsWith("`")) ||
-    (trimmed.startsWith("[") && trimmed.endsWith("]"))
-  ) {
-    trimmed = trimmed.slice(1, -1);
-  }
-  if (trimmed.length === 0) return null;
-  const upper = trimmed.toUpperCase();
-  if (
-    upper === "SELECT" ||
-    upper === "WHERE" ||
-    upper === "SET" ||
-    upper === "VALUES" ||
-    upper === "IF" ||
-    upper === "NOT" ||
-    upper === "EXISTS" ||
-    upper === "AS" ||
-    upper === "ON"
-  ) {
-    return null;
-  }
-  return trimmed;
-}
-
-function findMainSqliteKeyword(tokens: readonly string[]): { keyword: string; idx: number } | null {
-  const first = tokens[0]?.toUpperCase();
-  if (!first) return null;
-  if (SQLITE_READ_KEYWORDS.has(first) || SQLITE_WRITE_KEYWORDS.has(first)) {
-    return { keyword: first, idx: 0 };
-  }
-  if (first === "WITH") {
-    let parenDepth = 0;
-    for (let i = 1; i < tokens.length; i++) {
-      const t = tokens[i]!;
-      if (t === "(") parenDepth++;
-      else if (t === ")" && parenDepth > 0) parenDepth--;
-      else if (parenDepth === 0) {
-        const up = t.toUpperCase();
-        if (SQLITE_READ_KEYWORDS.has(up) || SQLITE_WRITE_KEYWORDS.has(up)) {
-          return { keyword: up, idx: i };
-        }
-      }
-    }
+    scope = scope.parent;
   }
   return null;
 }
 
-async function analyzeSqliteSql(sqlText: string): Promise<RawSqlTables> {
+function resolveSqlExpression(
+  node: Node,
+  depth = 0,
+): { sql: string; hasUnresolvedInterpolation: boolean } | null {
+  if (depth > 8) return null;
+
+  if (node.type === "parenthesized_expression") {
+    const inner = node.namedChildren.find((c): c is Node => c !== null);
+    return inner ? resolveSqlExpression(inner, depth + 1) : null;
+  }
+
+  if (node.type === "string") {
+    const s = unquoteNode(node);
+    return s !== null ? { sql: s, hasUnresolvedInterpolation: false } : null;
+  }
+
+  if (node.type === "template_string") {
+    let out = "";
+    let hasUnresolved = false;
+    let placeholderIdx = 1;
+    for (const child of node.children) {
+      if (!child) continue;
+      if (child.type === "`") continue;
+      if (child.type === "template_substitution") {
+        const inner = child.namedChildren.find((c): c is Node => c !== null);
+        const val = inner ? resolveSqlExpression(inner, depth + 1) : null;
+        if (val !== null && !val.hasUnresolvedInterpolation) {
+          out += val.sql;
+        } else {
+          out += `$${placeholderIdx++}`;
+          hasUnresolved = true;
+        }
+      } else {
+        out += child.text;
+      }
+    }
+    return { sql: out, hasUnresolvedInterpolation: hasUnresolved };
+  }
+
+  if (node.type === "binary_expression") {
+    const op = node.childForFieldName("operator")?.text;
+    if (op !== "+") return null;
+    const left = node.childForFieldName("left");
+    const right = node.childForFieldName("right");
+    if (!left || !right) return null;
+    const lVal = resolveSqlExpression(left, depth + 1);
+    const rVal = resolveSqlExpression(right, depth + 1);
+    if (lVal === null || rVal === null) return null;
+    return {
+      sql: lVal.sql + rVal.sql,
+      hasUnresolvedInterpolation:
+        lVal.hasUnresolvedInterpolation || rVal.hasUnresolvedInterpolation,
+    };
+  }
+
+  if (node.type === "identifier") {
+    const init = findConstInitializerInScope(node.text, node);
+    if (!init) return null;
+    return resolveSqlExpression(init, depth + 1);
+  }
+
+  return null;
+}
+
+interface SqliteAnalysisResult {
+  reads: string[];
+  writes: string[];
+  ddl: Array<{ verb: string; table: string | null; line: number }>;
+  unknowns: Array<{ keyword: string; line: number }>;
+}
+
+function analyzeSqliteSql(sqlText: string, baseLine: number): SqliteAnalysisResult {
   const reads = new Set<string>();
   const writes = new Set<string>();
+  const ddl: Array<{ verb: string; table: string | null; line: number }> = [];
+  const unknowns: Array<{ keyword: string; line: number }> = [];
 
-  for (const stmt of splitSqlStatements(sqlText)) {
-    const tokens = tokenizeSqliteStatement(stmt);
-    const main = findMainSqliteKeyword(tokens);
-    if (!main) continue;
-
-    const kw = main.keyword;
-    if (kw === "SELECT") {
-      const pgRes = await extractTablesFromRawSql(stmt);
-      if (pgRes.reads.length > 0) {
-        for (const t of pgRes.reads) reads.add(t);
-      } else {
-        let foundAny = false;
-        for (let i = main.idx + 1; i < tokens.length - 1; i++) {
-          const up = tokens[i]!.toUpperCase();
-          if (up === "FROM" || up === "JOIN") {
-            const tbl = cleanSqlIdentifier(tokens[i + 1]);
-            if (tbl) {
-              reads.add(tbl);
-              foundAny = true;
-            }
-          }
+  for (const stmt of splitSqlStatementsWithLines(sqlText, baseLine)) {
+    const classified = classifySqlStatement(stmt.text);
+    switch (classified.category) {
+      case "ddl":
+        ddl.push({
+          verb: classified.ddlVerb ?? classified.keyword,
+          table: classified.ddlTable ?? null,
+          line: stmt.startLine,
+        });
+        break;
+      case "pragma":
+      case "txn":
+        // PRAGMA and transaction control never feed db_reads or db_writes
+        break;
+      case "read":
+        for (const r of classified.reads) reads.add(r);
+        break;
+      case "write":
+        for (const w of classified.writes) writes.add(w);
+        for (const r of classified.reads) reads.add(r);
+        break;
+      case "unknown":
+        if (classified.keyword) {
+          unknowns.push({ keyword: classified.keyword, line: stmt.startLine });
         }
-        if (!foundAny) reads.add("sqlite:dynamic");
-      }
-    } else if (kw === "PRAGMA") {
-      // PRAGMA table_info(users) -> users; otherwise sqlite:dynamic
-      const pragmaName = tokens[main.idx + 1]?.toLowerCase() ?? "";
-      let tbl: string | null = null;
-      if (
-        (pragmaName === "table_info" || pragmaName === "table_xinfo") &&
-        tokens[main.idx + 2] === "("
-      ) {
-        const argTok = tokens[main.idx + 3];
-        if (argTok) {
-          const stripped =
-            (argTok.startsWith("'") && argTok.endsWith("'")) ||
-            (argTok.startsWith('"') && argTok.endsWith('"'))
-              ? argTok.slice(1, -1)
-              : argTok;
-          tbl = cleanSqlIdentifier(stripped);
-        }
-      }
-      reads.add(tbl ?? "sqlite:dynamic");
-    } else if (kw === "INSERT" || kw === "REPLACE") {
-      let tbl: string | null = null;
-      for (let i = main.idx + 1; i < tokens.length - 1; i++) {
-        if (tokens[i]!.toUpperCase() === "INTO") {
-          tbl = cleanSqlIdentifier(tokens[i + 1]);
-          break;
-        }
-      }
-      writes.add(tbl ?? "sqlite:dynamic");
-    } else if (kw === "UPDATE") {
-      let i = main.idx + 1;
-      if (tokens[i]?.toUpperCase() === "OR") {
-        i += 2; // skip `OR REPLACE` / `OR IGNORE` / etc.
-      }
-      const tbl = cleanSqlIdentifier(tokens[i]);
-      writes.add(tbl ?? "sqlite:dynamic");
-    } else if (kw === "DELETE") {
-      let tbl: string | null = null;
-      for (let i = main.idx + 1; i < tokens.length - 1; i++) {
-        if (tokens[i]!.toUpperCase() === "FROM") {
-          tbl = cleanSqlIdentifier(tokens[i + 1]);
-          break;
-        }
-      }
-      writes.add(tbl ?? "sqlite:dynamic");
-    } else if (kw === "CREATE" || kw === "ALTER" || kw === "DROP") {
-      let tbl: string | null = null;
-      for (let i = main.idx + 1; i < tokens.length - 1; i++) {
-        if (tokens[i]!.toUpperCase() === "TABLE") {
-          let j = i + 1;
-          if (
-            tokens[j]?.toUpperCase() === "IF" &&
-            tokens[j + 1]?.toUpperCase() === "NOT" &&
-            tokens[j + 2]?.toUpperCase() === "EXISTS"
-          ) {
-            j += 3;
-          } else if (
-            tokens[j]?.toUpperCase() === "IF" &&
-            tokens[j + 1]?.toUpperCase() === "EXISTS"
-          ) {
-            j += 2;
-          }
-          tbl = cleanSqlIdentifier(tokens[j]);
-          break;
-        }
-      }
-      writes.add(tbl ?? "sqlite:dynamic");
+        break;
     }
   }
 
-  return { reads: sortUtf8([...reads]), writes: sortUtf8([...writes]) };
+  return {
+    reads: sortUtf8([...reads]),
+    writes: sortUtf8([...writes]),
+    ddl,
+    unknowns,
+  };
 }
 
 /**
@@ -1290,6 +1180,11 @@ export async function extractDataAccessAndSchemas(
 ): Promise<DataExtractionResult> {
   const directOps: DirectDbOperation[] = [];
   const externalSdkCalls: ExternalSdkCall[] = [];
+  const schemaDdl: SchemaDdlRecord[] = [];
+  const dbDynamic: DbDynamicRecord[] = [];
+  const warnings: MapWarning[] = [];
+  const runtimeDdlBySymbol = new Map<string, SchemaDdlRecord[]>();
+  const dynamicBySymbol = new Map<string, DbDynamicRecord[]>();
   const drizzleTableVarToSqlName = new Map<string, string>();
 
   // Map inline anonymous handlers by file -> line -> handler_symbol_id
@@ -1380,7 +1275,11 @@ export async function extractDataAccessAndSchemas(
       sql: string;
       symbolId: string;
       startLine: number;
+      sqlBaseLine: number;
+      hasUnresolvedInterpolation: boolean;
+      rawExpression: string;
     }> = [];
+    const dbInstantiatingSymbols = new Set<string>();
 
     await codeParser.withParsedTree(source, pf.language, (parsed) => {
       const root = parsed.tree.rootNode;
@@ -1411,6 +1310,9 @@ export async function extractDataAccessAndSchemas(
               (hasSqliteImport && ctor?.toLowerCase().includes("database"))
             ) {
               sqliteDbVars.add(nameNode.text);
+              dbInstantiatingSymbols.add(
+                findEnclosingSymbolIdForNode(valNode, pf, anonMap),
+              );
             }
             const binding = ctor ? sdkBindings.get(ctor) : undefined;
             if (binding) sdkBindings.set(nameNode.text, binding);
@@ -1699,17 +1601,6 @@ export async function extractDataAccessAndSchemas(
           if ((propName === "prepare" || propName === "exec") && argsNode) {
             const firstArg = argsNode.namedChildren.find((c): c is Node => c !== null);
             if (firstArg) {
-              const staticSql = unquoteNode(firstArg);
-              if (staticSql !== null) {
-                pendingSqliteSql.push({
-                  sql: staticSql,
-                  symbolId: enclosingId,
-                  startLine,
-                });
-                continue;
-              }
-
-              // Dynamic (non-literal) SQLite query — exclude RegExp `.exec(...)`
               const objLeaf = obj.text.split(".").pop() ?? obj.text;
               const objLower = objLeaf.toLowerCase();
               const isRegexReceiver =
@@ -1719,31 +1610,54 @@ export async function extractDataAccessAndSchemas(
                 objLower.includes("regex") ||
                 objLower.includes("regexp") ||
                 objLower.includes("pattern");
-              const looksLikeDb =
-                !isRegexReceiver &&
-                (sqliteDbVars.has(objLeaf) ||
+
+              if (!isRegexReceiver) {
+                const resolved = resolveSqlExpression(firstArg);
+                if (resolved !== null) {
+                  pendingSqliteSql.push({
+                    sql: resolved.sql,
+                    symbolId: enclosingId,
+                    startLine,
+                    sqlBaseLine:
+                      firstArg.type === "string" || firstArg.type === "template_string"
+                        ? firstArg.startPosition.row + 1
+                        : startLine,
+                    hasUnresolvedInterpolation: resolved.hasUnresolvedInterpolation,
+                    rawExpression: firstArg.text.replace(/\s+/g, " ").slice(0, 120),
+                  });
+                  continue;
+                }
+
+                // Truly unresolvable dynamic SQLite query -> record in db_dynamic[] + warnings[] (NEVER db_reads/db_writes)
+                const looksLikeDb =
+                  sqliteDbVars.has(objLeaf) ||
                   objLower === "db" ||
                   objLower.endsWith("db") ||
                   objLower.includes("sqlite") ||
-                  objLower.includes("database"));
-              if (propName === "prepare" || (propName === "exec" && looksLikeDb)) {
-                let dynamicOp: "read" | "write" = propName === "exec" ? "write" : "read";
-                if (
-                  propName === "prepare" &&
-                  call.parent?.type === "member_expression" &&
-                  call.parent.childForFieldName("property")?.text === "run"
-                ) {
-                  dynamicOp = "write";
+                  objLower.includes("database");
+                if (propName === "prepare" || (propName === "exec" && looksLikeDb)) {
+                  const snippet = firstArg.text.replace(/\s+/g, " ").slice(0, 120);
+                  const dynRec: DbDynamicRecord = {
+                    file: pf.path,
+                    line: startLine,
+                    symbol_id: enclosingId,
+                    expression: snippet,
+                  };
+                  dbDynamic.push(dynRec);
+                  let dList = dynamicBySymbol.get(enclosingId);
+                  if (!dList) {
+                    dList = [];
+                    dynamicBySymbol.set(enclosingId, dList);
+                  }
+                  dList.push(dynRec);
+                  warnings.push({
+                    code: "dynamic_sql",
+                    file_path: pf.path,
+                    line: startLine,
+                    message: `Dynamic SQL expression in ${enclosingId} could not be statically resolved: ${snippet}`,
+                  });
+                  continue;
                 }
-                directOps.push({
-                  symbol_id: enclosingId,
-                  file_path: pf.path,
-                  orm: "sqlite",
-                  operation: dynamicOp,
-                  target: "sqlite:dynamic",
-                  start_line: startLine,
-                });
-                continue;
               }
             }
           }
@@ -2004,8 +1918,37 @@ export async function extractDataAccessAndSchemas(
 
     // Parse collected SQLite `.prepare(...)` / `.exec(...)` statements
     for (const sq of pendingSqliteSql) {
-      const { reads, writes } = await analyzeSqliteSql(sq.sql);
-      for (const tbl of reads) {
+      const res = analyzeSqliteSql(sq.sql, sq.sqlBaseLine);
+      // If a template literal had unresolved `${...}` and no static table/DDL could be extracted
+      // (e.g. `SELECT * FROM ${dynamicTable}`), record it in db_dynamic[] + warnings[]
+      if (
+        sq.hasUnresolvedInterpolation &&
+        res.reads.length === 0 &&
+        res.writes.length === 0 &&
+        res.ddl.length === 0
+      ) {
+        const dynRec: DbDynamicRecord = {
+          file: pf.path,
+          line: sq.startLine,
+          symbol_id: sq.symbolId,
+          expression: sq.rawExpression,
+        };
+        dbDynamic.push(dynRec);
+        let dList = dynamicBySymbol.get(sq.symbolId);
+        if (!dList) {
+          dList = [];
+          dynamicBySymbol.set(sq.symbolId, dList);
+        }
+        dList.push(dynRec);
+        warnings.push({
+          code: "dynamic_sql",
+          file_path: pf.path,
+          line: sq.startLine,
+          message: `Dynamic SQL expression in ${sq.symbolId} could not be statically resolved: ${sq.rawExpression}`,
+        });
+        continue;
+      }
+      for (const tbl of res.reads) {
         directOps.push({
           symbol_id: sq.symbolId,
           file_path: pf.path,
@@ -2015,7 +1958,7 @@ export async function extractDataAccessAndSchemas(
           start_line: sq.startLine,
         });
       }
-      for (const tbl of writes) {
+      for (const tbl of res.writes) {
         directOps.push({
           symbol_id: sq.symbolId,
           file_path: pf.path,
@@ -2023,6 +1966,39 @@ export async function extractDataAccessAndSchemas(
           operation: "write",
           target: tbl,
           start_line: sq.startLine,
+        });
+      }
+      const ddlContext: "init" | "runtime" = isDbInitSymbol(
+        sq.symbolId,
+        dbInstantiatingSymbols,
+      )
+        ? "init"
+        : "runtime";
+      for (const d of res.ddl) {
+        const rec: SchemaDdlRecord = {
+          dialect: "sqlite",
+          verb: d.verb,
+          table: d.table,
+          file: pf.path,
+          line: d.line,
+          context: ddlContext,
+        };
+        schemaDdl.push(rec);
+        if (ddlContext === "runtime") {
+          let rList = runtimeDdlBySymbol.get(sq.symbolId);
+          if (!rList) {
+            rList = [];
+            runtimeDdlBySymbol.set(sq.symbolId, rList);
+          }
+          rList.push(rec);
+        }
+      }
+      for (const unk of res.unknowns) {
+        warnings.push({
+          code: "unknown_sql_statement",
+          file_path: pf.path,
+          line: unk.line,
+          message: `Unclassified SQL statement starting with "${unk.keyword}" in ${sq.symbolId}`,
         });
       }
     }
@@ -2097,6 +2073,8 @@ export async function extractDataAccessAndSchemas(
     const visited = new Set<string>();
     const reads = new Set<string>();
     const writes = new Set<string>();
+    const routeDdlMap = new Map<string, SchemaDdlRecord>();
+    const routeDynMap = new Map<string, DbDynamicRecord>();
     const stack: string[] = [ep.handler_symbol_id];
 
     while (stack.length > 0) {
@@ -2112,6 +2090,20 @@ export async function extractDataAccessAndSchemas(
       if (symWrites) {
         for (const w of symWrites) writes.add(w);
       }
+      const symDdl = runtimeDdlBySymbol.get(curSym);
+      if (symDdl) {
+        for (const d of symDdl) {
+          const dk = `${d.file}\0${d.line}\0${d.verb}\0${d.table ?? ""}`;
+          if (!routeDdlMap.has(dk)) routeDdlMap.set(dk, d);
+        }
+      }
+      const symDyn = dynamicBySymbol.get(curSym);
+      if (symDyn) {
+        for (const dy of symDyn) {
+          const yk = `${dy.file}\0${dy.line}\0${dy.symbol_id}\0${dy.expression}`;
+          if (!routeDynMap.has(yk)) routeDynMap.set(yk, dy);
+        }
+      }
 
       const callees = outgoingCalls.get(curSym);
       if (callees) {
@@ -2123,11 +2115,27 @@ export async function extractDataAccessAndSchemas(
       }
     }
 
+    const sortedRouteDdl = [...routeDdlMap.values()].sort(
+      (a, b) =>
+        utf8Compare(a.file, b.file) ||
+        a.line - b.line ||
+        utf8Compare(a.verb, b.verb) ||
+        utf8Compare(a.table ?? "", b.table ?? ""),
+    );
+    const sortedRouteDyn = [...routeDynMap.values()].sort(
+      (a, b) =>
+        utf8Compare(a.file, b.file) ||
+        a.line - b.line ||
+        utf8Compare(a.symbol_id, b.symbol_id),
+    );
+
     entryPointTraces.push({
       route_id: ep.route_id,
       handler_symbol_id: ep.handler_symbol_id,
       db_reads: sortUtf8([...reads]),
       db_writes: sortUtf8([...writes]),
+      ...(sortedRouteDdl.length > 0 ? { db_ddl: sortedRouteDdl } : {}),
+      ...(sortedRouteDyn.length > 0 ? { db_dynamic: sortedRouteDyn } : {}),
       traced_symbols: sortUtf8([...visited]),
     });
   }
@@ -2184,6 +2192,31 @@ export async function extractDataAccessAndSchemas(
       utf8Compare(a.call_expression, b.call_expression),
   );
 
+  const dedupDdl = new Map<string, SchemaDdlRecord>();
+  for (const d of schemaDdl) {
+    const k = `${d.dialect}\0${d.file}\0${d.line}\0${d.verb}\0${d.table ?? ""}\0${d.context}`;
+    if (!dedupDdl.has(k)) dedupDdl.set(k, d);
+  }
+  const sortedSchemaDdl = [...dedupDdl.values()].sort(
+    (a, b) =>
+      utf8Compare(a.file, b.file) ||
+      a.line - b.line ||
+      utf8Compare(a.verb, b.verb) ||
+      utf8Compare(a.table ?? "", b.table ?? ""),
+  );
+
+  const dedupDyn = new Map<string, DbDynamicRecord>();
+  for (const d of dbDynamic) {
+    const k = `${d.file}\0${d.line}\0${d.symbol_id}\0${d.expression}`;
+    if (!dedupDyn.has(k)) dedupDyn.set(k, d);
+  }
+  const sortedDbDynamic = [...dedupDyn.values()].sort(
+    (a, b) =>
+      utf8Compare(a.file, b.file) ||
+      a.line - b.line ||
+      utf8Compare(a.symbol_id, b.symbol_id),
+  );
+
   return {
     direct_db_operations: sortedDirectOps,
     entry_point_traces: entryPointTraces,
@@ -2192,6 +2225,9 @@ export async function extractDataAccessAndSchemas(
     sql_policies: sqlPolicies,
     external_sdk_calls: sortedSdkCalls,
     excluded: excludedMigrations,
+    schema_ddl: sortedSchemaDdl,
+    db_dynamic: sortedDbDynamic,
+    warnings,
   };
 }
 

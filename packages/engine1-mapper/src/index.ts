@@ -165,6 +165,8 @@ export {
   extractDataAccessAndSchemas,
   type DbOrmKind,
   type DirectDbOperation,
+  type SchemaDdlRecord,
+  type DbDynamicRecord,
   type EntryPointDataTrace,
   type PrismaField,
   type PrismaModel,

@@ -8,9 +8,11 @@ import type {
 import type { Engine1Config, ExcludedEntry, MapWarning } from "./config.js";
 import {
   extractDataAccessAndSchemas,
+  type DbDynamicRecord,
   type DirectDbOperation,
   type ExternalSdkCall,
   type PrismaModel,
+  type SchemaDdlRecord,
   type SqlPolicy,
   type SqlTable,
 } from "./extractors/data.js";
@@ -103,6 +105,8 @@ export interface StructuralMapSymbolRecord
 export interface StructuralMapEntryPoint extends RouteEntryPoint {
   db_reads: string[];
   db_writes: string[];
+  db_ddl?: SchemaDdlRecord[];
+  db_dynamic?: DbDynamicRecord[];
   traced_symbols: string[];
   has_multipart: boolean;
   has_realtime: boolean;
@@ -125,6 +129,8 @@ export interface StructuralMapBody {
   entry_points: StructuralMapEntryPoint[];
   next_middlewares: NextMiddlewareRecord[];
   direct_db_operations: DirectDbOperation[];
+  schema_ddl?: SchemaDdlRecord[];
+  db_dynamic?: DbDynamicRecord[];
   prisma_models: PrismaModel[];
   sql_tables: SqlTable[];
   sql_policies: SqlPolicy[];
@@ -663,7 +669,7 @@ export async function compileCodebaseMap(
     // Collect packages[], lockfile_dependencies[], and warnings[] across all registered LanguageAdapters
     const packageMap = new Map<string, PackageRecord>();
     const depMap = new Map<string, Engine2DependencyRecord>();
-    const rawWarnings: MapWarning[] = [];
+    const rawWarnings: MapWarning[] = [...data.warnings];
     const adapters = getRegisteredAdapters();
 
     for (const adapter of adapters) {
@@ -944,6 +950,10 @@ export async function compileCodebaseMap(
             ep.body_mode === "none" && hasMultipart ? "multipart" : ep.body_mode,
           db_reads: sortUtf8([...reads]),
           db_writes: sortUtf8([...writes]),
+          ...(trace?.db_ddl && trace.db_ddl.length > 0 ? { db_ddl: trace.db_ddl } : {}),
+          ...(trace?.db_dynamic && trace.db_dynamic.length > 0
+            ? { db_dynamic: trace.db_dynamic }
+            : {}),
           traced_symbols: traced,
           has_multipart: hasMultipart,
           has_realtime: hasRealtime,
@@ -1087,6 +1097,8 @@ export async function compileCodebaseMap(
       entry_points: entryPoints,
       next_middlewares: routes.next_middlewares,
       direct_db_operations: directDbOperations,
+      ...(data.schema_ddl.length > 0 ? { schema_ddl: data.schema_ddl } : {}),
+      ...(data.db_dynamic.length > 0 ? { db_dynamic: data.db_dynamic } : {}),
       prisma_models: data.prisma_models,
       sql_tables: sqlTables,
       sql_policies: sqlPolicies,
@@ -1120,6 +1132,8 @@ export async function compileCodebaseMap(
       entry_points: body.entry_points,
       next_middlewares: body.next_middlewares,
       direct_db_operations: body.direct_db_operations,
+      ...(body.schema_ddl ? { schema_ddl: body.schema_ddl } : {}),
+      ...(body.db_dynamic ? { db_dynamic: body.db_dynamic } : {}),
       prisma_models: body.prisma_models,
       sql_tables: body.sql_tables,
       sql_policies: body.sql_policies,

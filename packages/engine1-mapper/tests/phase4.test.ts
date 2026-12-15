@@ -727,23 +727,22 @@ describe("Phase 4: Data Access, Cyclic DB Tracing, Schemas (Prisma & libpg-query
       "supabase_rpc:revoke_key_tokens",
     ]);
 
-    // SQLite GET: transitive SELECT users + PRAGMA -> db_reads, regex .exec NOT in db_writes, in-handler getServerSession guard
+    // SQLite GET: transitive SELECT users (PRAGMA excluded per E1-01), regex .exec NOT in db_writes, in-handler getServerSession guard
     const sqGetId = "GET /sqlite/users::src/routes/sqlite.ts::handleListUsers";
     expect(routeById.get(sqGetId)?.guards).toContain("getServerSession");
-    expect(traceById.get(sqGetId)?.db_reads).toEqual([
-      "sqlite:dynamic",
-      "users",
-    ]);
+    expect(traceById.get(sqGetId)?.db_reads).toEqual(["users"]);
     expect(traceById.get(sqGetId)?.db_writes).toEqual([]);
 
-    // SQLite DELETE: transitive DELETE api_keys + dynamic prepare -> db_writes, in-handler verifySession guard
+    // SQLite DELETE: transitive DELETE api_keys + dynamic prepare recorded in db_dynamic[] (not db_writes per E1-01), in-handler verifySession guard
     const sqDelId =
       "DELETE /sqlite/keys/:id::src/routes/sqlite.ts::handleDeleteKey";
     expect(routeById.get(sqDelId)?.guards).toContain("verifySession");
-    expect(traceById.get(sqDelId)?.db_writes).toEqual([
-      "api_keys",
-      "sqlite:dynamic",
-    ]);
+    expect(traceById.get(sqDelId)?.db_writes).toEqual(["api_keys"]);
+    expect(traceById.get(sqDelId)?.db_dynamic).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ file: "src/lib/sqlite-db.ts", line: 12 }),
+      ]),
+    );
   });
 });
 
