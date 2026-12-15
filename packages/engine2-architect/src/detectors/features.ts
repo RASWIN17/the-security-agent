@@ -1,11 +1,13 @@
 import path from "node:path";
 import {
   ALL_CATEGORY_IDS,
+  type ArchitectureTableMetadata,
   type CategoryId,
   type ExcludedCategory,
   type NonRuntimeEnvVar,
   type RouteAuthClassification,
   type SqlDialect,
+  type TableRlsPattern,
   type UnmappedSurfaceWarning,
 } from "../schemas/architecture-output.js";
 import type { Engine1StructuralMap } from "../schemas/engine1-input.js";
@@ -206,6 +208,7 @@ export interface FeatureDetectionResult {
   runtime_env_vars: PartitionedEnvVar[];
   non_runtime_env_vars: NonRuntimeEnvVar[];
   tables: TableRecord[];
+  table_metadata: ArchitectureTableMetadata[];
 }
 
 function buildScopeLookup(map: Engine1StructuralMap): (rawPath: string) => FileScope {
@@ -848,10 +851,184 @@ export function detectFeatures(
     throw new Error("Internal invariant error: category partition mismatch");
   }
 
+function detectSupabaseRoleSeparation(map: Engine1StructuralMap): boolean {
+  if (
+    map.lockfile_dependencies.some((d) =>
+      /(?:^|\/)@?supabase\b|postgrest/i.test(stripControlChars(d.name)),
+    )
+  ) {
+    return true;
+  }
+  if (
+    map.env_vars.some((e) => /SUPABASE_/i.test(stripControlChars(e.name)))
+  ) {
+    return true;
+  }
+  if (
+    (map.direct_db_operations ?? []).some(
+      (op) =>
+        stripControlChars(op.orm).toLowerCase() === "supabase" ||
+        stripControlChars(op.target).startsWith("supabase:"),
+    )
+  ) {
+    return true;
+  }
+  return map.sql_policies.some((p) =>
+    p.roles.some((r) => /^(?:anon|authenticated|service_role)$/i.test(stripControlChars(r))),
+  );
+}
+
+function buildTableMetadata(
+  map: Engine1StructuralMap,
+  tables: readonly TableRecord[],
+  getScopeForPath: (rawPath: string) => FileScope,
+): ArchitectureTableMetadata[] {
+  if (tables.length === 0) return [];
+
+  const supabaseRoleSep = detectSupabaseRoleSeparation(map);
+  const policyCountByTable = new Map<string, number>();
+  for (const pol of map.sql_policies) {
+    const cleanTable = stripControlChars(pol.table).trim();
+    if (!cleanTable) continue;
+    policyCountByTable.set(cleanTable, (policyCountByTable.get(cleanTable) ?? 0) + 1);
+  }
+
+  // Track classes & whether each class is actually instantiated/called from runtime code outside itself
+  const classIds = new Set<string>();
+  for (const sym of map.symbols ?? []) {
+    if (stripControlChars(sym.kind) === "class") {
+      const sid = stripControlChars(sym.symbol_id).trim();
+      if (sid) classIds.add(sid);
+    }
+  }
+
+  const getOwningClassId = (symbolId: string): string | null => {
+    const clean = stripControlChars(symbolId).trim();
+    const sepIdx = clean.indexOf("::");
+    if (sepIdx < 0) return null;
+    const filePrefix = clean.slice(0, sepIdx);
+    const qual = clean.slice(sepIdx + 2);
+    const dotIdx = qual.indexOf(".");
+    const hashIdx = qual.indexOf("#");
+    const splitIdx =
+      dotIdx >= 0 && hashIdx >= 0
+        ? Math.min(dotIdx, hashIdx)
+        : Math.max(dotIdx, hashIdx);
+    const className = splitIdx >= 0 ? qual.slice(0, splitIdx) : qual;
+    const candidate = `${filePrefix}::${className}`;
+    return classIds.has(candidate) ? candidate : null;
+  };
+
+  const instantiatedClasses = new Set<string>();
+  for (const edge of map.call_graph ?? []) {
+    const callerSym = stripControlChars(edge.caller_symbol_id).trim();
+    const calleeSym = stripControlChars(edge.callee_symbol_id).trim();
+    const callerFile =
+      stripControlChars(edge.src_path ?? "") ||
+      (callerSym.includes("::") ? callerSym.slice(0, callerSym.indexOf("::")) : "");
+    const scope = callerFile ? getScopeForPath(callerFile) : "non_runtime";
+    if (scope !== "runtime_server" && scope !== "runtime_client") continue;
+
+    const calleeOwner = getOwningClassId(calleeSym);
+    if (!calleeOwner) continue;
+    const callerOwner = getOwningClassId(callerSym);
+    if (callerOwner === calleeOwner) continue;
+    instantiatedClasses.add(calleeOwner);
+  }
+
+  const accessClientsByPgTable = new Map<string, Set<string>>();
+  const recordPgClient = (tableName: string, clientRole: string): void => {
+    const cleanTable = stripControlChars(tableName).trim();
+    if (!cleanTable) return;
+    let set = accessClientsByPgTable.get(cleanTable);
+    if (!set) {
+      set = new Set<string>();
+      accessClientsByPgTable.set(cleanTable, set);
+    }
+    set.add(clientRole);
+  };
+
+  for (const op of map.direct_db_operations ?? []) {
+    const ormLower = stripControlChars(op.orm).toLowerCase();
+    const rawTarget = stripControlChars(op.target).trim();
+    if (ormLower === "sqlite" || rawTarget === "sqlite:dynamic") continue;
+    const scope = getScopeForPath(op.file_path);
+    if (scope !== "runtime_server" && scope !== "runtime_client") continue;
+
+    const owningClass = getOwningClassId(op.symbol_id);
+    if (owningClass !== null && !instantiatedClasses.has(owningClass)) {
+      // Un-instantiated class access sites are excluded from live runtime role aggregation
+      continue;
+    }
+
+    const targetTable = rawTarget.startsWith("supabase:")
+      ? rawTarget.slice("supabase:".length)
+      : rawTarget.startsWith("supabase_rpc:")
+        ? ""
+        : rawTarget;
+    if (!targetTable) continue;
+    const role = op.client_role ? stripControlChars(op.client_role).trim() || "unknown" : "unknown";
+    recordPgClient(targetTable, role);
+  }
+
+  for (const ep of map.entry_points) {
+    const epScope = getScopeForPath(ep.file_path);
+    if (epScope !== "runtime_server" && epScope !== "runtime_client") continue;
+    for (const det of [...(ep.db_read_details ?? []), ...(ep.db_write_details ?? [])]) {
+      const rawTarget = stripControlChars(det.target).trim();
+      if (!rawTarget || rawTarget === "sqlite:dynamic" || rawTarget.startsWith("supabase_rpc:")) {
+        continue;
+      }
+      if (!rawTarget.startsWith("supabase:") && !det.client_role) continue;
+      const targetTable = rawTarget.startsWith("supabase:")
+        ? rawTarget.slice("supabase:".length)
+        : rawTarget;
+      const role = det.client_role ? stripControlChars(det.client_role).trim() || "unknown" : "unknown";
+      recordPgClient(targetTable, role);
+    }
+  }
+
+  return tables.map((t) => {
+    if (t.dialect !== "postgres") {
+      return { dialect: t.dialect, name: t.name };
+    }
+    const enabled = Boolean(t.rls_enabled);
+    const policy_count = policyCountByTable.get(t.name) ?? 0;
+    const access_clients = sortUniqueStrings([
+      ...(accessClientsByPgTable.get(t.name) ?? []),
+    ]);
+
+    let pattern: TableRlsPattern;
+    if (policy_count > 0) {
+      pattern = "policies";
+    } else if (!enabled) {
+      pattern = "disabled";
+    } else if (!supabaseRoleSep) {
+      pattern = "enabled_no_policies";
+    } else if (access_clients.every((c) => c === "service_role")) {
+      pattern = "deny_all_service_role_only";
+    } else {
+      pattern = "enabled_no_policies_unverified";
+    }
+
+    return {
+      dialect: t.dialect,
+      name: t.name,
+      rls: {
+        enabled,
+        policy_count,
+        pattern,
+        access_clients,
+      },
+    };
+  });
+}
+
   const blindSpots = collectEngine1BlindSpotWarningsAndSummary(
     map,
     getScopeForPath,
   );
+  const tableMetadata = buildTableMetadata(map, tables, getScopeForPath);
 
   return {
     file_scopes: fileScopes,
@@ -867,5 +1044,6 @@ export function detectFeatures(
     runtime_env_vars: runtimeEnvVars,
     non_runtime_env_vars: nonRuntimeEnvVars,
     tables,
+    table_metadata: tableMetadata,
   };
 }

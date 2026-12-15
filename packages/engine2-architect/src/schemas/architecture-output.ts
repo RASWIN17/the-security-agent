@@ -214,6 +214,32 @@ export const RequirementSchema = z.object({
 });
 export type Requirement = z.infer<typeof RequirementSchema>;
 
+export const TableRlsPatternSchema = z.enum([
+  "deny_all_service_role_only",
+  "enabled_no_policies_unverified",
+  "enabled_no_policies",
+  "policies",
+  "disabled",
+]);
+export type TableRlsPattern = z.infer<typeof TableRlsPatternSchema>;
+
+export const TableRlsMetadataSchema = z.object({
+  enabled: z.boolean(),
+  policy_count: z.number().int().nonnegative(),
+  pattern: TableRlsPatternSchema,
+  access_clients: z.array(z.string()),
+});
+export type TableRlsMetadata = z.infer<typeof TableRlsMetadataSchema>;
+
+export const ArchitectureTableMetadataSchema = z.object({
+  dialect: SqlDialectSchema,
+  name: z.string().min(1),
+  rls: TableRlsMetadataSchema.optional(),
+});
+export type ArchitectureTableMetadata = z.infer<
+  typeof ArchitectureTableMetadataSchema
+>;
+
 export const NonRuntimeEnvVarSchema = z.object({
   name: z.string().min(1),
   files: z.array(z.string().min(1)),
@@ -233,6 +259,7 @@ export const ArchitectureOutputSchema = z.object({
   unmapped_surface_warnings: z.array(UnmappedSurfaceWarningSchema),
   non_runtime_summary: z.record(z.string(), z.number().int().nonnegative()).default({}),
   non_runtime_env_vars: z.array(NonRuntimeEnvVarSchema).default([]),
+  tables: z.array(ArchitectureTableMetadataSchema).optional(),
   requirements: z.array(RequirementSchema),
 });
 

@@ -156,6 +156,24 @@ export const Engine1EntryPointSchema = z.object({
   body_mode: z.string().default("none"),
   db_reads: z.array(z.string()).default([]),
   db_writes: z.array(z.string()).default([]),
+  db_read_details: z
+    .array(
+      z.object({
+        target: z.string(),
+        kind: z.string().optional(),
+        client_role: z.string().optional(),
+      }),
+    )
+    .default([]),
+  db_write_details: z
+    .array(
+      z.object({
+        target: z.string(),
+        kind: z.string().optional(),
+        client_role: z.string().optional(),
+      }),
+    )
+    .default([]),
   traced_symbols: z.array(z.string()).default([]),
   has_multipart: z.boolean().default(false),
   has_realtime: z.boolean().default(false),
@@ -310,6 +328,39 @@ export const Engine1StructuralMapSchema = z.object({
   opaque_edges: z.array(Engine1OpaqueEdgeSchema).default([]),
   entry_points: z.array(Engine1EntryPointSchema).default([]),
   next_middlewares: z.array(Engine1NextMiddlewareSchema).default([]),
+  symbols: z
+    .array(
+      z.object({
+        symbol_id: z.string(),
+        kind: z.string(),
+        file_path: z.string().optional(),
+      }),
+    )
+    .default([]),
+  call_graph: z
+    .array(
+      z.object({
+        caller_symbol_id: z.string(),
+        callee_symbol_id: z.string(),
+        src_path: z.string().optional(),
+        dst_path: z.string().optional(),
+      }),
+    )
+    .default([]),
+  direct_db_operations: z
+    .array(
+      z.object({
+        symbol_id: z.string(),
+        file_path: z.string(),
+        orm: z.string(),
+        operation: z.string(),
+        target: z.string(),
+        start_line: z.number().optional(),
+        kind: z.string().optional(),
+        client_role: z.string().optional(),
+      }),
+    )
+    .default([]),
   prisma_models: z.array(Engine1PrismaModelSchema).default([]),
   sql_tables: z.array(Engine1SqlTableSchema).default([]),
   sql_policies: z.array(Engine1SqlPolicySchema).default([]),

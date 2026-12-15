@@ -280,5 +280,28 @@ export function renderArchitectureMarkdown(output: ArchitectureOutput): string {
     lines.push("");
   }
 
+  // Database Tables & RLS Metadata
+  const tableMeta = output.tables ?? [];
+  if (tableMeta.length > 0) {
+    lines.push(`## 8. Database Tables & RLS Pattern Metadata (${tableMeta.length})`);
+    lines.push("");
+    lines.push("| Dialect | Table | RLS Enabled | Policy Count | RLS Pattern | Runtime Access Clients |");
+    lines.push("| --- | --- | --- | --- | --- | --- |");
+    for (const tbl of tableMeta) {
+      if (!tbl.rls) {
+        lines.push(`| \`${escapeMarkdown(tbl.dialect)}\` | ${escapeMarkdown(tbl.name)} | — | — | — | — |`);
+      } else {
+        const clientsText =
+          tbl.rls.access_clients.length > 0
+            ? tbl.rls.access_clients.map((c) => `\`${escapeMarkdown(c)}\``).join(", ")
+            : "—";
+        lines.push(
+          `| \`${escapeMarkdown(tbl.dialect)}\` | ${escapeMarkdown(tbl.name)} | \`${String(tbl.rls.enabled)}\` | ${tbl.rls.policy_count} | \`${escapeMarkdown(tbl.rls.pattern)}\` | ${clientsText} |`,
+        );
+      }
+    }
+    lines.push("");
+  }
+
   return lines.join("\n").replace(/\r\n/g, "\n");
 }

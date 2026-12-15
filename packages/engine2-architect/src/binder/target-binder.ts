@@ -995,6 +995,9 @@ export function compileSecurityArchitecture(
     unmapped_surface_warnings: allWarnings,
     non_runtime_summary: features.non_runtime_summary,
     non_runtime_env_vars: features.non_runtime_env_vars,
+    ...(features.table_metadata.length > 0
+      ? { tables: features.table_metadata }
+      : {}),
     requirements,
   };
 
