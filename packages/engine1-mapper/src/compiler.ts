@@ -92,6 +92,7 @@ export interface StructuralMapFileRecord {
   directives: DirectiveKind[];
   has_multipart: boolean;
   has_realtime: boolean;
+  non_runtime?: boolean;
 }
 
 export interface StructuralMapSymbolRecord
@@ -327,6 +328,7 @@ export function renderCodebaseReport(map: StructuralMap): string {
   lines.push(`- Environment Variable Keys: ${map.env_vars.length}`);
   lines.push(`- Dynamic Environment Lookups: ${map.env_vars_dynamic.length}`);
   lines.push(`- Skipped Files: ${map.skipped_files.length}`);
+  lines.push(`- Excluded Entries: ${map.excluded?.length ?? 0}`);
   lines.push(`- Opaque Dynamic Edges: ${map.opaque_edges.length}`);
   lines.push(`- Unresolved Imports: ${map.unresolved_imports.length}`);
   lines.push(`- Lockfile Dependencies: ${map.lockfile_dependencies.length}`);
@@ -626,6 +628,7 @@ export async function compileCodebaseMap(
       codeParser,
       engineFingerprint: options.engineFingerprint,
       queriesDir: options.queriesDir,
+      config: options.config,
     });
 
     const routes = await extractRoutesAndGuards(graph, jail, codeParser);
@@ -638,10 +641,10 @@ export async function compileCodebaseMap(
     );
     const envAndConfigs = await extractEnvAndConfigs(graph, jail, codeParser);
 
-    // Prepare lazy content reader over walked non-env files (never exposes .env values)
+    // Prepare lazy content reader over walked non-env, non-skipParse files (never exposes .env values)
     const contentCache = new Map<string, string>();
     const repoFiles: RepoFileInput[] = graph.files
-      .filter((f) => !f.isEnvFile)
+      .filter((f) => !f.isEnvFile && !f.skipParse)
       .map((f) => ({
         path: f.path,
         absPath: f.absPath,
@@ -704,7 +707,7 @@ export async function compileCodebaseMap(
     >();
 
     for (const f of graph.files) {
-      if (f.isEnvFile) continue;
+      if (f.isEnvFile || f.skipParse) continue;
       const lang = detectLanguage(f.path);
       if (!lang) continue;
       const adapter = getAdapterForLanguage(lang);
@@ -805,6 +808,7 @@ export async function compileCodebaseMap(
         directives: meta?.directives ?? [],
         has_multipart: meta?.hasMultipart ?? false,
         has_realtime: meta?.hasRealtime ?? false,
+        ...(f.nonRuntime ? { non_runtime: true } : {}),
       };
     });
 
@@ -1036,7 +1040,7 @@ export async function compileCodebaseMap(
         utf8Compare(a.version, b.version),
     );
 
-    const excluded: ExcludedEntry[] = [...data.excluded].sort(
+    const excluded: ExcludedEntry[] = [...graph.excluded, ...data.excluded].sort(
       (a, b) =>
         utf8Compare(a.reason, b.reason) ||
         utf8Compare(a.path ?? "", b.path ?? "") ||

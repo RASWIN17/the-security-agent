@@ -2136,6 +2136,7 @@ export async function extractDataAccessAndSchemas(
   // Parse `schema.prisma` files
   const prismaModels: PrismaModel[] = [];
   for (const f of graph.files) {
+    if (f.skipParse) continue;
     if (path.posix.basename(f.path) === "schema.prisma" || f.path.endsWith(".prisma")) {
       const safeAbs = jail.assertExistingInsideJail(f.path);
       const content = fs.readFileSync(safeAbs, "utf8");
@@ -2150,6 +2151,7 @@ export async function extractDataAccessAndSchemas(
   // Parse `.sql` migrations via `libpg-query` WASM (case-insensitive extension, excluding rollback/down/undo)
   const sqlFileInputs: Array<{ path: string; content: string }> = [];
   for (const f of graph.files) {
+    if (f.skipParse) continue;
     if (/\.sql$/i.test(f.path)) {
       const safeAbs = jail.assertExistingInsideJail(f.path);
       sqlFileInputs.push({

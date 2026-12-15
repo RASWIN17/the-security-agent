@@ -16,12 +16,18 @@ export {
 
 export {
   DEFAULT_ROLLBACK_MIGRATION_REGEX,
+  DEFAULT_NON_RUNTIME_GLOBS,
+  compileGlobToRegex,
+  resolveEffectiveNonRuntimeGlobs,
+  matchNonRuntimeRule,
+  excludedDirForRule,
   isRollbackMigrationPath,
   loadEngine1Config,
   type ExcludeReason,
   type ExcludedEntry,
   type NonRuntimeGlobMode,
   type NonRuntimeGlobRule,
+  type CompiledNonRuntimeRule,
   type AuthGuardKind,
   type AuthGuardConfigEntry,
   type Engine1Config,

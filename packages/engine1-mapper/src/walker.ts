@@ -2,6 +2,13 @@ import fs from "node:fs";
 import path from "node:path";
 import ignore, { type Ignore } from "ignore";
 import {
+  excludedDirForRule,
+  matchNonRuntimeRule,
+  resolveEffectiveNonRuntimeGlobs,
+  type Engine1Config,
+  type ExcludedEntry,
+} from "./config.js";
+import {
   createWorkspaceJail,
   JailEscapeError,
   type JailFsOps,
@@ -122,12 +129,15 @@ export interface WalkedFile {
   contentHash: string;
   isEnvFile: boolean;
   envKeys?: string[];
+  nonRuntime?: boolean;
+  skipParse?: boolean;
 }
 
 export interface WalkResult {
   rootReal: string;
   files: WalkedFile[];
   skipped_files: SkippedFile[];
+  excluded: ExcludedEntry[];
   resolver_config_hash: string;
 }
 
@@ -446,6 +456,7 @@ export function computeResolverConfigHash(
 
 export interface WalkOptions {
   fsOps?: WalkerFsOps;
+  config?: Engine1Config;
 }
 
 /**
@@ -486,6 +497,8 @@ export function walkWorkspace(
   const files: WalkedFile[] = [];
   const skippedFiles: SkippedFile[] = [];
   const resolverConfigEntries: Array<{ path: string; payload: string }> = [];
+  const nonRuntimeRules = resolveEffectiveNonRuntimeGlobs(options.config);
+  const excludedDirCounts = new Map<string, number>();
 
   const realDirQueue: DirQueueItem[] = [
     {
@@ -502,6 +515,61 @@ export function walkWorkspace(
     resolvedAbs: string,
     fileSize: number,
   ): void {
+    const base = path.posix.basename(relPosix);
+    const matchedRule = matchNonRuntimeRule(relPosix, nonRuntimeRules);
+    const isNonRuntime = matchedRule !== null;
+
+    if (matchedRule && matchedRule.mode === "skip_parse") {
+      const exclDir = excludedDirForRule(relPosix, matchedRule);
+      excludedDirCounts.set(exclDir, (excludedDirCounts.get(exclDir) ?? 0) + 1);
+
+      if (isEnvFilename(base)) {
+        // Invariant #3 & B-11: extract ONLY key names from `.env*` files inside skip_parse dirs (never values).
+        if (fileSize <= MAX_FILE_SIZE_BYTES) {
+          const rawBuf = fsOps.readFileSync(resolvedAbs);
+          if (rawBuf.byteLength <= MAX_FILE_SIZE_BYTES && !isBinaryBuffer(rawBuf)) {
+            const envKeys = extractEnvKeysFromBuffer(rawBuf);
+            const contentHash = hashContent(`ENV_KEYS\n${envKeys.join("\n")}`);
+            files.push({
+              path: relPosix,
+              absPath: resolvedAbs,
+              size: rawBuf.byteLength,
+              contentHash,
+              isEnvFile: true,
+              envKeys,
+              nonRuntime: true,
+              skipParse: true,
+            });
+            return;
+          }
+        }
+        files.push({
+          path: relPosix,
+          absPath: resolvedAbs,
+          size: fileSize,
+          contentHash: "",
+          isEnvFile: true,
+          envKeys: [],
+          nonRuntime: true,
+          skipParse: true,
+        });
+        return;
+      }
+
+      // Non-.env file under skip_parse: skip file-content reading, null-byte scan,
+      // minified check, blake2b hashing, and AST parsing; keep in file inventory.
+      files.push({
+        path: relPosix,
+        absPath: resolvedAbs,
+        size: fileSize,
+        contentHash: "",
+        isEnvFile: false,
+        nonRuntime: true,
+        skipParse: true,
+      });
+      return;
+    }
+
     if (fileSize > MAX_FILE_SIZE_BYTES) {
       skippedFiles.push({ path: relPosix, reason: "oversized" });
       return;
@@ -518,7 +586,6 @@ export function walkWorkspace(
       return;
     }
 
-    const base = path.posix.basename(relPosix);
     if (isEnvFilename(base)) {
       if (isMinifiedBuffer(rawBuf)) {
         skippedFiles.push({ path: relPosix, reason: "minified" });
@@ -534,6 +601,7 @@ export function walkWorkspace(
         contentHash,
         isEnvFile: true,
         envKeys,
+        ...(isNonRuntime ? { nonRuntime: true } : {}),
       });
       return;
     }
@@ -561,6 +629,7 @@ export function walkWorkspace(
       size: rawBuf.byteLength,
       contentHash,
       isEnvFile: false,
+      ...(isNonRuntime ? { nonRuntime: true } : {}),
     });
   }
 
@@ -708,12 +777,21 @@ export function walkWorkspace(
     (a, b) => utf8Compare(a.path, b.path) || utf8Compare(a.reason, b.reason),
   );
 
+  const excluded: ExcludedEntry[] = [...excludedDirCounts.entries()]
+    .sort(([a], [b]) => utf8Compare(a, b))
+    .map(([dir, file_count]) => ({
+      dir,
+      file_count,
+      reason: "non_runtime_dir" as const,
+    }));
+
   const resolver_config_hash = computeResolverConfigHash(resolverConfigEntries);
 
   return {
     rootReal,
     files,
     skipped_files: skippedFiles,
+    excluded,
     resolver_config_hash,
   };
 }

@@ -1,0 +1,9 @@
+{
+  "engine1": {
+    "walker": {
+      "non_runtime_globs": [
+        { "glob": "audit/**", "mode": "tag_only" }
+      ]
+    }
+  }
+}

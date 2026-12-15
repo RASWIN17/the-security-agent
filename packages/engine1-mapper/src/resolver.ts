@@ -8,6 +8,7 @@ import {
   type MapCache,
   type UnresolvedImportRow,
 } from "./cache.js";
+import type { Engine1Config, ExcludedEntry } from "./config.js";
 import {
   extractFileSymbols,
   type ExtractedImport,
@@ -80,6 +81,7 @@ export interface WorkspaceGraph {
   resolver_config_hash: string;
   files: WalkedFile[];
   skipped_files: SkippedFile[];
+  excluded: ExcludedEntry[];
   parsed_files: FileParseResult[];
   file_edges: FileEdgeRow[];
   unresolved_imports: UnresolvedImportRow[];
@@ -93,6 +95,7 @@ export interface BuildWorkspaceGraphOptions {
   codeParser?: CodeParser;
   engineFingerprint?: string;
   queriesDir?: string;
+  config?: Engine1Config;
 }
 
 const PYTHON_STDLIB_MODULES = new Set([
@@ -1129,7 +1132,7 @@ export async function buildWorkspaceGraph(
       ? createWorkspaceJail(fixedRootOrJail)
       : fixedRootOrJail;
 
-  const walkResult = walkWorkspace(jail);
+  const walkResult = walkWorkspace(jail, { config: options.config });
   const walkedByPath = new Map(walkResult.files.map((f) => [f.path, f]));
 
   const ownsParser = !options.codeParser;
@@ -1183,8 +1186,12 @@ export async function buildWorkspaceGraph(
       if (!walked) continue;
 
       const lang = detectLanguage(relPath);
-      if (!lang || walked.isEnvFile) {
-        cache.upsertFile(relPath, walked.contentHash, '{"non_code":true}');
+      if (!lang || walked.isEnvFile || walked.skipParse) {
+        cache.upsertFile(
+          relPath,
+          walked.contentHash,
+          walked.skipParse ? '{"skip_parse":true}' : '{"non_code":true}',
+        );
         continue;
       }
 
@@ -1199,7 +1206,8 @@ export async function buildWorkspaceGraph(
     const allCachedRows = cache.getAllFiles();
     const parsedMap = new Map<string, FileParseResult>();
     for (const row of allCachedRows) {
-      if (!walkedByPath.has(row.path)) continue;
+      const walked = walkedByPath.get(row.path);
+      if (!walked || walked.skipParse) continue;
       const parsedObj: unknown = JSON.parse(row.parsed_json);
       if (isFileParseResult(parsedObj)) {
         parsedMap.set(row.path, parsedObj);
@@ -1340,6 +1348,7 @@ export async function buildWorkspaceGraph(
       resolver_config_hash: walkResult.resolver_config_hash,
       files: walkResult.files,
       skipped_files: walkResult.skipped_files,
+      excluded: walkResult.excluded,
       parsed_files: parsedFiles,
       file_edges: fileEdges,
       unresolved_imports: unresolvedImports,

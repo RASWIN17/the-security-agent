@@ -1027,7 +1027,7 @@ export async function extractEnvAndConfigs(
   const dependencies: LockfileDependency[] = [];
 
   for (const f of graph.files) {
-    if (f.isEnvFile) continue;
+    if (f.isEnvFile || f.skipParse) continue;
     const base = path.posix.basename(f.path);
 
     if (isDockerfileName(base)) {
