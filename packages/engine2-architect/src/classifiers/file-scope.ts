@@ -48,6 +48,8 @@ const UNANCHORED_NON_RUNTIME_DIR_REGEX =
 const ROOT_ANCHORED_NON_RUNTIME_DIR_REGEX =
   /^(?:(?:apps|packages|services)\/[^/]+\/)?(?:fixtures|benchmarks|docs|scripts|migrations|db\/migrate|prisma\/migrations|alembic\/versions|examples|samples|demos|storybook|stories|coverage|reports|dist|build|out|target|vendor)\//i;
 
+const REPO_ROOT_ONLY_NON_RUNTIME_DIR_REGEX = /^(?:audit|scratch)\//i;
+
 const BUILD_TOOLING_CONFIG_REGEX =
   /(?:^|\/)(?:vite|next|tailwind|postcss|jest|vitest|webpack|rollup|eslint|prettier|babel|tsconfig|playwright|cypress)\.config\.[a-z0-9]+$/i;
 
@@ -175,7 +177,8 @@ export function classifyFileScope(input: ClassifyFileScopeInput): FileScope {
   if (!isApiRoute) {
     if (
       UNANCHORED_NON_RUNTIME_DIR_REGEX.test(norm) ||
-      ROOT_ANCHORED_NON_RUNTIME_DIR_REGEX.test(norm)
+      ROOT_ANCHORED_NON_RUNTIME_DIR_REGEX.test(norm) ||
+      REPO_ROOT_ONLY_NON_RUNTIME_DIR_REGEX.test(norm)
     ) {
       return "non_runtime";
     }

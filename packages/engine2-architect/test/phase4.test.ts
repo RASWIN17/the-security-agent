@@ -344,6 +344,133 @@ describe("Phase 4.2 — Target Binding Matrix, Gating & Zero-Target Demotion", (
     ]);
     assertNoEmptyBoundTargets(opsOut.requirements);
   });
+
+  it("binds F12_* directly to SQL tables and Prisma models with encrypted columns, binds POST /api/auth/resend-verification to F1-07, and excludes GET/HEAD/OPTIONS from U3-04 CSRF", () => {
+    // 1. SQL encrypted_refresh_token binds table target (not repo_wide)
+    const sqlCryptoOut = compileSecurityArchitecture(
+      makeMinimalLoaded({
+        sql_tables: [
+          {
+            name: "agent_email_connections",
+            columns: [{ name: "encrypted_refresh_token" }],
+            rls_enabled: false,
+            rls_forced: false,
+          },
+        ],
+      }),
+    );
+    expect(ArchitectureOutputSchema.safeParse(sqlCryptoOut).success).toBe(true);
+    expect(sqlCryptoOut.active_categories).toContain("F12_CRYPTO_PII");
+    const sqlF12Reqs = sqlCryptoOut.requirements.filter(
+      (r) => r.category === "F12_CRYPTO_PII",
+    );
+    expect(sqlF12Reqs.length).toBeGreaterThanOrEqual(2);
+    for (const r of sqlF12Reqs) {
+      expect(r.target_scope).toBe("bound_targets");
+      expect(r.targets.sql_tables).toEqual(["agent_email_connections"]);
+    }
+
+    // 2. Prisma camelCase encryptedRefreshToken binds model target (not repo_wide)
+    const prismaCryptoOut = compileSecurityArchitecture(
+      makeMinimalLoaded({
+        prisma_models: [
+          {
+            name: "AgentEmailConnection",
+            fields: [{ name: "encryptedRefreshToken", type: "String" }],
+          },
+        ],
+      }),
+    );
+    expect(ArchitectureOutputSchema.safeParse(prismaCryptoOut).success).toBe(true);
+    expect(prismaCryptoOut.active_categories).toContain("F12_CRYPTO_PII");
+    const prismaF12Reqs = prismaCryptoOut.requirements.filter(
+      (r) => r.category === "F12_CRYPTO_PII",
+    );
+    expect(prismaF12Reqs.length).toBeGreaterThanOrEqual(2);
+    for (const r of prismaF12Reqs) {
+      expect(r.target_scope).toBe("bound_targets");
+      expect(r.targets.sql_tables).toEqual(["AgentEmailConnection"]);
+    }
+
+    // 3. POST /api/auth/resend-verification binds F1-07, and U3-04 binds POST/PUT/PATCH/DELETE/ANY while excluding GET/HEAD/OPTIONS
+    const mkRoute = (method: string, routePath: string) => ({
+      route_id: `${method} ${routePath}::src/routes.ts::${method.toLowerCase()}`,
+      framework: "express",
+      method,
+      path: routePath,
+      file_path: "src/routes.ts",
+      middlewares: [],
+      guards: [],
+      validators: [],
+      body_mode: "json",
+      db_reads: [],
+      db_writes: [],
+      traced_symbols: [],
+      has_multipart: false,
+      has_realtime: false,
+    });
+
+    const csrfLoaded = makeMinimalLoaded({
+      packages: [{ root_dir: ".", ecosystem: "npm", framework: "express" }],
+      files: [{ path: "src/routes.ts", directives: [], has_multipart: false, has_realtime: false }],
+      entry_points: [
+        mkRoute("POST", "/api/auth/resend-verification"),
+        mkRoute("GET", "/api/auth/me"),
+        mkRoute("HEAD", "/api/orders"),
+        mkRoute("OPTIONS", "/api/orders"),
+        mkRoute("PUT", "/api/orders/[id]"),
+        mkRoute("PATCH", "/api/orders/[id]"),
+        mkRoute("DELETE", "/api/orders/[id]"),
+        mkRoute("ANY", "/api/orders"),
+      ],
+    });
+    const csrfOut = compileSecurityArchitecture(csrfLoaded);
+    expect(ArchitectureOutputSchema.safeParse(csrfOut).success).toBe(true);
+
+    // F1-07 binds POST /api/auth/resend-verification
+    const f107 = csrfOut.requirements.find((r) => r.id === "F1-07");
+    expect(f107).toBeDefined();
+    expect(f107!.targets.route_ids).toEqual([
+      "POST /api/auth/resend-verification::src/routes.ts::post",
+    ]);
+
+    // U3-04 binds POST, PUT, PATCH, DELETE, ANY and ZERO GET, HEAD, OPTIONS
+    const u304 = csrfOut.requirements.find((r) => r.id === "U3-04");
+    expect(u304).toBeDefined();
+    expect(u304!.target_scope).toBe("bound_targets");
+    expect(u304!.targets.route_ids).toEqual([
+      "ANY /api/orders::src/routes.ts::any",
+      "DELETE /api/orders/[id]::src/routes.ts::delete",
+      "PATCH /api/orders/[id]::src/routes.ts::patch",
+      "POST /api/auth/resend-verification::src/routes.ts::post",
+      "PUT /api/orders/[id]::src/routes.ts::put",
+    ]);
+    for (const rid of u304!.targets.route_ids) {
+      expect(rid).not.toMatch(/^(?:GET|HEAD|OPTIONS)\b/i);
+    }
+
+    // 4. Repo with ONLY GET/HEAD/OPTIONS routes demotes U3-04 cleanly to repo_wide
+    const safeOnlyOut = compileSecurityArchitecture(
+      makeMinimalLoaded({
+        packages: [{ root_dir: ".", ecosystem: "npm", framework: "express" }],
+        files: [{ path: "src/routes.ts", directives: [], has_multipart: false, has_realtime: false }],
+        sql_tables: [
+          { name: "users", columns: [{ name: "id" }], rls_enabled: false, rls_forced: false },
+        ],
+        entry_points: [
+          mkRoute("GET", "/api/auth/me"),
+          mkRoute("HEAD", "/api/orders"),
+          mkRoute("OPTIONS", "/api/orders"),
+        ],
+      }),
+    );
+    expect(ArchitectureOutputSchema.safeParse(safeOnlyOut).success).toBe(true);
+    const safeU304 = safeOnlyOut.requirements.find((r) => r.id === "U3-04");
+    expect(safeU304).toBeDefined();
+    expect(safeU304!.target_scope).toBe("repo_wide");
+    expect(safeU304!.targets.route_ids).toEqual([]);
+    assertNoEmptyBoundTargets(safeOnlyOut.requirements);
+  });
 });
 
 describe("Phase 4.3 — 4 Multi-Language Benchmark Fixtures", () => {

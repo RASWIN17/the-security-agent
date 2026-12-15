@@ -61,7 +61,7 @@ jobs:
             const path = require("node:path");
             const { spawnSync } = require("node:child_process");
 
-            const EXPECTED_HASH = "4a99e4d646b16e8ade9dcfdd8acdc4e12a062833e262548281e4b589326db86b";
+            const EXPECTED_HASH = "1f57f74767068d736754fb9be1f8c2bf3f60750578e1906b9ec130897651c211";
             const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), "engine2-ci-golden-"));
             try {
               const secplanDir = path.join(tmpRepo, ".secplan");

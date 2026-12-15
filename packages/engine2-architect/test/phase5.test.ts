@@ -22,7 +22,7 @@ const cliPath = path.join(pkgRoot, "dist", "cli.js");
 const sampleFixturePath = path.join(currentDir, "fixtures", "sample-structural-map.json");
 
 export const PINNED_SAMPLE_ARCHITECTURE_HASH =
-  "4a99e4d646b16e8ade9dcfdd8acdc4e12a062833e262548281e4b589326db86b";
+  "1f57f74767068d736754fb9be1f8c2bf3f60750578e1906b9ec130897651c211";
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));

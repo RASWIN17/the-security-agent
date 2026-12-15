@@ -31,6 +31,7 @@ import {
 } from "../classifiers/file-scope.js";
 import {
   detectFeatures,
+  isEncryptedColumnName,
   type FeatureDetectionResult,
 } from "../detectors/features.js";
 import {
@@ -135,6 +136,8 @@ const PII_TERMS = new Set([
 const CRYPTO_ENV_REGEX = /KEY|SECRET|KMS|ENCRYPT/i;
 
 const REALTIME_ROUTE_SEGMENTS = new Set(["stream", "events", "ws", "socket"]);
+
+const CSRF_SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 
 const CRON_JOB_ROUTE_REGEX = /(?:^|\/)(?:cron|jobs|tasks|worker|queue)(?:\/|$)/i;
 
@@ -308,6 +311,14 @@ function bindTargetsForRequirement(
         r.auth_class === "session_protected_required",
     )
     .map((r) => r.route_id);
+  const csrfRouteIds = routes
+    .filter(
+      (r) =>
+        (r.auth_class === "public_auth_endpoint" ||
+          r.auth_class === "session_protected_required") &&
+        !CSRF_SAFE_METHODS.has(r.method.trim().toUpperCase()),
+    )
+    .map((r) => r.route_id);
   const publicAuthRouteIds = routes
     .filter((r) => r.auth_class === "public_auth_endpoint")
     .map((r) => r.route_id);
@@ -353,7 +364,7 @@ function bindTargetsForRequirement(
     case "U3_TRANSPORT_HEADERS_CONFIG":
       // Only U3-04 (CSRF) uses bound_targets; others are repo_wide.
       return finalizeTargets({
-        route_ids: authOrProtectedRouteIds,
+        route_ids: req.id === "U3-04" ? csrfRouteIds : authOrProtectedRouteIds,
         sql_tables: [],
         env_vars: [],
         sdk_calls: [],
@@ -550,17 +561,19 @@ function bindTargetsForRequirement(
       });
 
     case "F12_CRYPTO_PII": {
-      const piiTables = features.tables
+      const piiOrEncryptedTables = features.tables
         .filter(
           (t) =>
             identifierHasAnyTerm(t.name, PII_TERMS) ||
-            t.columns.some((c) => identifierHasAnyTerm(c, PII_TERMS)),
+            t.columns.some(
+              (c) => identifierHasAnyTerm(c, PII_TERMS) || isEncryptedColumnName(c),
+            ),
         )
         .map((t) => t.name);
       const cryptoEnvs = allEnvNames.filter((n) => CRYPTO_ENV_REGEX.test(n));
       return finalizeTargets({
         route_ids: [],
-        sql_tables: piiTables,
+        sql_tables: piiOrEncryptedTables,
         env_vars: cryptoEnvs,
         sdk_calls: [],
         files: [],

@@ -218,6 +218,42 @@ describe("Phase 2.2 — File-Scope Classifier (All 45 Probes Verbatim)", () => {
       expect(classifyFileScope({ path: p, framework: "nextjs" }), p).toBe("non_runtime");
     }
   });
+
+  it("classifies strictly root-anchored audit/ and scratch/ as non_runtime without touching nested or hyphenated app audit paths", () => {
+    expect(
+      classifyFileScope({
+        path: "audit/outcome1/data/parked-corpus/p4d_26_Shopify_402_Expired.html",
+        framework: "nextjs",
+      }),
+    ).toBe("non_runtime");
+    expect(classifyFileScope({ path: "scratch/probe.ts", framework: "nextjs" })).toBe(
+      "non_runtime",
+    );
+
+    // Must NOT become non_runtime
+    expect(
+      classifyFileScope({ path: "src/lib/audit/logger.ts", framework: "nextjs" }),
+    ).toBe("runtime_server");
+    expect(
+      classifyFileScope({ path: "src/app/api/audit/route.ts", framework: "nextjs" }),
+    ).toBe("runtime_server");
+    expect(
+      classifyFileScope({ path: "app/audit/page.tsx", framework: "nextjs" }),
+    ).toBe("runtime_server");
+    expect(
+      classifyFileScope({
+        path: "app/audit/page.tsx",
+        framework: "nextjs",
+        directives: ["use client"],
+      }),
+    ).toBe("runtime_client");
+    expect(
+      classifyFileScope({ path: "packages/api/src/audit/index.ts", framework: "express" }),
+    ).toBe("runtime_server");
+    expect(
+      classifyFileScope({ path: "audit-logs/service.ts", framework: "express" }),
+    ).toBe("runtime_server");
+  });
 });
 
 describe("Phase 2.3 — Route Auth Classifier (All 43 Probes Verbatim + Addendum)", () => {
@@ -316,6 +352,27 @@ describe("Phase 2.3 — Route Auth Classifier (All 43 Probes Verbatim + Addendum
     );
     // Mutations still obey the hard floor even on addendum paths
     expect(classifyRouteAuth("DELETE", "/api/auth/resend-confirmation").auth_class).toBe(
+      "session_protected_required",
+    );
+
+    // Resend verification / confirmation / verify routes
+    expect(classifyRouteAuth("POST", "/api/auth/resend-verification").auth_class).toBe(
+      "public_auth_endpoint",
+    );
+    expect(classifyRouteAuth("POST", "/resend-verification").auth_class).toBe(
+      "public_auth_endpoint",
+    );
+    expect(classifyRouteAuth("POST", "/resend-confirmation").auth_class).toBe(
+      "public_auth_endpoint",
+    );
+    expect(classifyRouteAuth("POST", "/api/auth/resend-verify").auth_class).toBe(
+      "public_auth_endpoint",
+    );
+    // Negative probes: protected auth routes stay session_protected_required
+    expect(classifyRouteAuth("GET", "/api/auth/me").auth_class).toBe(
+      "session_protected_required",
+    );
+    expect(classifyRouteAuth("POST", "/api/auth/change-password").auth_class).toBe(
       "session_protected_required",
     );
   });
@@ -512,5 +569,108 @@ describe("Phase 2.4 — Multi-Language Feature Detector (U1–U3, F1–F15) & Bl
     expect(res.active_categories).toContain("F9_MULTITENANCY_RBAC");
     expect(res.active_categories).toContain("F12_CRYPTO_PII");
     expect(res.active_categories).toContain("F14_REALTIME_STREAMING");
+  });
+
+  it("activates F12_CRYPTO_PII on encrypted SQL columns, camelCase Prisma fields, and runtime encryption env vars while rejecting negative probes", () => {
+    // Positive 1: SQL snake_case encrypted column
+    const sqlEnc = makeMinimalMap({
+      sql_tables: [
+        {
+          name: "agent_email_connections",
+          columns: [{ name: "encrypted_refresh_token" }],
+          rls_enabled: false,
+          rls_forced: false,
+        },
+      ],
+    });
+    expect(detectFeatures(sqlEnc).active_categories).toContain("F12_CRYPTO_PII");
+
+    // Positive 2: Prisma camelCase encrypted field
+    const prismaEnc = makeMinimalMap({
+      prisma_models: [
+        {
+          name: "AgentEmailConnection",
+          fields: [{ name: "encryptedRefreshToken", type: "String" }],
+        },
+      ],
+    });
+    expect(detectFeatures(prismaEnc).active_categories).toContain("F12_CRYPTO_PII");
+
+    // Positive 3: Runtime code env vars (TOKEN_ENCRYPTION_KEY, bare ENCRYPTION_KEY, DATA_MASTER_KEY)
+    for (const envName of ["TOKEN_ENCRYPTION_KEY", "ENCRYPTION_KEY", "DATA_MASTER_KEY"]) {
+      const envMap = makeMinimalMap({
+        files: [
+          { path: "src/lib/crypto.ts", directives: [], has_multipart: false, has_realtime: false },
+        ],
+        env_vars: [
+          {
+            name: envName,
+            sources: [{ file_path: "src/lib/crypto.ts", kind: "code", start_line: 4 }],
+          },
+        ],
+      });
+      expect(detectFeatures(envMap).active_categories, envName).toContain("F12_CRYPTO_PII");
+    }
+
+    // Negative 1: password_hash alone must NOT activate F12_CRYPTO_PII
+    const pwHashOnly = makeMinimalMap({
+      sql_tables: [
+        {
+          name: "users",
+          columns: [{ name: "password_hash" }, { name: "password_salt" }, { name: "token" }],
+          rls_enabled: false,
+          rls_forced: false,
+        },
+      ],
+    });
+    expect(detectFeatures(pwHashOnly).active_categories).not.toContain("F12_CRYPTO_PII");
+
+    // Negative 2: RAILS_MASTER_KEY and STRIPE_HMAC_SECRET in runtime code must NOT activate F12_CRYPTO_PII
+    for (const envName of ["RAILS_MASTER_KEY", "STRIPE_HMAC_SECRET"]) {
+      const negEnv = makeMinimalMap({
+        files: [
+          { path: "src/lib/config.ts", directives: [], has_multipart: false, has_realtime: false },
+        ],
+        env_vars: [
+          {
+            name: envName,
+            sources: [{ file_path: "src/lib/config.ts", kind: "code", start_line: 2 }],
+          },
+        ],
+      });
+      expect(detectFeatures(negEnv).active_categories, envName).not.toContain("F12_CRYPTO_PII");
+    }
+
+    // Negative 3: TOKEN_ENCRYPTION_KEY referenced ONLY in a non_runtime test file must NOT activate F12_CRYPTO_PII
+    const nonRuntimeOnly = makeMinimalMap({
+      files: [
+        { path: "tests/crypto.test.ts", directives: [], has_multipart: false, has_realtime: false },
+      ],
+      env_vars: [
+        {
+          name: "TOKEN_ENCRYPTION_KEY",
+          sources: [{ file_path: "tests/crypto.test.ts", kind: "code", start_line: 10 }],
+        },
+      ],
+    });
+    expect(detectFeatures(nonRuntimeOnly).active_categories).not.toContain("F12_CRYPTO_PII");
+
+    // Negative 4: TOKEN_ENCRYPTION_KEY referenced ONLY in .env.example (dotenv) + non_runtime test file must NOT activate F12_CRYPTO_PII
+    const dotenvPlusTestOnly = makeMinimalMap({
+      files: [
+        { path: ".env.example", directives: [], has_multipart: false, has_realtime: false },
+        { path: "tests/crypto.test.ts", directives: [], has_multipart: false, has_realtime: false },
+      ],
+      env_vars: [
+        {
+          name: "TOKEN_ENCRYPTION_KEY",
+          sources: [
+            { file_path: ".env.example", kind: "dotenv" },
+            { file_path: "tests/crypto.test.ts", kind: "code", start_line: 10 },
+          ],
+        },
+      ],
+    });
+    expect(detectFeatures(dotenvPlusTestOnly).active_categories).not.toContain("F12_CRYPTO_PII");
   });
 });

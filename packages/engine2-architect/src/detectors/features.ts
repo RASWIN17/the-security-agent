@@ -104,6 +104,37 @@ const PII_TABLE_OR_COLUMN_TERMS = new Set([
   "home_address",
 ]);
 
+const ENCRYPTED_COLUMN_PREFIX_REGEX =
+  /^(?:encrypted_|cipher_|ciphertext|kms_|dek_|kek_)/i;
+const ENCRYPTED_COLUMN_SUFFIX_REGEX =
+  /(?:_ciphertext|_encrypted|_auth_tag)$/i;
+const RUNTIME_ENCRYPTION_ENV_REGEX =
+  /(?:^|_)(?:ENCRYPTION_KEY|CIPHER_KEY|KMS_KEY(?:_ID|_ARN)?|(?:ENCRYPTION|DATA|KMS)_MASTER_KEY|AES_KEY)$/i;
+
+/**
+ * Normalizes camelCase / PascalCase / hyphenated column or field names to snake_case.
+ */
+export function normalizeColumnToSnakeCase(name: string): string {
+  return name
+    .trim()
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
+    .replace(/[-\s]+/g, "_")
+    .toLowerCase();
+}
+
+/**
+ * Returns true if a SQL column or Prisma field indicates app-level encrypted/ciphertext storage.
+ */
+export function isEncryptedColumnName(name: string): boolean {
+  const snake = normalizeColumnToSnakeCase(name);
+  if (!snake) return false;
+  return (
+    ENCRYPTED_COLUMN_PREFIX_REGEX.test(snake) ||
+    ENCRYPTED_COLUMN_SUFFIX_REGEX.test(snake)
+  );
+}
+
 const REALTIME_ROUTE_SEGMENTS = new Set(["stream", "events", "ws", "socket"]);
 
 function hasAnyToken(tokens: ReadonlySet<string>, targetTerms: ReadonlySet<string>): boolean {
@@ -461,10 +492,24 @@ export function detectFeatures(map: Engine1StructuralMap): FeatureDetectionResul
     tableAndColumnTokens,
     PII_TABLE_OR_COLUMN_TERMS,
   );
+  const f12EncryptedCols = tables.some((t) =>
+    t.columns.some(isEncryptedColumnName),
+  );
+  const f12RuntimeEncryptionEnv = map.env_vars.some((ev) => {
+    if (!RUNTIME_ENCRYPTION_ENV_REGEX.test(ev.name.trim())) return false;
+    return ev.sources.some((src) => {
+      if (src.kind !== "code") return false;
+      const scope = getScopeForPath(src.file_path);
+      return scope === "runtime_server" || scope === "runtime_client";
+    });
+  });
   recordCategory(
     "F12_CRYPTO_PII",
-    f12Pkgs.length > 0 || f12PiiTablesOrCols,
-    "No direct crypto/KMS packages and no PII/PHI SQL tables or columns detected.",
+    f12Pkgs.length > 0 ||
+      f12PiiTablesOrCols ||
+      f12EncryptedCols ||
+      f12RuntimeEncryptionEnv,
+    "No direct crypto/KMS packages, no PII/PHI or encrypted/ciphertext SQL tables or columns, and no runtime encryption key env_vars detected.",
   );
 
   // F13_LOGGING_AUDIT_ERRORS (runtime_server OR entry_points ONLY; NOT infra_config or non_runtime alone)
