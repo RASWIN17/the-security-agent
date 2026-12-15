@@ -76,6 +76,15 @@ function renderRequirementBlock(req: Requirement): string[] {
         `  - **Files:** ${req.targets.files.map((v) => escapeMarkdown(v)).join(", ")}`,
       );
     }
+    if (req.targets.os_command_sinks && req.targets.os_command_sinks.length > 0) {
+      const rendered = req.targets.os_command_sinks
+        .map(
+          (s) =>
+            `${s.route_id ? escapeMarkdown(s.route_id) : "non-route"} @ ${escapeMarkdown(s.location)} (api=${escapeMarkdown(s.api)}, command_dynamic=${String(s.command_dynamic)}, shell=${String(s.shell)}${s.shell_expr ? ` [${escapeMarkdown(s.shell_expr)}]` : ""}, guard_status=${s.guard_status})`,
+        )
+        .join("; ");
+      lines.push(`  - **OS Command Sinks:** ${rendered}`);
+    }
     if (req.targets.realtime_streams && req.targets.realtime_streams.length > 0) {
       const rendered = req.targets.realtime_streams
         .map(

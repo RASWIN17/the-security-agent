@@ -4,6 +4,7 @@ import {
   type ArchitectureOutput,
   type AssuranceLevel,
   type CategoryId,
+  type OsCommandSinkTarget,
   type RealtimeStreamTarget,
   type Requirement,
   type RequirementTargets,
@@ -228,6 +229,35 @@ function finalizeTargets(raw: RequirementTargets): RequirementTargets {
       .filter((s) => s.route_id.length > 0)
       .sort((a, b) => byteCompare(a.route_id, b.route_id));
   }
+  if (raw.os_command_sinks && raw.os_command_sinks.length > 0) {
+    out.os_command_sinks = [...raw.os_command_sinks]
+      .map((sink) => {
+        const cleanFile = normalizeRepoFilePath(stripControlChars(sink.file));
+        return {
+          route_id: sink.route_id ? stripControlChars(sink.route_id) : null,
+          file: cleanFile,
+          line: sink.line,
+          location: `${cleanFile}:${sink.line}`,
+          api: stripControlChars(sink.api),
+          command_dynamic: Boolean(sink.command_dynamic),
+          shell: sink.shell,
+          shell_expr: sink.shell_expr ? stripControlChars(sink.shell_expr) : null,
+          guard_status: sink.guard_status,
+          guards: sortUniqueStrings(sink.guards.map(stripControlChars).filter(Boolean)),
+          sql_tables: sortUniqueStrings(
+            sink.sql_tables.map(stripControlChars).filter(Boolean),
+          ),
+        };
+      })
+      .filter((s) => s.file.length > 0 && s.api.length > 0)
+      .sort(
+        (a, b) =>
+          byteCompare(a.route_id ?? "", b.route_id ?? "") ||
+          byteCompare(a.file, b.file) ||
+          a.line - b.line ||
+          byteCompare(a.api, b.api),
+      );
+  }
   return out;
 }
 
@@ -239,6 +269,87 @@ function bindTablesList(tables: readonly TableRecord[]): {
     sql_tables: tables.map((t) => t.name),
     sql_table_targets: tables.map((t) => ({ dialect: t.dialect, name: t.name })),
   };
+}
+
+function extractRouteTouchedTables(
+  ep: Engine1StructuralMap["entry_points"][number],
+): string[] {
+  const names: string[] = [];
+  for (const raw of [...ep.db_reads, ...ep.db_writes]) {
+    const clean = stripControlChars(raw).trim();
+    if (!clean) continue;
+    if (clean === "sqlite:dynamic" || clean.startsWith("supabase_rpc:")) continue;
+    names.push(clean.startsWith("supabase:") ? clean.slice("supabase:".length) : clean);
+  }
+  return sortUniqueStrings(names.filter(Boolean));
+}
+
+function buildOsCommandSinks(
+  routes: readonly RouteAuthClassification[],
+  entryPointById: ReadonlyMap<string, Engine1StructuralMap["entry_points"][number]>,
+  map: Engine1StructuralMap,
+  features: FeatureDetectionResult,
+): OsCommandSinkTarget[] {
+  const sinks: OsCommandSinkTarget[] = [];
+  const coveredCallKeys = new Set<string>();
+
+  for (const route of routes) {
+    const ep = entryPointById.get(route.route_id);
+    if (!ep || !ep.os_command_calls || ep.os_command_calls.length === 0) continue;
+    if (resolveFileScope(ep.file_path, map, features) === "non_runtime") continue;
+
+    const guards = sortUniqueStrings(
+      (ep.guards ?? []).map(stripControlChars).filter(Boolean),
+    );
+    const guard_status = guards.length > 0 ? "guarded" : "unguarded";
+    const touchedTables = extractRouteTouchedTables(ep);
+
+    for (const call of ep.os_command_calls) {
+      const cleanFile = normalizeRepoFilePath(stripControlChars(call.file));
+      const cleanApi = stripControlChars(call.api);
+      if (!cleanFile || !cleanApi) continue;
+      if (resolveFileScope(cleanFile, map, features) === "non_runtime") continue;
+      coveredCallKeys.add(`${cleanFile}::${call.line}::${cleanApi}`);
+      sinks.push({
+        route_id: route.route_id,
+        file: cleanFile,
+        line: call.line,
+        location: `${cleanFile}:${call.line}`,
+        api: cleanApi,
+        command_dynamic: Boolean(call.command_dynamic),
+        shell: call.shell ?? "unset",
+        shell_expr: call.shell_expr ? stripControlChars(call.shell_expr) : null,
+        guard_status,
+        guards,
+        sql_tables: touchedTables,
+      });
+    }
+  }
+
+  for (const call of map.os_command_calls ?? []) {
+    const cleanFile = normalizeRepoFilePath(stripControlChars(call.file));
+    const cleanApi = stripControlChars(call.api);
+    if (!cleanFile || !cleanApi) continue;
+    const scope = resolveFileScope(cleanFile, map, features);
+    if (scope !== "runtime_server" && scope !== "runtime_client") continue;
+    const key = `${cleanFile}::${call.line}::${cleanApi}`;
+    if (coveredCallKeys.has(key)) continue;
+    sinks.push({
+      route_id: null,
+      file: cleanFile,
+      line: call.line,
+      location: `${cleanFile}:${call.line}`,
+      api: cleanApi,
+      command_dynamic: Boolean(call.command_dynamic),
+      shell: call.shell ?? "unset",
+      shell_expr: call.shell_expr ? stripControlChars(call.shell_expr) : null,
+      guard_status: "unguarded",
+      guards: [],
+      sql_tables: [],
+    });
+  }
+
+  return sinks;
 }
 
 function isAuthSecurityTable(table: TableRecord): boolean {
@@ -422,14 +533,22 @@ function bindTargetsForRequirement(
         files: [],
       });
 
-    case "U2_INPUT_VALIDATION_INJECTION":
+    case "U2_INPUT_VALIDATION_INJECTION": {
+      const osCommandSinks =
+        req.id === "U2-02"
+          ? buildOsCommandSinks(routes, entryPointById, map, features)
+          : undefined;
       return finalizeTargets({
         route_ids: allRouteIds,
         ...allTablesBound,
         env_vars: [],
         sdk_calls: [],
         files: [],
+        ...(osCommandSinks && osCommandSinks.length > 0
+          ? { os_command_sinks: osCommandSinks }
+          : {}),
       });
+    }
 
     case "U3_TRANSPORT_HEADERS_CONFIG":
       // Only U3-04 (CSRF) uses bound_targets; others are repo_wide.

@@ -162,6 +162,21 @@ export const RealtimeStreamTargetSchema = z.object({
 });
 export type RealtimeStreamTarget = z.infer<typeof RealtimeStreamTargetSchema>;
 
+export const OsCommandSinkTargetSchema = z.object({
+  route_id: z.string().nullable(),
+  file: z.string().min(1),
+  line: z.number().int().nonnegative(),
+  location: z.string().min(1),
+  api: z.string().min(1),
+  command_dynamic: z.boolean(),
+  shell: z.union([z.boolean(), z.literal("conditional"), z.literal("unset")]),
+  shell_expr: z.string().nullable(),
+  guard_status: z.enum(["guarded", "unguarded"]),
+  guards: z.array(z.string()),
+  sql_tables: z.array(z.string()),
+});
+export type OsCommandSinkTarget = z.infer<typeof OsCommandSinkTargetSchema>;
+
 export const RequirementTargetsSchema = z.object({
   route_ids: z.array(z.string()),
   sql_tables: z.array(z.string()),
@@ -170,6 +185,7 @@ export const RequirementTargetsSchema = z.object({
   sdk_calls: z.array(z.string()),
   files: z.array(z.string()),
   realtime_streams: z.array(RealtimeStreamTargetSchema).optional(),
+  os_command_sinks: z.array(OsCommandSinkTargetSchema).optional(),
 });
 export type RequirementTargets = z.infer<typeof RequirementTargetsSchema>;
 

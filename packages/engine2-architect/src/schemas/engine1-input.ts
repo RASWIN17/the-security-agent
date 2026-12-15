@@ -96,24 +96,6 @@ export const Engine1FileSchema = z.object({
   directives: z.array(z.string()),
   has_multipart: z.boolean().default(false),
   has_realtime: z.boolean().default(false),
-  realtime: z
-    .array(
-      z.object({
-        kind: z.string(),
-        content_type: z.string().optional(),
-        file: z.string().optional(),
-        line: z.number().optional(),
-      }),
-    )
-    .default([]),
-  proxy_buffering_disabled: z.boolean().optional(),
-  route_config: z
-    .object({
-      max_duration_s: z.number().optional(),
-      runtime: z.string().optional(),
-      dynamic: z.string().optional(),
-    })
-    .optional(),
 });
 
 export const Engine1LockfileDependencySchema = z.object({
@@ -121,6 +103,21 @@ export const Engine1LockfileDependencySchema = z.object({
   version: z.string(),
   ecosystem: Engine1EcosystemSchema,
   is_direct: z.boolean(),
+});
+
+export const Engine1OsCommandCallSchema = z.object({
+  api: z.string(),
+  file: z.string(),
+  line: z.number(),
+  command: z.string().nullable().optional(),
+  command_dynamic: z.boolean().default(false),
+  command_snippet: z.string().optional(),
+  args_dynamic: z.boolean().default(false),
+  shell: z
+    .union([z.boolean(), z.literal("conditional"), z.literal("unset")])
+    .default("unset"),
+  shell_expr: z.string().nullable().optional(),
+  implicit_shell: z.boolean().default(false),
 });
 
 export const Engine1EntryPointSchema = z.object({
@@ -158,6 +155,7 @@ export const Engine1EntryPointSchema = z.object({
       dynamic: z.string().optional(),
     })
     .optional(),
+  os_command_calls: z.array(Engine1OsCommandCallSchema).default([]),
 });
 
 export const Engine1SqlColumnSchema = z.object({
@@ -294,6 +292,7 @@ export const Engine1StructuralMapSchema = z.object({
   sql_tables: z.array(Engine1SqlTableSchema).default([]),
   sql_policies: z.array(Engine1SqlPolicySchema).default([]),
   external_sdk_calls: z.array(Engine1ExternalSdkCallSchema).default([]),
+  os_command_calls: z.array(Engine1OsCommandCallSchema).default([]),
   env_vars: z.array(Engine1EnvVarSchema).default([]),
   env_vars_dynamic: z.array(Engine1DynamicEnvLookupSchema).default([]),
   lockfile_dependencies: z.array(Engine1LockfileDependencySchema),
