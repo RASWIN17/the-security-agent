@@ -155,6 +155,16 @@ export {
 } from "./resolver.js";
 
 export {
+  DEFAULT_OS_COMMAND_MODULES,
+  resolveOsCommandModules,
+  extractJsOsCommandCalls,
+  sortOsCommandCalls,
+  type OsCommandShellOption,
+  type OsCommandCall,
+  type FileOsCommandAnalysis,
+} from "./extractors/os-commands.js";
+
+export {
   extractJsRealtimeAndRouteConfig,
   extractRouteConfigFromTree,
   sortRealtimeSignals,

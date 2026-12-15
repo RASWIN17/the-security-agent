@@ -30,6 +30,12 @@ import {
   type LockfileDependency,
 } from "./extractors/env-and-configs.js";
 import {
+  extractJsOsCommandCalls,
+  resolveOsCommandModules,
+  sortOsCommandCalls,
+  type OsCommandCall,
+} from "./extractors/os-commands.js";
+import {
   extractJsRealtimeAndRouteConfig,
   sortRealtimeSignals,
   type RouteConfigRecord,
@@ -124,6 +130,7 @@ export interface StructuralMapEntryPoint extends RouteEntryPoint {
   realtime?: RouteRealtimeSignal[];
   proxy_buffering_disabled?: boolean;
   route_config?: RouteConfigRecord;
+  os_command_calls?: OsCommandCall[];
 }
 
 export interface StructuralMapBody {
@@ -149,6 +156,7 @@ export interface StructuralMapBody {
   sql_tables: SqlTable[];
   sql_policies: SqlPolicy[];
   external_sdk_calls: ExternalSdkCall[];
+  os_command_calls?: OsCommandCall[];
   env_vars: EnvVarRecord[];
   env_vars_dynamic: DynamicEnvLookup[];
   docker_compose_services: DockerComposeService[];
@@ -726,6 +734,9 @@ export async function compileCodebaseMap(
     const proxyBufferingDisabledSymbols = new Set<string>();
     const moduleRealtimeSignalsByFile = new Map<string, RouteRealtimeSignal[]>();
     const routeConfigByFile = new Map<string, RouteConfigRecord>();
+    const allowedOsCommandModules = resolveOsCommandModules(options.config);
+    const allOsCommandCalls: OsCommandCall[] = [];
+    const osCommandCallsBySymbol = new Map<string, OsCommandCall[]>();
 
     const extraSymbolsById = new Map<string, StructuralMapSymbolRecord>();
     const authoritativeLanguages = new Set<SupportedLanguage>();
@@ -792,6 +803,23 @@ export async function compileCodebaseMap(
             }
             if (rt.routeConfig) {
               routeConfigByFile.set(f.path, rt.routeConfig);
+            }
+            const osCmd = extractJsOsCommandCalls(
+              parsed.tree.rootNode,
+              f.path,
+              parsedSymbolsByPath.get(f.path) ?? [],
+              allowedOsCommandModules,
+            );
+            if (osCmd.calls.length > 0) {
+              allOsCommandCalls.push(...osCmd.calls);
+              for (const [symId, list] of osCmd.callsBySymbol.entries()) {
+                let existing = osCommandCallsBySymbol.get(symId);
+                if (!existing) {
+                  existing = [];
+                  osCommandCallsBySymbol.set(symId, existing);
+                }
+                existing.push(...list);
+              }
             }
           }
           return adapter.parseFile(parsed.tree, parsed.normalizedSource, f.path, {
@@ -1000,9 +1028,11 @@ export async function compileCodebaseMap(
         let routeRealtimeSignals: RouteRealtimeSignal[] = [];
         let proxyBufferingDisabled = false;
         let routeConfig: RouteConfigRecord | undefined;
+        let routeOsCommandCalls: OsCommandCall[] = [];
 
         if (isJsTsRoute) {
           const rtDedup = new Map<string, RouteRealtimeSignal>();
+          const osDedup = new Map<string, OsCommandCall>();
           for (const symId of traced) {
             for (const sig of realtimeSignalsBySymbol.get(symId) ?? []) {
               const k = `${sig.file}\0${sig.line}\0${sig.kind}\0${sig.content_type ?? ""}`;
@@ -1011,7 +1041,12 @@ export async function compileCodebaseMap(
             if (proxyBufferingDisabledSymbols.has(symId)) {
               proxyBufferingDisabled = true;
             }
+            for (const oc of osCommandCallsBySymbol.get(symId) ?? []) {
+              const ok = `${oc.file}\0${oc.line}\0${oc.api}\0${oc.command ?? ""}\0${oc.command_snippet ?? ""}`;
+              if (!osDedup.has(ok)) osDedup.set(ok, oc);
+            }
           }
+          routeOsCommandCalls = sortOsCommandCalls([...osDedup.values()]);
           for (const modFile of [
             ep.file_path,
             ...(ep.reexport_of ? [ep.reexport_of.file] : []),
@@ -1068,6 +1103,9 @@ export async function compileCodebaseMap(
             : {}),
           ...(proxyBufferingDisabled ? { proxy_buffering_disabled: true } : {}),
           ...(routeConfig ? { route_config: routeConfig } : {}),
+          ...(routeOsCommandCalls.length > 0
+            ? { os_command_calls: routeOsCommandCalls }
+            : {}),
         };
       },
     );
@@ -1192,6 +1230,13 @@ export async function compileCodebaseMap(
         utf8Compare(a.message, b.message),
     );
 
+    const osCommandDedup = new Map<string, OsCommandCall>();
+    for (const oc of allOsCommandCalls) {
+      const k = `${oc.file}\0${oc.line}\0${oc.api}\0${oc.command ?? ""}\0${oc.command_snippet ?? ""}`;
+      if (!osCommandDedup.has(k)) osCommandDedup.set(k, oc);
+    }
+    const osCommandCalls = sortOsCommandCalls([...osCommandDedup.values()]);
+
     const body: StructuralMapBody = {
       schema_version: STRUCTURAL_MAP_SCHEMA_VERSION,
       resolver_config_hash: graph.resolver_config_hash,
@@ -1215,6 +1260,7 @@ export async function compileCodebaseMap(
       sql_tables: sqlTables,
       sql_policies: sqlPolicies,
       external_sdk_calls: externalSdkCalls,
+      ...(osCommandCalls.length > 0 ? { os_command_calls: osCommandCalls } : {}),
       env_vars: envVars,
       env_vars_dynamic: envVarsDynamic,
       docker_compose_services: envAndConfigs.docker_compose_services,
@@ -1250,6 +1296,7 @@ export async function compileCodebaseMap(
       sql_tables: body.sql_tables,
       sql_policies: body.sql_policies,
       external_sdk_calls: body.external_sdk_calls,
+      ...(body.os_command_calls ? { os_command_calls: body.os_command_calls } : {}),
       env_vars: body.env_vars,
       env_vars_dynamic: body.env_vars_dynamic,
       docker_compose_services: body.docker_compose_services,
