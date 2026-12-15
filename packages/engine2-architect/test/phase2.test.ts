@@ -191,6 +191,33 @@ describe("Phase 2.2 — File-Scope Classifier (All 45 Probes Verbatim)", () => {
     expect(classifyFileScope({ path: "./.github/workflows/deploy.yml" })).toBe("infra_config");
     expect(classifyFileScope({ path: "vite.config.ts" })).toBe("non_runtime");
   });
+
+  it("passes non_runtime polish regression probes (AI/IDE dotfolders, meta dotfiles, static assets, workspace dirs) while preserving infra_config, templates, and API routes", () => {
+    // Must remain infra_config / runtime_client / runtime_server
+    expect(classifyFileScope({ path: "requirements.txt" })).toBe("infra_config");
+    expect(classifyFileScope({ path: ".github/workflows/ci.yml" })).toBe("infra_config");
+    expect(classifyFileScope({ path: "app/templates/dashboard.html" })).toBe("runtime_client");
+    expect(classifyFileScope({ path: "src/app/api/docs/route.ts" })).toBe("runtime_server");
+
+    // All non_runtime regression probes
+    const nonRuntimeProbes = [
+      ".agents/skills/stripe/DESIGN.md",
+      ".agents/skills/swift.svg",
+      ".cursor/rules/billing.mdc",
+      ".claude/commands/deploy.md",
+      ".vscode/settings.json",
+      "CLAUDE.md",
+      ".cursorrules",
+      "public/icons/ui-shopping-cart.svg",
+      "static/fonts/inter.woff2",
+      "examples/stripe-demo/index.ts",
+      "dist/server.js",
+    ];
+
+    for (const p of nonRuntimeProbes) {
+      expect(classifyFileScope({ path: p, framework: "nextjs" }), p).toBe("non_runtime");
+    }
+  });
 });
 
 describe("Phase 2.3 — Route Auth Classifier (All 43 Probes Verbatim + Addendum)", () => {

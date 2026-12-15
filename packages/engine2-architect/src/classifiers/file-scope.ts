@@ -19,6 +19,18 @@ const INFRA_EXT_REGEX = /\.(?:csproj|sln|tf)$/i;
 const INFRA_PATH_REGEX =
   /(?:^|\/)(?:\.github\/workflows\/|k8s\/|supabase\/config\.toml$)/i;
 
+// AI, IDE, editor & build-cache dotfolders (checked right after infra_config)
+const DOTFOLDER_NON_RUNTIME_REGEX =
+  /(?:^|\/)(?:\.agents|\.agent|\.cursor|\.claude|\.windsurf|\.codex|\.gemini|\.copilot|\.aider|\.roo|\.cline|\.kiro|\.antigravity|\.vscode|\.idea|\.devcontainer|\.husky|\.changeset|\.storybook|\.next|\.nuxt|\.svelte-kit|\.turbo|\.cache|\.parcel-cache|\.vite|\.gradle|\.mvn|\.pytest_cache|\.mypy_cache|\.ruff_cache|__pycache__)\//i;
+
+// Repo dot-config & meta files (checked right after infra_config)
+const META_DOTFILE_NON_RUNTIME_REGEX =
+  /(?:^|\/)(?:\.cursorrules|\.windsurfrules|\.clinerules|\.editorconfig|\.gitignore|\.gitattributes|\.dockerignore|\.npmrc|\.nvmrc|\.prettierrc[^/]*|\.eslintrc[^/]*|\.browserslistrc|LICENSE(?:\.[^/]+)?|README(?:\.[^/]+)?|CHANGELOG(?:\.[^/]+)?)$/i;
+
+// Static non-code media, font, doc, map & archive extensions (checked after infra_config and server-rendered templates)
+const STATIC_ASSET_NON_RUNTIME_EXT_REGEX =
+  /\.(?:svg|png|jpe?g|gif|webp|avif|ico|bmp|tiff|psd|fig|sketch|woff2?|ttf|otf|eot|mp4|webm|mov|avi|mp3|wav|ogg|m4a|flac|md|mdx|mdc|rst|adoc|txt|pdf|docx|xlsx|pptx|csv|map|wasm|zip|tar|gz|tgz|7z|rar|br)$/i;
+
 // Case-sensitive test suffixes for Java, PHP, C#
 const TEST_SUFFIX_CASE_SENSITIVE_REGEX =
   /(?:Test|Tests|IT)\.java$|Test\.php$|Tests?\.cs$/;
@@ -34,7 +46,7 @@ const UNANCHORED_NON_RUNTIME_DIR_REGEX =
   /(?:^|\/)(?:tests?|__tests__|__mocks__|mocks|e2e|cypress|spec|src\/test)\//i;
 
 const ROOT_ANCHORED_NON_RUNTIME_DIR_REGEX =
-  /^(?:(?:apps|packages|services)\/[^/]+\/)?(?:fixtures|benchmarks|docs|scripts|migrations|db\/migrate|prisma\/migrations|alembic\/versions)\//i;
+  /^(?:(?:apps|packages|services)\/[^/]+\/)?(?:fixtures|benchmarks|docs|scripts|migrations|db\/migrate|prisma\/migrations|alembic\/versions|examples|samples|demos|storybook|stories|coverage|reports|dist|build|out|target|vendor)\//i;
 
 const BUILD_TOOLING_CONFIG_REGEX =
   /(?:^|\/)(?:vite|next|tailwind|postcss|jest|vitest|webpack|rollup|eslint|prettier|babel|tsconfig|playwright|cypress)\.config\.[a-z0-9]+$/i;
@@ -132,13 +144,21 @@ export function classifyFileScope(input: ClassifyFileScopeInput): FileScope {
   const directives = input.directives ?? [];
   const framework: Engine1Framework = input.framework ?? "unknown";
 
-  // 1. infra_config
+  // 1. infra_config (MUST remain Rule #1)
   if (
     INFRA_BASENAME_REGEX.test(basename) ||
     INFRA_EXT_REGEX.test(basename) ||
     INFRA_PATH_REGEX.test(norm)
   ) {
     return "infra_config";
+  }
+
+  // 1b. AI, IDE, editor & build-cache dotfolders and repo dot-config/meta files (non_runtime)
+  if (
+    DOTFOLDER_NON_RUNTIME_REGEX.test(norm) ||
+    META_DOTFILE_NON_RUNTIME_REGEX.test(norm)
+  ) {
+    return "non_runtime";
   }
 
   // 2. Explicit test file suffixes (non_runtime)
@@ -177,6 +197,11 @@ export function classifyFileScope(input: ClassifyFileScopeInput): FileScope {
   // 6. Server-rendered templates (runtime_client)
   if (TEMPLATE_EXT_REGEX.test(norm) || TEMPLATES_HTML_REGEX.test(norm)) {
     return "runtime_client";
+  }
+
+  // 6b. Static non-code media, font, doc, map & archive extensions (non_runtime)
+  if (STATIC_ASSET_NON_RUNTIME_EXT_REGEX.test(norm)) {
+    return "non_runtime";
   }
 
   // 7. Server overrides BEFORE SPA rule (runtime_server)
