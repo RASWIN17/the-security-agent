@@ -242,19 +242,52 @@ describe("Phase 4.2 — Target Binding Matrix, Gating & Zero-Target Demotion", (
     // 1. Catalog now has 64 requirements (61 original + F1-07, F7-05, F11-04)
     expect(REQUIREMENT_CATALOG).toHaveLength(64);
 
-    // 2. Sample fixture has public_auth_endpoint (`POST /api/auth/login`) -> F1-07 bound strictly to it,
-    //    and has NO cron routes and NO Docker/CI/k8s/tf files -> F7-05 and F11-04 NOT emitted!
+    // 2. Sample fixture only has password login (`POST /api/auth/login`) with zero recovery/callback evidence ->
+    //    E2-07 demotes F1-07 to repo_wide on it, while binding recovery/callback public_auth_endpoint routes directly,
+    //    and sample has NO cron routes and NO Docker/CI/k8s/tf files -> F7-05 and F11-04 NOT emitted!
     const sampleOut = compileSecurityArchitecture(
       loadEngine1StructuralMap(path.join(fixturesDir, "sample-structural-map.json")),
     );
-    const f107 = sampleOut.requirements.find((r) => r.id === "F1-07");
-    expect(f107).toBeDefined();
-    expect(f107!.target_scope).toBe("bound_targets");
-    expect(f107!.targets.route_ids).toEqual([
-      "POST /api/auth/login::src/app/api/auth/login/route.ts::POST",
-    ]);
+    const f107Sample = sampleOut.requirements.find((r) => r.id === "F1-07");
+    expect(f107Sample).toBeDefined();
+    expect(f107Sample!.target_scope).toBe("repo_wide");
+    expect(f107Sample!.targets.route_ids).toEqual([]);
     expect(sampleOut.requirements.some((r) => r.id === "F7-05")).toBe(false);
     expect(sampleOut.requirements.some((r) => r.id === "F11-04")).toBe(false);
+
+    // Confirm callback public_auth_endpoint binds F1-07 with target_scope="bound_targets"
+    const callbackOut = compileSecurityArchitecture(
+      makeMinimalLoaded({
+        files: [
+          { path: "src/app/api/auth/callback/route.ts", directives: [], has_multipart: false, has_realtime: false },
+        ],
+        entry_points: [
+          {
+            route_id: "GET /api/auth/callback::src/app/api/auth/callback/route.ts::GET",
+            framework: "nextjs_app",
+            method: "GET",
+            path: "/api/auth/callback",
+            file_path: "src/app/api/auth/callback/route.ts",
+            middlewares: [],
+            guards: [],
+            validators: [],
+            body_mode: "none",
+            db_reads: [],
+            db_writes: [],
+            traced_symbols: [],
+            has_multipart: false,
+            has_realtime: false,
+          },
+        ],
+      }),
+      { levelOverride: "L2" },
+    );
+    const f107Callback = callbackOut.requirements.find((r) => r.id === "F1-07");
+    expect(f107Callback).toBeDefined();
+    expect(f107Callback!.target_scope).toBe("bound_targets");
+    expect(f107Callback!.targets.route_ids).toEqual([
+      "GET /api/auth/callback::src/app/api/auth/callback/route.ts::GET",
+    ]);
 
     // 3. Cron/job routes + container/CI-CD/IaC infra files activate F7-05 and F11-04 with exact target binding
     const opsLoaded = makeMinimalLoaded({

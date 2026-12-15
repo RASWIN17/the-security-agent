@@ -7,6 +7,54 @@ import type { Engine1StructuralMap } from "../schemas/engine1-input.js";
 import { sortRouteAuthClassifications } from "../utils/hash.js";
 import { stripControlChars } from "../utils/sanitize.js";
 
+export const RECOVERY_AUTH_SDK_METHODS = new Set<string>([
+  "resetPasswordForEmail",
+  "exchangeCodeForSession",
+  "verifyOtp",
+  "signInWithOtp",
+  "resend",
+  "admin.generateLink",
+]);
+
+export const LOGOUT_SIGNOUT_SEGMENT_REGEX =
+  /(?:^|\/)((?:log|sign)[-_]?out)(?:\/|$)/i;
+
+const RECOVERY_PATH_TOKEN_REGEX =
+  /(?:^|[-_])(callback|reset|recover|confirm|magic|verify|verification)(?:[-_]|$)/i;
+
+const AUTH_PREFIX_PATH_REGEX = /(?:^|\/)(?:auth|accounts?)(?:\/|$)/i;
+
+export function hasRecoveryPathSegment(routePath: string): boolean {
+  const segs = routePath
+    .split("/")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0 && !(s.startsWith("{") && s.endsWith("}")) && !(s.startsWith("[") && s.endsWith("]")));
+  return segs.some((seg) => RECOVERY_PATH_TOKEN_REGEX.test(seg));
+}
+
+export function hasAuthPathPrefix(routePath: string): boolean {
+  return AUTH_PREFIX_PATH_REGEX.test(routePath);
+}
+
+export function hasRecoveryAuthSdkCall(
+  calls?: ReadonlyArray<{ method: string }>,
+): boolean {
+  if (!calls || calls.length === 0) return false;
+  return calls.some((c) =>
+    RECOVERY_AUTH_SDK_METHODS.has(stripControlChars(c.method).trim()),
+  );
+}
+
+export function hasSignOutOnlyAuthSdkCalls(
+  calls?: ReadonlyArray<{ method: string }>,
+): boolean {
+  if (!calls || calls.length === 0) return false;
+  const methods = calls
+    .map((c) => stripControlChars(c.method).trim())
+    .filter(Boolean);
+  return methods.length > 0 && methods.every((m) => m === "signOut");
+}
+
 const PUBLIC_AUTH_EXACT_PATHS = new Set<string>([
   "/login",
   "/signin",
@@ -14,9 +62,6 @@ const PUBLIC_AUTH_EXACT_PATHS = new Set<string>([
   "/signup",
   "/sign-up",
   "/register",
-  "/logout",
-  "/signout",
-  "/sign-out",
   "/token",
   "/refresh",
   "/refresh-token",
@@ -38,7 +83,6 @@ const PUBLIC_AUTH_EXACT_PATHS = new Set<string>([
   "/accounts/signin",
   "/accounts/signup",
   "/accounts/register",
-  "/accounts/logout",
   "/accounts/password/reset",
   "/login/access-token",
   "/auth/login",
@@ -47,9 +91,6 @@ const PUBLIC_AUTH_EXACT_PATHS = new Set<string>([
   "/auth/signup",
   "/auth/sign-up",
   "/auth/register",
-  "/auth/logout",
-  "/auth/signout",
-  "/auth/sign-out",
   "/auth/callback",
   "/auth/confirm",
   "/auth/verify",
@@ -220,9 +261,14 @@ export function classifyRouteAuth(
     return { normalized_path: norm, auth_class: "session_protected_required" };
   }
 
-  // 2. Admin / internal always protected (BEFORE public auth)
+  // 2. Admin / internal always protected (BEFORE public auth & session_termination)
   if (segs[0] === "admin" || segs[0] === "internal") {
     return { normalized_path: norm, auth_class: "session_protected_required" };
+  }
+
+  // 2b. Explicit logout / signout routes with no recovery/verification path segment
+  if (LOGOUT_SIGNOUT_SEGMENT_REGEX.test(norm) && !hasRecoveryPathSegment(norm)) {
+    return { normalized_path: norm, auth_class: "session_termination" };
   }
 
   // 3. Public auth endpoints (EXACT allowlist — NEVER blanket /auth/*)
@@ -366,7 +412,25 @@ export function classifyAllRoutes(
     }
 
     const base = classifyRouteAuth(method, rawPath);
-    const refinedClass = classifyGuardOverride(base.auth_class, ep.guard_details);
+    const hasRecoverySignal =
+      hasRecoveryAuthSdkCall(ep.auth_sdk_calls) ||
+      hasRecoveryPathSegment(base.normalized_path) ||
+      hasRecoveryPathSegment(rawPath);
+
+    let refinedClass = classifyGuardOverride(base.auth_class, ep.guard_details);
+    if (!hasRecoverySignal) {
+      if (
+        base.auth_class === "session_termination" ||
+        hasSignOutOnlyAuthSdkCalls(ep.auth_sdk_calls)
+      ) {
+        refinedClass = "session_termination";
+      }
+    } else if (base.auth_class === "session_termination" && PUBLIC_AUTH_EXACT_PATHS.has(base.normalized_path)) {
+      refinedClass = "public_auth_endpoint";
+    } else if (base.auth_class === "session_termination") {
+      refinedClass = "public_auth_endpoint";
+    }
+
     return {
       route_id: routeId,
       method,

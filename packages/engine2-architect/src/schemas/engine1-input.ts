@@ -141,6 +141,17 @@ export const Engine1EntryPointSchema = z.object({
       }),
     )
     .default([]),
+  auth_sdk_calls: z
+    .array(
+      z.object({
+        method: z.string(),
+        receiver_origin: z.string().optional(),
+        file: z.string().optional(),
+        line: z.number().optional(),
+        affects: z.array(z.string()).default([]),
+      }),
+    )
+    .default([]),
   validators: z.array(z.string()).default([]),
   body_mode: z.string().default("none"),
   db_reads: z.array(z.string()).default([]),

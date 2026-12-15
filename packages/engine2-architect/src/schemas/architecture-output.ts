@@ -86,6 +86,7 @@ export type DomainClassification = z.infer<typeof DomainClassificationSchema>;
 export const RouteAuthClassSchema = z.enum([
   "public_unauthenticated",
   "public_auth_endpoint",
+  "session_termination",
   "public_webhook_signature_required",
   "public_catalog",
   "session_protected_required",

@@ -163,6 +163,12 @@ export {
 } from "./classifiers/file-scope.js";
 
 export {
+  RECOVERY_AUTH_SDK_METHODS,
+  LOGOUT_SIGNOUT_SEGMENT_REGEX,
+  hasRecoveryPathSegment,
+  hasAuthPathPrefix,
+  hasRecoveryAuthSdkCall,
+  hasSignOutOnlyAuthSdkCalls,
   normalizeRoutePath,
   classifyRouteAuth,
   classifyAllRoutes,

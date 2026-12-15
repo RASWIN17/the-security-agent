@@ -48,6 +48,7 @@ This matrix documents how each `RouteAuthClass` binds to route-scoped requiremen
 | `cron_secret_bearer` | Positive `guard_details` `guard_kind="secret_bearer"` without `session` | Bound | Bound | **Excluded** (bearer secret, server-to-server) | **Excluded** (not user session/OAuth flow) | **Excluded** (non-tenant scheduled task) | Bound | **Bound** (`B-09`) |
 | `public_catalog` | Explicit `engine2.route_overrides` config ONLY (never inferred) | **Excluded** | Bound (parameters/filters) | **Excluded** | **Excluded** | **Excluded** | Bound (public read inventory/rate limiting) | Excluded |
 | `public_auth_endpoint` | Exact allowlisted login/signup/OAuth/recovery paths | Excluded | Bound | Bound (if not `GET`/`HEAD`/`OPTIONS`) | Bound (plus `F1-07` on recovery/callback) | Excluded | Bound | Excluded |
+| `session_termination` | Logout/signout segment or `signOut`-only auth SDK calls (no recovery signals) | Excluded | Bound | **Bound** (cookie-authenticated state-changing POST) | Bound (`F1-01`/`F1-03`, **excluded from `F1-07`**) | Excluded | Bound | Excluded |
 | `public_unauthenticated` | Explicit health/status/public well-known allowlist | Excluded | Bound | Excluded | Excluded | Excluded | Bound | Excluded |
 | `public_webhook_signature_required` | Provider webhook paths (`POST`/`ANY`) | Excluded | Bound | Excluded (`F10` HMAC verification) | Excluded | Excluded | Bound | Excluded |
 | `graphql_endpoint` | `/graphql`, `/gql` | Bound | Bound | Excluded | Excluded | Excluded | Bound (`F7-03`/`F7-04`) | Excluded |

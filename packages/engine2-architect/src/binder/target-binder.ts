@@ -34,6 +34,11 @@ import {
   type FileScope,
 } from "../classifiers/file-scope.js";
 import {
+  hasAuthPathPrefix,
+  hasRecoveryAuthSdkCall,
+  hasRecoveryPathSegment,
+} from "../classifiers/route-auth.js";
+import {
   detectFeatures,
   isEncryptedColumnName,
   type FeatureDetectionResult,
@@ -496,21 +501,37 @@ function bindTargetsForRequirement(
     .filter(
       (r) =>
         r.auth_class === "public_auth_endpoint" ||
+        r.auth_class === "session_termination" ||
         r.auth_class === "session_protected_required" ||
         r.auth_class === "api_key_bearer",
     )
     .map((r) => r.route_id);
-  // Browser-CSRF applies strictly to cookie/session endpoints, excluding bearer-only & safe HTTP methods
+  // Browser-CSRF applies strictly to cookie/session endpoints (including session termination), excluding bearer-only & safe HTTP methods
   const csrfRouteIds = routes
     .filter(
       (r) =>
         (r.auth_class === "public_auth_endpoint" ||
+          r.auth_class === "session_termination" ||
           r.auth_class === "session_protected_required") &&
         !CSRF_SAFE_METHODS.has(r.method.trim().toUpperCase()),
     )
     .map((r) => r.route_id);
-  const publicAuthRouteIds = routes
-    .filter((r) => r.auth_class === "public_auth_endpoint")
+  // F1-07 binds strictly to routes with recovery, verification, or callback evidence (excludes session_termination)
+  const f1RecoveryCallbackRouteIds = routes
+    .filter((r) => {
+      if (r.auth_class === "session_termination") return false;
+      const ep = entryPointById.get(r.route_id);
+      if (hasRecoveryAuthSdkCall(ep?.auth_sdk_calls)) return true;
+      const isAuthContext =
+        r.auth_class === "public_auth_endpoint" ||
+        hasAuthPathPrefix(r.normalized_path) ||
+        hasAuthPathPrefix(r.raw_path);
+      return (
+        isAuthContext &&
+        (hasRecoveryPathSegment(r.normalized_path) ||
+          hasRecoveryPathSegment(r.raw_path))
+      );
+    })
     .map((r) => r.route_id);
   const cronOrJobRouteIds = routes
     .filter(isCronOrJobRoute)
@@ -585,7 +606,7 @@ function bindTargetsForRequirement(
       if (req.id === "F1-07") {
         // Password-reset, email-verification, and magic-link canonical origin & token safety
         return finalizeTargets({
-          route_ids: publicAuthRouteIds,
+          route_ids: f1RecoveryCallbackRouteIds,
           sql_tables: [],
           env_vars: [],
           sdk_calls: [],
