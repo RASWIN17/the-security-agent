@@ -11,6 +11,8 @@ import {
 import type { Engine1Config, ExcludedEntry } from "./config.js";
 import {
   extractFileSymbols,
+  type ExtractedCallSite,
+  type ExtractedFactoryInfo,
   type ExtractedImport,
   type FileParseResult,
 } from "./extractors/symbols.js";
@@ -50,6 +52,7 @@ export interface CallEdge {
   call_expression: string;
   start_line: number;
   start_col: number;
+  resolution?: "exact" | "over_approx";
 }
 
 export interface ResolvedExportTarget {
@@ -859,20 +862,67 @@ function buildCallGraph(
   // Index local symbols per file for O(1) lookup
   const symbolsByQualifiedPerFile = new Map<string, Map<string, string>>();
   const topLevelSymbolsPerFile = new Map<string, Map<string, string>>();
+  const factoriesById = new Map<string, { pf: FileParseResult; info: ExtractedFactoryInfo }>();
+  const classMethodsByClassId = new Map<
+    string,
+    Map<string, { symbol_id: string; file_path: string; method_name: string }>
+  >();
+  const functionParamsById = new Map<string, string[]>();
+  const callSitesByEnclosing = new Map<
+    string,
+    Array<{ pf: FileParseResult; cs: ExtractedCallSite }>
+  >();
 
   for (const pf of parsedFiles) {
     const byQual = new Map<string, string>();
     const byTop = new Map<string, string>();
+    const classIdsByName = new Map<string, string>();
     for (const sym of pf.symbols) {
       if (!byQual.has(sym.qualified_name)) {
         byQual.set(sym.qualified_name, sym.symbol_id);
       }
-      if (!sym.qualified_name.includes(".") && !byTop.has(sym.name)) {
+      if (!sym.qualified_name.includes(".") && !sym.qualified_name.includes("#") && !byTop.has(sym.name)) {
         byTop.set(sym.name, sym.symbol_id);
+      }
+      if (sym.kind === "class") {
+        classIdsByName.set(sym.qualified_name, sym.symbol_id);
+        if (!classMethodsByClassId.has(sym.symbol_id)) {
+          classMethodsByClassId.set(sym.symbol_id, new Map());
+        }
+      }
+    }
+    for (const sym of pf.symbols) {
+      if (sym.kind === "method" && sym.qualified_name.includes(".")) {
+        const dotIdx = sym.qualified_name.lastIndexOf(".");
+        const clsQual = sym.qualified_name.slice(0, dotIdx);
+        const clsId = classIdsByName.get(clsQual);
+        if (clsId) {
+          classMethodsByClassId.get(clsId)?.set(sym.name, {
+            symbol_id: sym.symbol_id,
+            file_path: pf.path,
+            method_name: sym.name,
+          });
+        }
       }
     }
     symbolsByQualifiedPerFile.set(pf.path, byQual);
     topLevelSymbolsPerFile.set(pf.path, byTop);
+
+    for (const fac of pf.factories ?? []) {
+      factoriesById.set(fac.factory_symbol_id, { pf, info: fac });
+    }
+    for (const fp of pf.function_params ?? []) {
+      functionParamsById.set(fp.symbol_id, fp.params);
+    }
+    for (const cs of pf.call_sites) {
+      const enc = cs.enclosing_symbol_id ?? `${pf.path}::<module>`;
+      let list = callSitesByEnclosing.get(enc);
+      if (!list) {
+        list = [];
+        callSitesByEnclosing.set(enc, list);
+      }
+      list.push({ pf, cs });
+    }
   }
 
   const edges: CallEdge[] = [];
@@ -883,6 +933,355 @@ function buildCallGraph(
     if (dedup.has(key)) return;
     dedup.add(key);
     edges.push(edge);
+  }
+
+  function resolveSymbolRefInFile(
+    pf: FileParseResult,
+    callee: string,
+    receiver: string | null,
+    property: string | null,
+  ): ResolvedExportTarget | null {
+    const localTop = topLevelSymbolsPerFile.get(pf.path)!;
+    const localQual = symbolsByQualifiedPerFile.get(pf.path)!;
+    const fileAliases = aliasByFile.get(pf.path);
+    const wildcardAliases = wildcardAliasesByFile.get(pf.path);
+
+    if (receiver === null) {
+      const localSymId = localTop.get(callee);
+      if (localSymId) {
+        return { symbol_id: localSymId, file_path: pf.path, local_name: callee };
+      }
+      if (fileAliases) {
+        const alias = fileAliases.get(callee);
+        if (alias) {
+          if (pf.language === "go") {
+            return resolveGoPackageExport(alias.dst_path, alias.imported_name, parsedMap, resolver);
+          }
+          const exportsMap = barrelResolver.getFlattenedExports(alias.dst_path);
+          const lookupName = alias.imported_name === "*" ? "default" : alias.imported_name;
+          const entry = exportsMap.get(lookupName);
+          if (entry?.target) return entry.target;
+        }
+      }
+      if (wildcardAliases) {
+        for (const wa of wildcardAliases) {
+          if (pf.language === "go") {
+            const hit = resolveGoPackageExport(wa.dst_path, callee, parsedMap, resolver);
+            if (hit) return hit;
+          } else {
+            const exportsMap = barrelResolver.getFlattenedExports(wa.dst_path);
+            const entry = exportsMap.get(callee);
+            if (entry?.target) return entry.target;
+          }
+        }
+      }
+      return null;
+    }
+
+    if (property !== null) {
+      const sameFileMember = localQual.get(`${receiver}.${property}`);
+      if (sameFileMember) {
+        return {
+          symbol_id: sameFileMember,
+          file_path: pf.path,
+          local_name: `${receiver}.${property}`,
+        };
+      }
+      if (fileAliases) {
+        const receiverSegments = receiver.split(".");
+        const rootAliasName = receiverSegments[0];
+        const alias = rootAliasName ? fileAliases.get(rootAliasName) : undefined;
+        if (alias) {
+          if (alias.imported_name === "*") {
+            let currentFile: string | null = alias.dst_path;
+            let ok = true;
+            for (let i = 1; i < receiverSegments.length; i++) {
+              const seg = receiverSegments[i]!;
+              const exportsMap = barrelResolver.getFlattenedExports(currentFile!);
+              const nextEntry = exportsMap.get(seg);
+              if (nextEntry?.namespace_file) {
+                currentFile = nextEntry.namespace_file;
+              } else {
+                ok = false;
+                break;
+              }
+            }
+            if (ok && currentFile) {
+              const exportsMap = barrelResolver.getFlattenedExports(currentFile);
+              const hit = exportsMap.get(property);
+              if (hit?.target) return hit.target;
+            }
+          } else if (alias.imported_name === "default" && receiverSegments.length === 1) {
+            const exportsMap = barrelResolver.getFlattenedExports(alias.dst_path);
+            const directNamed = exportsMap.get(property);
+            if (directNamed?.target) return directNamed.target;
+          } else if (receiverSegments.length === 1) {
+            const exportsMap = barrelResolver.getFlattenedExports(alias.dst_path);
+            const namedEntry = exportsMap.get(alias.imported_name);
+            if (namedEntry?.namespace_file) {
+              const subExports = barrelResolver.getFlattenedExports(namedEntry.namespace_file);
+              const hit = subExports.get(property);
+              if (hit?.target) return hit.target;
+            }
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  function resolveReturnedClassIds(
+    facPf: FileParseResult,
+    returnedClasses: readonly string[] | undefined,
+  ): string[] {
+    if (!returnedClasses || returnedClasses.length === 0) return [];
+    const out: string[] = [];
+    for (const clsName of returnedClasses) {
+      const target = resolveSymbolRefInFile(facPf, clsName, null, null);
+      if (target && classMethodsByClassId.has(target.symbol_id)) {
+        out.push(target.symbol_id);
+      }
+    }
+    return out;
+  }
+
+  function resolveMethodsOnTarget(
+    targetSymId: string,
+    methodName: string,
+  ): Array<{ symbol_id: string; file_path: string }> {
+    const out: Array<{ symbol_id: string; file_path: string }> = [];
+    const seen = new Set<string>();
+
+    const facEntry = factoriesById.get(targetSymId);
+    if (facEntry) {
+      for (const m of facEntry.info.methods) {
+        if (m.method_name === methodName && !seen.has(m.symbol_id)) {
+          seen.add(m.symbol_id);
+          out.push({ symbol_id: m.symbol_id, file_path: facEntry.pf.path });
+        }
+      }
+      for (const clsId of resolveReturnedClassIds(facEntry.pf, facEntry.info.returned_classes)) {
+        const cm = classMethodsByClassId.get(clsId)?.get(methodName);
+        if (cm && !seen.has(cm.symbol_id)) {
+          seen.add(cm.symbol_id);
+          out.push({ symbol_id: cm.symbol_id, file_path: cm.file_path });
+        }
+      }
+    }
+
+    const clsMap = classMethodsByClassId.get(targetSymId);
+    if (clsMap) {
+      const cm = clsMap.get(methodName);
+      if (cm && !seen.has(cm.symbol_id)) {
+        seen.add(cm.symbol_id);
+        out.push({ symbol_id: cm.symbol_id, file_path: cm.file_path });
+      }
+    }
+    return out;
+  }
+
+  function resolveAllMethodsOnTarget(
+    targetSymId: string,
+  ): Array<{ symbol_id: string; file_path: string }> {
+    const out: Array<{ symbol_id: string; file_path: string }> = [];
+    const seen = new Set<string>();
+
+    const facEntry = factoriesById.get(targetSymId);
+    if (facEntry) {
+      for (const m of facEntry.info.methods) {
+        if (!seen.has(m.symbol_id)) {
+          seen.add(m.symbol_id);
+          out.push({ symbol_id: m.symbol_id, file_path: facEntry.pf.path });
+        }
+      }
+      for (const clsId of resolveReturnedClassIds(facEntry.pf, facEntry.info.returned_classes)) {
+        for (const cm of classMethodsByClassId.get(clsId)?.values() ?? []) {
+          if (!seen.has(cm.symbol_id)) {
+            seen.add(cm.symbol_id);
+            out.push({ symbol_id: cm.symbol_id, file_path: cm.file_path });
+          }
+        }
+      }
+    }
+
+    const clsMap = classMethodsByClassId.get(targetSymId);
+    if (clsMap) {
+      for (const cm of clsMap.values()) {
+        if (!seen.has(cm.symbol_id)) {
+          seen.add(cm.symbol_id);
+          out.push({ symbol_id: cm.symbol_id, file_path: cm.file_path });
+        }
+      }
+    }
+    return out;
+  }
+
+  // E1-03: Link shorthand / local-identifier factory methods `Factory#m -> localFn`
+  for (const { pf, info } of factoriesById.values()) {
+    const localQual = symbolsByQualifiedPerFile.get(pf.path)!;
+    for (const m of info.methods) {
+      if (!m.target_local_name) continue;
+      let target: ResolvedExportTarget | null = null;
+      if (m.target_parent_qual) {
+        const nestedId = localQual.get(`${m.target_parent_qual}.${m.target_local_name}`);
+        if (nestedId) {
+          target = {
+            symbol_id: nestedId,
+            file_path: pf.path,
+            local_name: `${m.target_parent_qual}.${m.target_local_name}`,
+          };
+        }
+      }
+      if (!target) {
+        target = resolveSymbolRefInFile(pf, m.target_local_name, null, null);
+      }
+      if (target && target.symbol_id !== m.symbol_id) {
+        addEdge({
+          caller_symbol_id: m.symbol_id,
+          callee_symbol_id: target.symbol_id,
+          src_path: pf.path,
+          dst_path: target.file_path,
+          call_expression: m.target_local_name,
+          start_line: m.start_line,
+          start_col: m.start_col,
+          resolution: "exact",
+        });
+      }
+    }
+  }
+
+  // E1-03: Build scoped variable -> factory/class maps & destructured factory method maps
+  const varTargetsByScope = new Map<string, Map<string, Set<string>>>();
+  const destructuredByScope = new Map<
+    string,
+    Map<string, Array<{ targetSymId: string; propName: string }>>
+  >();
+
+  for (const pf of parsedFiles) {
+    for (const b of pf.factory_bindings ?? []) {
+      if (b.kind === "var" && b.var_name && b.factory_callee) {
+        const resolved = resolveSymbolRefInFile(
+          pf,
+          b.factory_callee,
+          b.factory_receiver ?? null,
+          b.factory_property ?? null,
+        );
+        if (
+          resolved &&
+          (factoriesById.has(resolved.symbol_id) ||
+            classMethodsByClassId.has(resolved.symbol_id))
+        ) {
+          let scopeMap = varTargetsByScope.get(b.enclosing_symbol_id);
+          if (!scopeMap) {
+            scopeMap = new Map();
+            varTargetsByScope.set(b.enclosing_symbol_id, scopeMap);
+          }
+          let set = scopeMap.get(b.var_name);
+          if (!set) {
+            set = new Set();
+            scopeMap.set(b.var_name, set);
+          }
+          set.add(resolved.symbol_id);
+        }
+      } else if (
+        b.kind === "destructured" &&
+        b.local_name &&
+        b.prop_name &&
+        b.factory_callee
+      ) {
+        const resolved = resolveSymbolRefInFile(
+          pf,
+          b.factory_callee,
+          b.factory_receiver ?? null,
+          b.factory_property ?? null,
+        );
+        if (
+          resolved &&
+          (factoriesById.has(resolved.symbol_id) ||
+            classMethodsByClassId.has(resolved.symbol_id))
+        ) {
+          let scopeMap = destructuredByScope.get(b.enclosing_symbol_id);
+          if (!scopeMap) {
+            scopeMap = new Map();
+            destructuredByScope.set(b.enclosing_symbol_id, scopeMap);
+          }
+          let list = scopeMap.get(b.local_name);
+          if (!list) {
+            list = [];
+            scopeMap.set(b.local_name, list);
+          }
+          list.push({ targetSymId: resolved.symbol_id, propName: b.prop_name });
+        }
+      } else if (
+        b.kind === "chained_call" &&
+        b.method_name &&
+        b.factory_callee
+      ) {
+        const resolved = resolveSymbolRefInFile(
+          pf,
+          b.factory_callee,
+          b.factory_receiver ?? null,
+          b.factory_property ?? null,
+        );
+        if (resolved) {
+          for (const hit of resolveMethodsOnTarget(resolved.symbol_id, b.method_name)) {
+            addEdge({
+              caller_symbol_id: b.enclosing_symbol_id,
+              callee_symbol_id: hit.symbol_id,
+              src_path: pf.path,
+              dst_path: hit.file_path,
+              call_expression: b.call_expression ?? `${b.factory_callee}().${b.method_name}`,
+              start_line: b.start_line,
+              start_col: b.start_col,
+              resolution: "exact",
+            });
+          }
+        }
+      }
+    }
+  }
+
+  function getScopeChain(enclosingSymId: string): string[] {
+    const chain = [enclosingSymId];
+    const sep = enclosingSymId.indexOf("::");
+    if (sep < 0) return chain;
+    const filePart = enclosingSymId.slice(0, sep);
+    let qual = enclosingSymId.slice(sep + 2);
+    while (qual.includes("#") || qual.includes(".")) {
+      const idx = Math.max(qual.lastIndexOf("#"), qual.lastIndexOf("."));
+      qual = qual.slice(0, idx);
+      if (qual.length > 0) {
+        chain.push(`${filePart}::${qual}`);
+      }
+    }
+    const modScope = `${filePart}::<module>`;
+    if (!chain.includes(modScope)) {
+      chain.push(modScope);
+    }
+    return chain;
+  }
+
+  function lookupScopedVarTargets(enclosingSymId: string, varName: string): string[] {
+    const out = new Set<string>();
+    for (const sc of getScopeChain(enclosingSymId)) {
+      const hits = varTargetsByScope.get(sc)?.get(varName);
+      if (hits && hits.size > 0) {
+        for (const h of hits) out.add(h);
+        break; // nearest lexical scope wins
+      }
+    }
+    return [...out];
+  }
+
+  function lookupScopedDestructured(
+    enclosingSymId: string,
+    localName: string,
+  ): Array<{ targetSymId: string; propName: string }> {
+    for (const sc of getScopeChain(enclosingSymId)) {
+      const hits = destructuredByScope.get(sc)?.get(localName);
+      if (hits && hits.length > 0) return hits;
+    }
+    return [];
   }
 
   for (const pf of parsedFiles) {
@@ -1089,6 +1488,101 @@ function buildCallGraph(
           start_line: cs.start_line,
           start_col: cs.start_col,
         });
+      } else if (cs.receiver === null) {
+        // E1-03: Destructured factory method call (`const { m } = F(); m()`)
+        for (const d of lookupScopedDestructured(callerSymbolId, cs.callee)) {
+          for (const hit of resolveMethodsOnTarget(d.targetSymId, d.propName)) {
+            addEdge({
+              caller_symbol_id: callerSymbolId,
+              callee_symbol_id: hit.symbol_id,
+              src_path: pf.path,
+              dst_path: hit.file_path,
+              call_expression: cs.callee,
+              start_line: cs.start_line,
+              start_col: cs.start_col,
+              resolution: "exact",
+            });
+          }
+        }
+      } else if (cs.property !== null) {
+        // E1-03: Member call on variable bound to a factory / class-factory result (`a.m()`)
+        for (const targetSymId of lookupScopedVarTargets(callerSymbolId, cs.receiver)) {
+          for (const hit of resolveMethodsOnTarget(targetSymId, cs.property)) {
+            addEdge({
+              caller_symbol_id: callerSymbolId,
+              callee_symbol_id: hit.symbol_id,
+              src_path: pf.path,
+              dst_path: hit.file_path,
+              call_expression: cs.callee,
+              start_line: cs.start_line,
+              start_col: cs.start_col,
+              resolution: "exact",
+            });
+          }
+        }
+      }
+    }
+  }
+
+  // E1-03 step 3: Passed factory argument `run(F())` / `run(a)` where `run(p)` calls `p.m()` -> `resolution: "over_approx"`
+  for (const pf of parsedFiles) {
+    for (const b of pf.factory_bindings ?? []) {
+      if (b.kind !== "arg_pass" || !b.target_callee || b.arg_index === undefined) continue;
+
+      const passedFactoryIds = new Set<string>();
+      if (b.factory_callee) {
+        const fRes = resolveSymbolRefInFile(
+          pf,
+          b.factory_callee,
+          b.factory_receiver ?? null,
+          b.factory_property ?? null,
+        );
+        if (
+          fRes &&
+          (factoriesById.has(fRes.symbol_id) ||
+            classMethodsByClassId.has(fRes.symbol_id))
+        ) {
+          passedFactoryIds.add(fRes.symbol_id);
+        }
+      } else if (b.arg_var_name) {
+        for (const tid of lookupScopedVarTargets(b.enclosing_symbol_id, b.arg_var_name)) {
+          passedFactoryIds.add(tid);
+        }
+      }
+      if (passedFactoryIds.size === 0) continue;
+
+      const calleeFn = resolveSymbolRefInFile(
+        pf,
+        b.target_callee,
+        b.target_receiver ?? null,
+        b.target_property ?? null,
+      );
+      if (!calleeFn) continue;
+
+      const params = functionParamsById.get(calleeFn.symbol_id);
+      const paramName = params?.[b.arg_index];
+      if (!paramName) continue;
+
+      // Verify the parameter is actually called as a receiver inside `calleeFn` (`p.m()`)
+      const calleeCalls = callSitesByEnclosing.get(calleeFn.symbol_id) ?? [];
+      const paramMemberCall = calleeCalls.find(
+        (item) => item.cs.receiver === paramName && item.cs.property !== null,
+      );
+      if (!paramMemberCall) continue;
+
+      for (const fSymId of passedFactoryIds) {
+        for (const hit of resolveAllMethodsOnTarget(fSymId)) {
+          addEdge({
+            caller_symbol_id: calleeFn.symbol_id,
+            callee_symbol_id: hit.symbol_id,
+            src_path: paramMemberCall.pf.path,
+            dst_path: hit.file_path,
+            call_expression: paramMemberCall.cs.callee,
+            start_line: paramMemberCall.cs.start_line,
+            start_col: paramMemberCall.cs.start_col,
+            resolution: "over_approx",
+          });
+        }
       }
     }
   }

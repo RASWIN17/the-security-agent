@@ -1332,15 +1332,81 @@ export async function extractDataAccessAndSchemas(
     await codeParser.withParsedTree(source, pf.language, (parsed) => {
       const root = parsed.tree.rootNode;
 
-      // Track instances constructed from SDK classes/factories (`const stripe = new Stripe(...)`, `const s3 = new S3Client(...)`, `client = boto3.client("s3")`)
-      // and local RegExp / SQLite DB variables for accurate `.exec(...)` disambiguation.
+      // Track instances constructed from SDK classes/factories (`const stripe = new Stripe(...)`, `const s3 = new S3Client(...)`, `client = boto3.client("s3")`),
+      // local RegExp / SQLite DB variables, and class `this.<prop>` default string fields (`private readonly tableName = "..."`).
       const regexVars = new Set<string>();
       const sqliteDbVars = new Set<string>();
+      const classStringProps = new Map<string, Map<string, string>>();
       if (
         pf.language === "typescript" ||
         pf.language === "tsx" ||
         pf.language === "javascript"
       ) {
+        for (const clsNode of root.descendantsOfType([
+          "class_declaration",
+          "abstract_class_declaration",
+          "class",
+        ])) {
+          if (!clsNode) continue;
+          const clsName = clsNode.childForFieldName("name")?.text;
+          if (!clsName) continue;
+          const propMap = new Map<string, string>();
+          for (const fd of clsNode.descendantsOfType([
+            "public_field_definition",
+            "field_definition",
+          ])) {
+            if (!fd) continue;
+            const pname = fd.childForFieldName("name")?.text;
+            const pval = fd.childForFieldName("value");
+            const s = pval ? unquoteNode(pval) : null;
+            if (pname && s) propMap.set(pname, s);
+          }
+          // Constructor parameter properties with default string literals (`private readonly tableName = "foo"`)
+          for (const md of clsNode.descendantsOfType("method_definition")) {
+            if (!md || md.childForFieldName("name")?.text !== "constructor") continue;
+            const params = md.childForFieldName("parameters");
+            if (params) {
+              for (const p of params.namedChildren) {
+                if (!p) continue;
+                const val = p.childForFieldName("value");
+                const pat = p.childForFieldName("pattern");
+                const pname =
+                  pat?.type === "identifier"
+                    ? pat.text
+                    : pat?.type === "assignment_pattern"
+                      ? pat.childForFieldName("left")?.text
+                      : p.childForFieldName("left")?.text;
+                const s = val
+                  ? unquoteNode(val)
+                  : pat?.type === "assignment_pattern" && pat.childForFieldName("right")
+                    ? unquoteNode(pat.childForFieldName("right")!)
+                    : null;
+                if (pname && s) propMap.set(pname, s);
+              }
+            }
+            // Also `this.tableName = "..."` in constructor body
+            const body = md.childForFieldName("body");
+            if (body) {
+              for (const assign of body.descendantsOfType("assignment_expression")) {
+                if (!assign) continue;
+                const left = assign.childForFieldName("left");
+                const right = assign.childForFieldName("right");
+                if (
+                  left?.type === "member_expression" &&
+                  left.childForFieldName("object")?.text === "this" &&
+                  right
+                ) {
+                  const pname = left.childForFieldName("property")?.text;
+                  const s = unquoteNode(right);
+                  if (pname && s) propMap.set(pname, s);
+                }
+              }
+            }
+          }
+          if (propMap.size > 0) {
+            classStringProps.set(clsName, propMap);
+          }
+        }
         for (const vd of root.descendantsOfType("variable_declarator")) {
           if (!vd) continue;
           const nameNode = vd.childForFieldName("name");
@@ -1631,7 +1697,20 @@ export async function extractDataAccessAndSchemas(
               innerArgs
             ) {
               const fromArg = innerArgs.namedChildren.find((c): c is Node => c !== null);
-              const tableName = fromArg ? unquoteNode(fromArg) : null;
+              let tableName = fromArg ? unquoteNode(fromArg) : null;
+              if (
+                !tableName &&
+                fromArg?.type === "member_expression" &&
+                fromArg.childForFieldName("object")?.text === "this"
+              ) {
+                const propKey = fromArg.childForFieldName("property")?.text;
+                if (propKey) {
+                  const sepIdx = enclosingId.indexOf("::");
+                  const qual = sepIdx >= 0 ? enclosingId.slice(sepIdx + 2) : enclosingId;
+                  const clsName = qual.split(".")[0] ?? "";
+                  tableName = classStringProps.get(clsName)?.get(propKey) ?? null;
+                }
+              }
               if (tableName && tableName.trim().length > 0) {
                 directOps.push({
                   symbol_id: enclosingId,

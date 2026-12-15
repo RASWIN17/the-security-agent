@@ -133,6 +133,10 @@ export {
   type ExportKind,
   type ExtractedExport,
   type ExtractedCallSite,
+  type ExtractedFactoryMethod,
+  type ExtractedFactoryInfo,
+  type ExtractedFactoryBinding,
+  type ExtractedFunctionParams,
   type FileParseResult,
 } from "./extractors/symbols.js";
 
