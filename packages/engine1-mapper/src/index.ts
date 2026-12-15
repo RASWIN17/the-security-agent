@@ -25,6 +25,7 @@ export {
   loadEngine1Config,
   type ExcludeReason,
   type ExcludedEntry,
+  type MapWarning,
   type NonRuntimeGlobMode,
   type NonRuntimeGlobRule,
   type CompiledNonRuntimeRule,
@@ -177,7 +178,9 @@ export {
 
 export {
   parseDockerfile,
+  parsePackageLockDetailed,
   parsePackageLockJson,
+  type DetailedNpmLockEntry,
   parsePnpmLockYaml,
   parseUvLock,
   parseGoSum,

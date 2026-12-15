@@ -578,6 +578,102 @@ function parseK8sManifestDoc(
   };
 }
 
+export interface DetailedNpmLockEntry {
+  name: string;
+  version: string;
+  isTopLevel: boolean;
+  nestedUnder?: string;
+}
+
+/**
+ * Parses `package-lock.json` (v1/v2/v3) preserving nesting topology so callers
+ * can accurately distinguish root `node_modules/<name>` direct entries from
+ * nested `.../node_modules/<parent>/node_modules/<name>` copies.
+ */
+export function parsePackageLockDetailed(
+  content: string,
+): DetailedNpmLockEntry[] {
+  const entries: DetailedNpmLockEntry[] = [];
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(normalizeLF(content)) as Record<string, unknown>;
+  } catch {
+    return [];
+  }
+
+  const packages = parsed["packages"];
+  if (packages && typeof packages === "object" && !Array.isArray(packages)) {
+    const marker = "node_modules/";
+    for (const [pkgKey, rawInfo] of Object.entries(packages as Record<string, unknown>)) {
+      if (pkgKey === "" || !rawInfo || typeof rawInfo !== "object") continue;
+      const info = rawInfo as Record<string, unknown>;
+      const version = info["version"];
+      if (typeof version !== "string" || version.length === 0) continue;
+
+      const lastIdx = pkgKey.lastIndexOf(marker);
+      const tailName = lastIdx >= 0 ? pkgKey.slice(lastIdx + marker.length) : null;
+      const explicitName =
+        typeof info["name"] === "string" && info["name"].length > 0
+          ? info["name"]
+          : null;
+      const name = explicitName ?? tailName;
+      if (!name) continue;
+
+      if (lastIdx === 0) {
+        // Exactly `node_modules/<name>` (including `node_modules/@scope/name`)
+        entries.push({ name, version, isTopLevel: true });
+      } else if (lastIdx > 0) {
+        // Contains a prefix before the final `node_modules/`
+        const before = pkgKey.slice(0, lastIdx).replace(/\/+$/, "");
+        const prevIdx = before.lastIndexOf(marker);
+        if (prevIdx >= 0) {
+          const parentPkg = before.slice(prevIdx + marker.length);
+          entries.push({
+            name,
+            version,
+            isTopLevel: false,
+            nestedUnder: parentPkg,
+          });
+        } else {
+          // Workspace-local `packages/<ws>/node_modules/<name>` (not nested under a package)
+          entries.push({ name, version, isTopLevel: true });
+        }
+      } else {
+        // Workspace self entry without `node_modules/`
+        entries.push({ name, version, isTopLevel: false });
+      }
+    }
+  } else if (
+    parsed["dependencies"] &&
+    typeof parsed["dependencies"] === "object" &&
+    !Array.isArray(parsed["dependencies"])
+  ) {
+    const visitV1 = (
+      tree: Record<string, unknown>,
+      parentName: string | undefined,
+    ): void => {
+      for (const [name, rawInfo] of Object.entries(tree)) {
+        if (!rawInfo || typeof rawInfo !== "object") continue;
+        const info = rawInfo as Record<string, unknown>;
+        if (typeof info["version"] === "string" && info["version"].length > 0) {
+          entries.push({
+            name,
+            version: info["version"],
+            isTopLevel: parentName === undefined,
+            ...(parentName !== undefined ? { nestedUnder: parentName } : {}),
+          });
+        }
+        if (info["dependencies"] && typeof info["dependencies"] === "object") {
+          visitV1(info["dependencies"] as Record<string, unknown>, name);
+        }
+      }
+    };
+    visitV1(parsed["dependencies"] as Record<string, unknown>, undefined);
+  }
+
+  return entries;
+}
+
 /**
  * Parses `package-lock.json` (v1/v2/v3) into exact `name@version` records.
  */

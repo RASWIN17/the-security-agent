@@ -1,7 +1,8 @@
 import path from "node:path";
 import type { Node, Tree } from "web-tree-sitter";
+import type { MapWarning } from "../config.js";
 import {
-  parsePackageLockJson,
+  parsePackageLockDetailed,
   parsePnpmLockYaml,
 } from "../extractors/env-and-configs.js";
 import { sortUtf8, utf8Compare } from "../utils/determinism.js";
@@ -214,6 +215,302 @@ function detectNpmFramework(allDepNames: ReadonlySet<string>): PackageFramework 
   return "unknown";
 }
 
+function collectDirectDepRangesFromPkgJson(
+  pkg: Record<string, unknown>,
+): Map<string, string> {
+  const ranges = new Map<string, string>();
+  const sections = [
+    "dependencies",
+    "devDependencies",
+    "peerDependencies",
+    "optionalDependencies",
+  ] as const;
+  for (const sec of sections) {
+    const obj = pkg[sec];
+    if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+      for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+        if (typeof v === "string" && !ranges.has(k)) {
+          ranges.set(k, v);
+        }
+      }
+    }
+  }
+  return ranges;
+}
+
+interface ParsedSemver {
+  major: number;
+  minor: number;
+  patch: number;
+  prerelease: string[];
+}
+
+function parseSemverVersion(raw: string): ParsedSemver | null {
+  const m = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+.*)?$/.exec(
+    raw.trim(),
+  );
+  if (!m) return null;
+  return {
+    major: Number(m[1]),
+    minor: Number(m[2]),
+    patch: Number(m[3]),
+    prerelease: m[4] ? m[4].split(".") : [],
+  };
+}
+
+function compareSemver(a: ParsedSemver, b: ParsedSemver): number {
+  if (a.major !== b.major) return a.major - b.major;
+  if (a.minor !== b.minor) return a.minor - b.minor;
+  if (a.patch !== b.patch) return a.patch - b.patch;
+  if (a.prerelease.length === 0 && b.prerelease.length === 0) return 0;
+  if (a.prerelease.length === 0) return 1;
+  if (b.prerelease.length === 0) return -1;
+  const len = Math.max(a.prerelease.length, b.prerelease.length);
+  for (let i = 0; i < len; i++) {
+    const pa = a.prerelease[i];
+    const pb = b.prerelease[i];
+    if (pa === undefined) return -1;
+    if (pb === undefined) return 1;
+    if (pa === pb) continue;
+    const na = /^\d+$/.test(pa) ? Number(pa) : null;
+    const nb = /^\d+$/.test(pb) ? Number(pb) : null;
+    if (na !== null && nb !== null) return na - nb;
+    if (na !== null) return -1;
+    if (nb !== null) return 1;
+    return pa < pb ? -1 : 1;
+  }
+  return 0;
+}
+
+interface PartialSemver {
+  major: number | null;
+  minor: number | null;
+  patch: number | null;
+  prerelease: string[];
+}
+
+function parsePartialSemver(raw: string): PartialSemver | null {
+  const trimmed = raw.trim().replace(/^v/, "");
+  if (trimmed === "*" || trimmed === "x" || trimmed === "X") {
+    return { major: null, minor: null, patch: null, prerelease: [] };
+  }
+  const m =
+    /^(\d+|x|X|\*)(?:\.(\d+|x|X|\*)(?:\.(\d+|x|X|\*)(?:-([0-9A-Za-z.-]+))?(?:\+.*)?)?)?$/.exec(
+      trimmed,
+    );
+  if (!m) return null;
+  const toNum = (s: string | undefined): number | null =>
+    s !== undefined && /^\d+$/.test(s) ? Number(s) : null;
+  return {
+    major: toNum(m[1]),
+    minor: toNum(m[2]),
+    patch: toNum(m[3]),
+    prerelease: m[4] ? m[4].split(".") : [],
+  };
+}
+
+function cmpOp(
+  installed: ParsedSemver,
+  op: ">=" | "<=" | ">" | "<" | "=",
+  bound: ParsedSemver,
+): boolean {
+  const c = compareSemver(installed, bound);
+  switch (op) {
+    case ">=":
+      return c >= 0;
+    case "<=":
+      return c <= 0;
+    case ">":
+      return c > 0;
+    case "<":
+      return c < 0;
+    case "=":
+      return c === 0;
+  }
+}
+
+function checkSimpleComparator(
+  installed: ParsedSemver,
+  token: string,
+): boolean | null {
+  const t = token.trim();
+  if (!t || t === "*" || t === "x" || t === "X") return true;
+
+  const caretMatch = /^\^(.+)$/.exec(t);
+  if (caretMatch && caretMatch[1]) {
+    const p = parsePartialSemver(caretMatch[1]);
+    if (!p || p.major === null) return null;
+    const lo: ParsedSemver = {
+      major: p.major,
+      minor: p.minor ?? 0,
+      patch: p.patch ?? 0,
+      prerelease: p.prerelease,
+    };
+    let hi: ParsedSemver;
+    if (p.major > 0) {
+      hi = { major: p.major + 1, minor: 0, patch: 0, prerelease: [] };
+    } else if (p.minor !== null && p.minor > 0) {
+      hi = { major: 0, minor: p.minor + 1, patch: 0, prerelease: [] };
+    } else if (p.minor === null) {
+      hi = { major: 1, minor: 0, patch: 0, prerelease: [] };
+    } else if (p.patch !== null) {
+      hi = { major: 0, minor: 0, patch: p.patch + 1, prerelease: [] };
+    } else {
+      hi = { major: 0, minor: 1, patch: 0, prerelease: [] };
+    }
+    return cmpOp(installed, ">=", lo) && cmpOp(installed, "<", hi);
+  }
+
+  const tildeMatch = /^~(.+)$/.exec(t);
+  if (tildeMatch && tildeMatch[1]) {
+    const p = parsePartialSemver(tildeMatch[1]);
+    if (!p || p.major === null) return null;
+    const lo: ParsedSemver = {
+      major: p.major,
+      minor: p.minor ?? 0,
+      patch: p.patch ?? 0,
+      prerelease: p.prerelease,
+    };
+    const hi: ParsedSemver =
+      p.minor === null
+        ? { major: p.major + 1, minor: 0, patch: 0, prerelease: [] }
+        : { major: p.major, minor: p.minor + 1, patch: 0, prerelease: [] };
+    return cmpOp(installed, ">=", lo) && cmpOp(installed, "<", hi);
+  }
+
+  const opMatch = /^(>=|<=|>|<|=)(.+)$/.exec(t);
+  if (opMatch && opMatch[1] && opMatch[2]) {
+    const op = opMatch[1] as ">=" | "<=" | ">" | "<" | "=";
+    const p = parsePartialSemver(opMatch[2]);
+    if (!p || p.major === null) return null;
+    if (op === "<=" && (p.minor === null || p.patch === null)) {
+      const hi: ParsedSemver =
+        p.minor === null
+          ? { major: p.major + 1, minor: 0, patch: 0, prerelease: [] }
+          : { major: p.major, minor: p.minor + 1, patch: 0, prerelease: [] };
+      return cmpOp(installed, "<", hi);
+    }
+    if (op === ">" && (p.minor === null || p.patch === null)) {
+      const lo: ParsedSemver =
+        p.minor === null
+          ? { major: p.major + 1, minor: 0, patch: 0, prerelease: [] }
+          : { major: p.major, minor: p.minor + 1, patch: 0, prerelease: [] };
+      return cmpOp(installed, ">=", lo);
+    }
+    const bound: ParsedSemver = {
+      major: p.major,
+      minor: p.minor ?? 0,
+      patch: p.patch ?? 0,
+      prerelease: p.prerelease,
+    };
+    return cmpOp(installed, op, bound);
+  }
+
+  // Bare version or X-range (`1.2.3`, `1.2`, `1`, `1.x`, `1.2.x`)
+  const p = parsePartialSemver(t);
+  if (!p) return null;
+  if (p.major === null) return true;
+  if (p.minor === null) {
+    return (
+      cmpOp(installed, ">=", { major: p.major, minor: 0, patch: 0, prerelease: [] }) &&
+      cmpOp(installed, "<", { major: p.major + 1, minor: 0, patch: 0, prerelease: [] })
+    );
+  }
+  if (p.patch === null) {
+    return (
+      cmpOp(installed, ">=", {
+        major: p.major,
+        minor: p.minor,
+        patch: 0,
+        prerelease: [],
+      }) &&
+      cmpOp(installed, "<", {
+        major: p.major,
+        minor: p.minor + 1,
+        patch: 0,
+        prerelease: [],
+      })
+    );
+  }
+  return (
+    compareSemver(installed, {
+      major: p.major,
+      minor: p.minor,
+      patch: p.patch,
+      prerelease: p.prerelease,
+    }) === 0
+  );
+}
+
+/**
+ * Zero-dependency npm semver range evaluator. Returns `null` for non-semver
+ * specifiers (`workspace:*`, `file:`, `git+`, URLs, dist-tags) so callers only
+ * emit warnings on concrete semver mismatches.
+ */
+export function satisfiesSemverRange(
+  versionStr: string,
+  rangeStr: string,
+): boolean | null {
+  const installed = parseSemverVersion(versionStr);
+  if (!installed) return null;
+  const trimmed = rangeStr.trim();
+  if (!trimmed || trimmed === "*" || trimmed === "x" || trimmed === "X") {
+    return true;
+  }
+  if (
+    /^(?:workspace:|file:|link:|portal:|patch:|npm:|catalog:|git\+|https?:|ssh:|github:|gitlab:|bitbucket:|latest$|next$|canary$|beta$|alpha$|rc$)/i.test(
+      trimmed,
+    )
+  ) {
+    return null;
+  }
+
+  const branches = trimmed.split("||");
+  let anyUnparseable = false;
+
+  for (const rawBranch of branches) {
+    const branch = rawBranch.trim();
+    if (!branch) continue;
+
+    // Hyphen range `A - B`
+    const hyphenParts = branch.split(/\s+-\s+/);
+    if (hyphenParts.length === 2 && hyphenParts[0] && hyphenParts[1]) {
+      const loOk = checkSimpleComparator(installed, `>=${hyphenParts[0].trim()}`);
+      const hiOk = checkSimpleComparator(installed, `<=${hyphenParts[1].trim()}`);
+      if (loOk === null || hiOk === null) {
+        anyUnparseable = true;
+        continue;
+      }
+      if (loOk && hiOk) return true;
+      continue;
+    }
+
+    // Normalize space after operators (`>= 1.0.0` -> `>=1.0.0`)
+    const compact = branch.replace(/(>=|<=|>|<|=|\^|~)\s+/g, "$1");
+    const tokens = compact.split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) continue;
+
+    let branchOk = true;
+    let branchValid = true;
+    for (const tok of tokens) {
+      const res = checkSimpleComparator(installed, tok);
+      if (res === null) {
+        branchValid = false;
+        anyUnparseable = true;
+        break;
+      }
+      if (!res) {
+        branchOk = false;
+      }
+    }
+    if (branchValid && branchOk) {
+      return true;
+    }
+  }
+
+  return anyUnparseable ? null : false;
+}
+
 function collectDirectDepNamesFromPkgJson(pkg: Record<string, unknown>): Set<string> {
   const names = new Set<string>();
   const sections = [
@@ -327,9 +624,11 @@ export class JavaScriptLanguageAdapter implements LanguageAdapter {
   public parseManifests(repoFiles: readonly RepoFileInput[]): AdapterManifestResult {
     const packages: PackageRecord[] = [];
     const directDepNames = new Set<string>();
+    const rootDeclaredRanges = new Map<string, string>();
     const depMap = new Map<string, Engine2DependencyRecord>();
+    const warnings: MapWarning[] = [];
 
-    // Pass 1: Read all package.json manifests for packages[] and direct dep names
+    // Pass 1: Read all package.json manifests for packages[], direct dep names, and root declared ranges
     for (const file of repoFiles) {
       const base = path.posix.basename(file.path);
       if (base !== "package.json") continue;
@@ -348,6 +647,11 @@ export class JavaScriptLanguageAdapter implements LanguageAdapter {
 
       const dir = path.posix.dirname(file.path);
       const rootDir = dir === "." ? "." : dir;
+      if (rootDir === ".") {
+        for (const [k, v] of collectDirectDepRangesFromPkgJson(pkg).entries()) {
+          rootDeclaredRanges.set(k, v);
+        }
+      }
       packages.push({
         root_dir: rootDir,
         ecosystem: "npm",
@@ -365,6 +669,25 @@ export class JavaScriptLanguageAdapter implements LanguageAdapter {
         for (const k of collectDirectNamesFromPackageLock(content)) {
           directDepNames.add(k);
         }
+        // Fallback declared ranges from lockfile root entry `packages[""]` when root package.json absent
+        if (rootDeclaredRanges.size === 0) {
+          try {
+            const doc = JSON.parse(normalizeLF(content)) as Record<string, unknown>;
+            const pkgs = doc["packages"];
+            if (pkgs && typeof pkgs === "object" && !Array.isArray(pkgs)) {
+              const rootEntry = (pkgs as Record<string, unknown>)[""];
+              if (rootEntry && typeof rootEntry === "object" && !Array.isArray(rootEntry)) {
+                for (const [k, v] of collectDirectDepRangesFromPkgJson(
+                  rootEntry as Record<string, unknown>,
+                ).entries()) {
+                  rootDeclaredRanges.set(k, v);
+                }
+              }
+            }
+          } catch {
+            // Ignore malformed json
+          }
+        }
       } else if (base === "pnpm-lock.yaml") {
         const content = file.readContent();
         lockfileContents.push({ kind: "pnpm", path: file.path, content });
@@ -375,23 +698,62 @@ export class JavaScriptLanguageAdapter implements LanguageAdapter {
     }
 
     for (const lf of lockfileContents) {
-      const parsedDeps =
-        lf.kind === "npm"
-          ? parsePackageLockJson(lf.path, lf.content)
-          : parsePnpmLockYaml(lf.path, lf.content);
-      for (const d of parsedDeps) {
-        const key = `npm\0${d.name}\0${d.version}`;
-        const isDirect = directDepNames.has(d.name);
-        const existing = depMap.get(key);
-        if (existing) {
-          if (isDirect) existing.is_direct = true;
-        } else {
-          depMap.set(key, {
-            name: d.name,
-            version: d.version,
-            ecosystem: "npm",
-            is_direct: isDirect,
-          });
+      if (lf.kind === "npm") {
+        const detailed = parsePackageLockDetailed(lf.content);
+        for (const entry of detailed) {
+          const isDirect = entry.isTopLevel && directDepNames.has(entry.name);
+          const key = `npm\0${entry.name}\0${entry.version}`;
+
+          if (isDirect) {
+            const declaredRange = rootDeclaredRanges.get(entry.name);
+            if (declaredRange !== undefined) {
+              const ok = satisfiesSemverRange(entry.version, declaredRange);
+              if (ok === false) {
+                warnings.push({
+                  code: "lockfile_version_mismatch",
+                  file_path: lf.path,
+                  message: `Root lockfile version ${entry.name}@${entry.version} does not satisfy declared range "${declaredRange}"`,
+                });
+              }
+            }
+          }
+
+          const existing = depMap.get(key);
+          if (existing) {
+            if (isDirect) {
+              existing.is_direct = true;
+              delete existing.nested_under;
+            } else if (!existing.is_direct && entry.nestedUnder && !existing.nested_under) {
+              existing.nested_under = entry.nestedUnder;
+            }
+          } else {
+            depMap.set(key, {
+              name: entry.name,
+              version: entry.version,
+              ecosystem: "npm",
+              is_direct: isDirect,
+              ...(!isDirect && entry.nestedUnder
+                ? { nested_under: entry.nestedUnder }
+                : {}),
+            });
+          }
+        }
+      } else {
+        const parsedDeps = parsePnpmLockYaml(lf.path, lf.content);
+        for (const d of parsedDeps) {
+          const key = `npm\0${d.name}\0${d.version}`;
+          const isDirect = directDepNames.has(d.name);
+          const existing = depMap.get(key);
+          if (existing) {
+            if (isDirect) existing.is_direct = true;
+          } else {
+            depMap.set(key, {
+              name: d.name,
+              version: d.version,
+              ecosystem: "npm",
+              is_direct: isDirect,
+            });
+          }
         }
       }
     }
@@ -408,7 +770,11 @@ export class JavaScriptLanguageAdapter implements LanguageAdapter {
         utf8Compare(a.version, b.version),
     );
 
-    return { packages, dependencies };
+    return {
+      packages,
+      dependencies,
+      ...(warnings.length > 0 ? { warnings } : {}),
+    };
   }
 }
 

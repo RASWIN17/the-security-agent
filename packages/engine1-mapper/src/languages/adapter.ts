@@ -1,4 +1,5 @@
 import type { Tree } from "web-tree-sitter";
+import type { MapWarning } from "../config.js";
 import type {
   DirectDbOperation,
   ExternalSdkCall,
@@ -60,6 +61,7 @@ export interface Engine2DependencyRecord {
   version: string;
   ecosystem: PackageEcosystem;
   is_direct: boolean;
+  nested_under?: string;
 }
 
 export interface AdapterEnvVarOccurrence {
@@ -93,6 +95,7 @@ export interface RepoFileInput {
 export interface AdapterManifestResult {
   packages: PackageRecord[];
   dependencies: Engine2DependencyRecord[];
+  warnings?: MapWarning[];
 }
 
 export interface AdapterWorkspaceFile {

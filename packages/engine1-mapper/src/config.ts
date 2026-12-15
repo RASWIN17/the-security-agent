@@ -10,6 +10,13 @@ export interface ExcludedEntry {
   reason: ExcludeReason;
 }
 
+export interface MapWarning {
+  code: string;
+  message: string;
+  file_path?: string;
+  line?: number;
+}
+
 export type NonRuntimeGlobMode = "skip_parse" | "tag_only";
 
 export interface NonRuntimeGlobRule {

@@ -5,7 +5,7 @@ import type {
   ImportAliasRow,
   UnresolvedImportRow,
 } from "./cache.js";
-import type { Engine1Config, ExcludedEntry } from "./config.js";
+import type { Engine1Config, ExcludedEntry, MapWarning } from "./config.js";
 import {
   extractDataAccessAndSchemas,
   type DirectDbOperation,
@@ -115,6 +115,7 @@ export interface StructuralMapBody {
   files: StructuralMapFileRecord[];
   skipped_files: SkippedFile[];
   excluded?: ExcludedEntry[];
+  warnings?: MapWarning[];
   symbols: StructuralMapSymbolRecord[];
   file_edges: FileEdgeRow[];
   unresolved_imports: UnresolvedImportRow[];
@@ -659,13 +660,17 @@ export async function compileCodebaseMap(
         },
       }));
 
-    // Collect packages[] and lockfile_dependencies[] across all registered LanguageAdapters
+    // Collect packages[], lockfile_dependencies[], and warnings[] across all registered LanguageAdapters
     const packageMap = new Map<string, PackageRecord>();
     const depMap = new Map<string, Engine2DependencyRecord>();
+    const rawWarnings: MapWarning[] = [];
     const adapters = getRegisteredAdapters();
 
     for (const adapter of adapters) {
       const manifestRes = await adapter.parseManifests(repoFiles);
+      if (manifestRes.warnings) {
+        rawWarnings.push(...manifestRes.warnings);
+      }
       for (const pkg of manifestRes.packages) {
         const key = `${pkg.root_dir}\0${pkg.ecosystem}`;
         const existing = packageMap.get(key);
@@ -677,7 +682,12 @@ export async function compileCodebaseMap(
         const key = `${dep.ecosystem}\0${dep.name}\0${dep.version}`;
         const existing = depMap.get(key);
         if (existing) {
-          if (dep.is_direct) existing.is_direct = true;
+          if (dep.is_direct) {
+            existing.is_direct = true;
+            delete existing.nested_under;
+          } else if (!existing.is_direct && dep.nested_under && !existing.nested_under) {
+            existing.nested_under = dep.nested_under;
+          }
         } else {
           depMap.set(key, { ...dep });
         }
@@ -1047,6 +1057,19 @@ export async function compileCodebaseMap(
         utf8Compare(a.dir ?? "", b.dir ?? ""),
     );
 
+    const warnDedup = new Map<string, MapWarning>();
+    for (const w of rawWarnings) {
+      const k = `${w.code}\0${w.file_path ?? ""}\0${w.line ?? 0}\0${w.message}`;
+      if (!warnDedup.has(k)) warnDedup.set(k, w);
+    }
+    const warnings: MapWarning[] = [...warnDedup.values()].sort(
+      (a, b) =>
+        utf8Compare(a.code, b.code) ||
+        utf8Compare(a.file_path ?? "", b.file_path ?? "") ||
+        (a.line ?? 0) - (b.line ?? 0) ||
+        utf8Compare(a.message, b.message),
+    );
+
     const body: StructuralMapBody = {
       schema_version: STRUCTURAL_MAP_SCHEMA_VERSION,
       resolver_config_hash: graph.resolver_config_hash,
@@ -1054,6 +1077,7 @@ export async function compileCodebaseMap(
       files,
       skipped_files: graph.skipped_files,
       excluded,
+      ...(warnings.length > 0 ? { warnings } : {}),
       symbols,
       file_edges: graph.file_edges,
       unresolved_imports: graph.unresolved_imports,
@@ -1086,6 +1110,7 @@ export async function compileCodebaseMap(
       files: body.files,
       skipped_files: body.skipped_files,
       excluded: body.excluded,
+      ...(body.warnings ? { warnings: body.warnings } : {}),
       symbols: body.symbols,
       file_edges: body.file_edges,
       unresolved_imports: body.unresolved_imports,
