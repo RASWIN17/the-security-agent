@@ -30,6 +30,13 @@ import {
   type LockfileDependency,
 } from "./extractors/env-and-configs.js";
 import {
+  extractJsGuardInferenceData,
+  inferGuardsForHandler,
+  mergeRouteGuardDetails,
+  type HandlerGuardGateCandidate,
+  type SymbolGuardFacts,
+} from "./extractors/guard-inference.js";
+import {
   extractJsOsCommandCalls,
   resolveOsCommandModules,
   sortOsCommandCalls,
@@ -660,7 +667,9 @@ export async function compileCodebaseMap(
       config: options.config,
     });
 
-    const routes = await extractRoutesAndGuards(graph, jail, codeParser);
+    const routes = await extractRoutesAndGuards(graph, jail, codeParser, {
+      config: options.config,
+    });
     const data = await extractDataAccessAndSchemas(
       graph,
       routes.entry_points,
@@ -737,6 +746,8 @@ export async function compileCodebaseMap(
     const allowedOsCommandModules = resolveOsCommandModules(options.config);
     const allOsCommandCalls: OsCommandCall[] = [];
     const osCommandCallsBySymbol = new Map<string, OsCommandCall[]>();
+    const guardFactsBySymbol = new Map<string, SymbolGuardFacts>();
+    const gateCandidatesByHandler = new Map<string, HandlerGuardGateCandidate[]>();
 
     const extraSymbolsById = new Map<string, StructuralMapSymbolRecord>();
     const authoritativeLanguages = new Set<SupportedLanguage>();
@@ -820,6 +831,17 @@ export async function compileCodebaseMap(
                 }
                 existing.push(...list);
               }
+            }
+            const gInf = extractJsGuardInferenceData(
+              parsed.tree.rootNode,
+              f.path,
+              parsedSymbolsByPath.get(f.path) ?? [],
+            );
+            for (const [symId, facts] of gInf.factsBySymbol.entries()) {
+              guardFactsBySymbol.set(symId, facts);
+            }
+            for (const [hId, cands] of gInf.gateCandidatesByHandler.entries()) {
+              gateCandidatesByHandler.set(hId, cands);
             }
           }
           return adapter.parseFile(parsed.tree, parsed.normalizedSource, f.path, {
@@ -942,6 +964,7 @@ export async function compileCodebaseMap(
       data.entry_point_traces.map((t) => [t.route_id, t]),
     );
     const callAdj = new Map<string, string[]>();
+    const callEdgesByCaller = new Map<string, CallEdge[]>();
     for (const edge of graph.call_graph) {
       let list = callAdj.get(edge.caller_symbol_id);
       if (!list) {
@@ -949,6 +972,12 @@ export async function compileCodebaseMap(
         callAdj.set(edge.caller_symbol_id, list);
       }
       list.push(edge.callee_symbol_id);
+      let eList = callEdgesByCaller.get(edge.caller_symbol_id);
+      if (!eList) {
+        eList = [];
+        callEdgesByCaller.set(edge.caller_symbol_id, eList);
+      }
+      eList.push(edge);
     }
     const traceReachableSymbols = (startId: string): string[] => {
       const visited = new Set<string>([startId]);
@@ -1078,8 +1107,28 @@ export async function compileCodebaseMap(
           : (fileMeta?.hasRealtime ?? false) ||
             (targetFileMeta?.hasRealtime ?? false);
 
+        const inferredGuardDetails = isJsTsRoute
+          ? inferGuardsForHandler(
+              ep.handler_symbol_id,
+              gateCandidatesByHandler,
+              guardFactsBySymbol,
+              callEdgesByCaller,
+              directOpsBySymbol,
+              options.config,
+            )
+          : [];
+        const mergedGuards = mergeRouteGuardDetails(
+          ep.guards,
+          inferredGuardDetails,
+          options.config,
+        );
+
         return {
           ...ep,
+          guards: mergedGuards.guards,
+          ...(mergedGuards.guard_details.length > 0
+            ? { guard_details: mergedGuards.guard_details }
+            : {}),
           body_mode:
             ep.body_mode === "none" && hasMultipart ? "multipart" : ep.body_mode,
           db_reads: sortUtf8([...reads]),

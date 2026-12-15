@@ -155,6 +155,19 @@ export {
 } from "./resolver.js";
 
 export {
+  classifyBuiltinGuardKind,
+  extractJsGuardInferenceData,
+  inferGuardsForHandler,
+  mergeRouteGuardDetails,
+  type GuardSource,
+  type GuardKind,
+  type RouteGuardDetail,
+  type SymbolGuardFacts,
+  type HandlerGuardGateCandidate,
+  type FileGuardInferenceData,
+} from "./extractors/guard-inference.js";
+
+export {
   DEFAULT_OS_COMMAND_MODULES,
   resolveOsCommandModules,
   extractJsOsCommandCalls,

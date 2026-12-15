@@ -4,6 +4,10 @@
       "non_runtime_globs": [
         { "glob": "audit/**", "mode": "tag_only" }
       ]
-    }
+    },
+    "auth_guards": [
+      { "name": "authenticateApiKey", "kind": "api_key_bearer" },
+      { "name": "isValidCronBearer", "kind": "secret_bearer" }
+    ]
   }
 }

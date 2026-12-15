@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { Node } from "web-tree-sitter";
-import type { MapWarning } from "../config.js";
+import type { Engine1Config, MapWarning } from "../config.js";
+import type { RouteGuardDetail } from "./guard-inference.js";
 import type { WorkspaceJail } from "../jail.js";
 import type { CodeParser, SupportedLanguage } from "../parser.js";
 import {
@@ -57,6 +58,7 @@ export interface RouteEntryPoint {
   start_line: number;
   middlewares: string[];
   guards: string[];
+  guard_details?: RouteGuardDetail[];
   validators: string[];
   body_mode: HttpBodyMode;
   reexport_of?: ReexportOrigin;
@@ -778,10 +780,15 @@ function extractPagesBodyParserDisabled(rootNode: Node): boolean {
  * Extracts HTTP entry points, Next.js proxy/middleware, auth guards, and input validators
  * across Express, Fastify, Next.js, FastAPI, Flask, Django, and Go (`net/http`, Gin).
  */
+export interface ExtractRoutesOptions {
+  config?: Engine1Config;
+}
+
 export async function extractRoutesAndGuards(
   graph: WorkspaceGraph,
   jail: WorkspaceJail,
   codeParser: CodeParser,
+  options: ExtractRoutesOptions = {},
 ): Promise<RoutesExtractionResult> {
   const parsedByPath = new Map<string, FileParseResult>(
     graph.parsed_files.map((pf) => [pf.path, pf]),
@@ -2728,6 +2735,10 @@ export async function extractRoutesAndGuards(
     }
   }
 
+  const configGuardNames = new Set(
+    (options.config?.auth_guards ?? []).map((g) => g.name),
+  );
+
   for (const ep of entryPoints) {
     const guardSet = new Set<string>(ep.guards);
     const visited = new Set<string>();
@@ -2738,23 +2749,29 @@ export async function extractRoutesAndGuards(
       if (visited.has(symId)) continue;
       visited.add(symId);
 
-      // Check reached helper symbol name itself (e.g. `src/lib/auth.ts::getAuthenticatedUser`)
+      // Check reached helper symbol name itself (e.g. `src/lib/auth.ts::getAuthenticatedUser` or configured auth_guards)
       const sepIdx = symId.indexOf("::");
       if (sepIdx >= 0) {
         const qual = symId.slice(sepIdx + 2);
-        const symShort = qual.split(".").pop() ?? qual;
-        if (COMMON_AUTH_HELPER_NAMES.has(symShort)) {
+        const symShort = qual.split(/[.#]/).pop() ?? qual;
+        if (COMMON_AUTH_HELPER_NAMES.has(symShort) || configGuardNames.has(symShort)) {
           guardSet.add(symShort);
         }
       }
 
-      // Check direct call sites inside this symbol (e.g. `supabase.auth.getUser()`, `getServerSession()`)
+      // Check direct call sites inside this symbol (e.g. `supabase.auth.getUser()`, `getServerSession()`, or configured auth_guards)
       const callees = callSitesByEnclosing.get(symId);
       if (callees) {
         for (const callee of callees) {
           const matched = matchInHandlerAuthGuard(callee);
           if (matched) {
             guardSet.add(matched);
+          }
+          const leaf = callee.trim().split(".").pop() ?? callee.trim();
+          if (configGuardNames.has(callee.trim())) {
+            guardSet.add(callee.trim());
+          } else if (configGuardNames.has(leaf)) {
+            guardSet.add(leaf);
           }
         }
       }
