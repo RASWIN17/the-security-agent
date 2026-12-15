@@ -962,16 +962,17 @@ export async function compileCodebaseMap(
     );
     entryPoints.sort((a, b) => utf8Compare(a.route_id, b.route_id));
 
-    // Merge SQL tables & policies
+    // Merge SQL tables & policies (keyed by (dialect, schema, name) so Postgres & SQLite tables coexist)
     const sqlTablesMap = new Map<string, SqlTable>();
     for (const t of [...data.sql_tables, ...adapterSqlTables]) {
-      const key = `${t.schema ?? ""}\0${t.name}`;
+      const key = `${t.dialect ?? "postgres"}\0${t.schema ?? ""}\0${t.name}`;
       if (!sqlTablesMap.has(key)) {
         sqlTablesMap.set(key, t);
       }
     }
     const sqlTables = [...sqlTablesMap.values()].sort(
       (a, b) =>
+        utf8Compare(a.dialect ?? "postgres", b.dialect ?? "postgres") ||
         utf8Compare(a.schema ?? "", b.schema ?? "") ||
         utf8Compare(a.name, b.name),
     );

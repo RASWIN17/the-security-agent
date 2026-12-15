@@ -18,6 +18,8 @@ import { normalizeLF, sortUtf8, utf8Compare } from "../utils/determinism.js";
 import type { RouteEntryPoint } from "./routes.js";
 import {
   classifySqlStatement,
+  parseSqliteAlterAddColumn,
+  parseSqliteCreateTable,
   splitSqlStatementsWithLines,
 } from "./sql-statements.js";
 import type { FileParseResult } from "./symbols.js";
@@ -95,6 +97,10 @@ export interface SqlColumn {
   type: string;
   nullable: boolean;
   primary_key: boolean;
+  not_null?: boolean;
+  unique?: boolean;
+  references?: string | null;
+  sensitive_hint?: string;
 }
 
 export interface SqlPolicy {
@@ -116,6 +122,9 @@ export interface SqlTable {
   rls_enabled: boolean;
   rls_forced: boolean;
   file_path: string;
+  dialect?: "postgres" | "sqlite";
+  source_kind?: "sql_file" | "embedded_ts";
+  temporary?: boolean;
 }
 
 export type ExternalSdkProvider =
@@ -465,6 +474,9 @@ function resolveSqlExpression(
           out += `$${placeholderIdx++}`;
           hasUnresolved = true;
         }
+      } else if (child.type === "escape_sequence") {
+        // Unescape template literal escapes like `` \` `` -> `` ` `` and `\$` -> `$`
+        out += child.text.length === 2 && child.text[0] === "\\" ? child.text[1]! : child.text;
       } else {
         out += child.text;
       }
@@ -875,6 +887,8 @@ export async function parseSqlMigrations(
             rls_enabled: false,
             rls_forced: false,
             file_path: file.path,
+            dialect: "postgres",
+            source_kind: "sql_file",
           });
         }
       } else if ("AlterTableStmt" in stmt && stmt["AlterTableStmt"]) {
@@ -903,6 +917,8 @@ export async function parseSqlMigrations(
             rls_enabled: false,
             rls_forced: false,
             file_path: file.path,
+            dialect: "postgres",
+            source_kind: "sql_file",
           };
           tablesByKey.set(key, table);
         }
@@ -1166,6 +1182,22 @@ function findEnclosingSymbolIdForNode(
   return bestId ?? `${pf.path}::<module>`;
 }
 
+const SQL_DRIVER_IMPORTS = new Set([
+  "better-sqlite3",
+  "sqlite3",
+  "sql.js",
+  "libsql",
+  "@libsql/client",
+  "node:sqlite",
+]);
+
+const TEST_OR_FIXTURE_PATH_RE =
+  /(?:^|\/)(?:tests?|__tests__|__mocks__|fixtures)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/i;
+
+function isTestOrFixtureFile(relPath: string): boolean {
+  return TEST_OR_FIXTURE_PATH_RE.test(relPath);
+}
+
 /**
  * Extracts direct and transitive (cycle-safe) DB reads/writes across Prisma,
  * Drizzle ORM, SQLAlchemy, and raw SQL clients; parses `schema.prisma` and `.sql`
@@ -1186,6 +1218,14 @@ export async function extractDataAccessAndSchemas(
   const runtimeDdlBySymbol = new Map<string, SchemaDdlRecord[]>();
   const dynamicBySymbol = new Map<string, DbDynamicRecord[]>();
   const drizzleTableVarToSqlName = new Map<string, string>();
+  const walkedByPath = new Map(graph.files.map((f) => [f.path, f]));
+  const embeddedSqliteTables = new Map<string, SqlTable>();
+  const pendingEmbeddedAlters: Array<{
+    tableName: string;
+    column: SqlColumn;
+    filePath: string;
+    line: number;
+  }> = [];
 
   // Map inline anonymous handlers by file -> line -> handler_symbol_id
   const anonHandlersByFile = new Map<string, Map<number, string>>();
@@ -1251,11 +1291,19 @@ export async function extractDataAccessAndSchemas(
       (i) => i.specifier !== null && i.specifier.startsWith("sqlalchemy"),
     );
     const hasSqliteImport = pf.imports.some(
-      (i) =>
-        i.specifier === "node:sqlite" ||
-        i.specifier === "better-sqlite3" ||
-        i.specifier === "sqlite3",
+      (i) => i.specifier !== null && SQL_DRIVER_IMPORTS.has(i.specifier),
     );
+    const isRuntimeTsJsFile =
+      (pf.language === "typescript" ||
+        pf.language === "tsx" ||
+        pf.language === "javascript") &&
+      !walkedByPath.get(pf.path)?.nonRuntime &&
+      !isTestOrFixtureFile(pf.path);
+    const seenEmbeddedSqlNodeStarts = new Set<number>();
+    const pendingEmbeddedDdlCandidates: Array<{
+      sql: string;
+      baseLine: number;
+    }> = [];
 
     for (const imp of pf.imports) {
       if (!imp.specifier || !imp.local_name) continue;
@@ -1324,6 +1372,23 @@ export async function extractDataAccessAndSchemas(
             const rootIdent = fn?.split(".")[0];
             const binding = rootIdent ? sdkBindings.get(rootIdent) : undefined;
             if (binding) sdkBindings.set(nameNode.text, binding);
+          }
+        }
+        // In files that explicitly import a SQLite/SQL driver, also inspect standalone
+        // string/template constants holding CREATE TABLE / ALTER TABLE DDL.
+        if (isRuntimeTsJsFile && hasSqliteImport) {
+          for (const lit of root.descendantsOfType(["string", "template_string"])) {
+            if (!lit || seenEmbeddedSqlNodeStarts.has(lit.startIndex)) continue;
+            if (!/\b(?:CREATE\s+(?:TEMP(?:ORARY)?\s+)?TABLE|ALTER\s+TABLE)\b/i.test(lit.text)) {
+              continue;
+            }
+            const resolved = resolveSqlExpression(lit);
+            if (!resolved) continue;
+            seenEmbeddedSqlNodeStarts.add(lit.startIndex);
+            pendingEmbeddedDdlCandidates.push({
+              sql: resolved.sql,
+              baseLine: lit.startPosition.row + 1,
+            });
           }
         }
       } else if (pf.language === "python") {
@@ -1614,17 +1679,25 @@ export async function extractDataAccessAndSchemas(
               if (!isRegexReceiver) {
                 const resolved = resolveSqlExpression(firstArg);
                 if (resolved !== null) {
+                  const baseLine =
+                    firstArg.type === "string" || firstArg.type === "template_string"
+                      ? firstArg.startPosition.row + 1
+                      : startLine;
                   pendingSqliteSql.push({
                     sql: resolved.sql,
                     symbolId: enclosingId,
                     startLine,
-                    sqlBaseLine:
-                      firstArg.type === "string" || firstArg.type === "template_string"
-                        ? firstArg.startPosition.row + 1
-                        : startLine,
+                    sqlBaseLine: baseLine,
                     hasUnresolvedInterpolation: resolved.hasUnresolvedInterpolation,
                     rawExpression: firstArg.text.replace(/\s+/g, " ").slice(0, 120),
                   });
+                  if (isRuntimeTsJsFile && !seenEmbeddedSqlNodeStarts.has(firstArg.startIndex)) {
+                    seenEmbeddedSqlNodeStarts.add(firstArg.startIndex);
+                    pendingEmbeddedDdlCandidates.push({
+                      sql: resolved.sql,
+                      baseLine,
+                    });
+                  }
                   continue;
                 }
 
@@ -1662,17 +1735,37 @@ export async function extractDataAccessAndSchemas(
             }
           }
 
-          // 3. Raw SQL clients: `pool.query("SELECT ...")`, `client.query(...)`, `prisma.$queryRawUnsafe(...)`
-          if (RAW_SQL_METHOD_NAMES.has(propName) && argsNode) {
+          // 3. Raw SQL clients: `pool.query("SELECT ...")`, `client.query(...)`, `prisma.$queryRawUnsafe(...)`, `.run("CREATE TABLE ...")`
+          if ((RAW_SQL_METHOD_NAMES.has(propName) || propName === "run") && argsNode) {
             const firstArg = argsNode.namedChildren.find((c): c is Node => c !== null);
-            const sqlText = firstArg ? unquoteNode(firstArg) : null;
-            if (sqlText) {
-              pendingRawSql.push({
-                sql: sqlText,
-                symbolId: enclosingId,
-                startLine,
-                orm: propName.startsWith("$") ? "prisma" : "raw_sql",
-              });
+            if (isRuntimeTsJsFile && firstArg && !seenEmbeddedSqlNodeStarts.has(firstArg.startIndex)) {
+              const resolvedEmbed = resolveSqlExpression(firstArg);
+              if (
+                resolvedEmbed &&
+                /\b(?:CREATE\s+(?:TEMP(?:ORARY)?\s+)?TABLE|ALTER\s+TABLE)\b/i.test(
+                  resolvedEmbed.sql,
+                )
+              ) {
+                seenEmbeddedSqlNodeStarts.add(firstArg.startIndex);
+                pendingEmbeddedDdlCandidates.push({
+                  sql: resolvedEmbed.sql,
+                  baseLine:
+                    firstArg.type === "string" || firstArg.type === "template_string"
+                      ? firstArg.startPosition.row + 1
+                      : startLine,
+                });
+              }
+            }
+            if (RAW_SQL_METHOD_NAMES.has(propName)) {
+              const sqlText = firstArg ? unquoteNode(firstArg) : null;
+              if (sqlText) {
+                pendingRawSql.push({
+                  sql: sqlText,
+                  symbolId: enclosingId,
+                  startLine,
+                  orm: propName.startsWith("$") ? "prisma" : "raw_sql",
+                });
+              }
             }
           }
         }
@@ -1699,6 +1792,23 @@ export async function extractDataAccessAndSchemas(
                 orm: fnText.includes("$") ? "prisma" : "raw_sql",
               });
             }
+          }
+        }
+        // In files that explicitly import a SQLite/SQL driver, also inspect standalone
+        // string/template constants holding CREATE TABLE / ALTER TABLE DDL.
+        if (isRuntimeTsJsFile && hasSqliteImport) {
+          for (const lit of root.descendantsOfType(["string", "template_string"])) {
+            if (!lit || seenEmbeddedSqlNodeStarts.has(lit.startIndex)) continue;
+            if (!/\b(?:CREATE\s+(?:TEMP(?:ORARY)?\s+)?TABLE|ALTER\s+TABLE)\b/i.test(lit.text)) {
+              continue;
+            }
+            const resolved = resolveSqlExpression(lit);
+            if (!resolved) continue;
+            seenEmbeddedSqlNodeStarts.add(lit.startIndex);
+            pendingEmbeddedDdlCandidates.push({
+              sql: resolved.sql,
+              baseLine: lit.startPosition.row + 1,
+            });
           }
         }
       } else if (pf.language === "python") {
@@ -1915,6 +2025,58 @@ export async function extractDataAccessAndSchemas(
         }
       }
     });
+
+    // E1-02: Parse embedded SQLite CREATE TABLE and ALTER TABLE ADD COLUMN statements
+    for (const cand of pendingEmbeddedDdlCandidates) {
+      for (const stmt of splitSqlStatementsWithLines(cand.sql, cand.baseLine)) {
+        const created = parseSqliteCreateTable(stmt.text);
+        if (created) {
+          if ("dynamicTableName" in created) {
+            warnings.push({
+              code: "dynamic_ddl",
+              file_path: pf.path,
+              line: stmt.startLine,
+              message: `Interpolated table name in CREATE TABLE statement at ${pf.path}:${stmt.startLine}`,
+            });
+            continue;
+          }
+          const tblKey = created.name;
+          if (!embeddedSqliteTables.has(tblKey)) {
+            embeddedSqliteTables.set(tblKey, {
+              name: created.name,
+              schema: created.schema,
+              columns: created.columns,
+              rls_enabled: false,
+              rls_forced: false,
+              file_path: pf.path,
+              dialect: "sqlite",
+              source_kind: "embedded_ts",
+              ...(created.temporary ? { temporary: true } : {}),
+            });
+          }
+          continue;
+        }
+
+        const altered = parseSqliteAlterAddColumn(stmt.text);
+        if (altered) {
+          if ("dynamicTableName" in altered) {
+            warnings.push({
+              code: "dynamic_ddl",
+              file_path: pf.path,
+              line: stmt.startLine,
+              message: `Interpolated table name in ALTER TABLE statement at ${pf.path}:${stmt.startLine}`,
+            });
+            continue;
+          }
+          pendingEmbeddedAlters.push({
+            tableName: altered.tableName,
+            column: altered.column,
+            filePath: pf.path,
+            line: stmt.startLine,
+          });
+        }
+      }
+    }
 
     // Parse collected SQLite `.prepare(...)` / `.exec(...)` statements
     for (const sq of pendingSqliteSql) {
@@ -2169,12 +2331,28 @@ export async function extractDataAccessAndSchemas(
     }
   }
   const {
-    tables: sqlTables,
+    tables: pgSqlTables,
     policies: sqlPolicies,
     excluded: excludedMigrations,
   } = await parseSqlMigrations(sqlFileInputs, {
     excludePatterns: options.config?.migrations?.exclude_patterns,
   });
+
+  // Apply in-code `ALTER TABLE ... ADD COLUMN` to embedded SQLite tables
+  for (const alt of pendingEmbeddedAlters) {
+    const targetTbl = embeddedSqliteTables.get(alt.tableName);
+    if (!targetTbl) continue;
+    if (!targetTbl.columns.some((c) => c.name === alt.column.name)) {
+      targetTbl.columns.push(alt.column);
+    }
+  }
+
+  const sqlTables = [...pgSqlTables, ...embeddedSqliteTables.values()].sort(
+    (a, b) =>
+      utf8Compare(a.dialect ?? "postgres", b.dialect ?? "postgres") ||
+      utf8Compare(a.schema ?? "", b.schema ?? "") ||
+      utf8Compare(a.name, b.name),
+  );
 
   // Deduplicate and sort external SDK calls
   const dedupSdk = new Map<string, ExternalSdkCall>();

@@ -874,3 +874,356 @@ export function classifySqlStatement(stmt: string): ClassifiedSqlStatement {
     writes: [],
   };
 }
+
+/**
+ * Column name pattern for marking credential/secret/encrypted columns with
+ * `sensitive_hint` (documented in schema doc; avoids NLP/LLM false positives
+ * like `name_token`, `token_count`, `max_tokens`, `prompt_tokens`).
+ */
+export const SENSITIVE_COLUMN_NAME_REGEX =
+  /password|passwd|secret|(?:access|refresh|auth|session|csrf|reset|verify|verification|id|bearer|oauth|jwt|api|recovery|invite)_token|token_hash|token_secret|api_?key|encrypted_|credential/i;
+
+export function detectSensitiveColumnHint(colName: string): string | undefined {
+  const m = SENSITIVE_COLUMN_NAME_REGEX.exec(colName);
+  return m && m[0] ? m[0].toLowerCase() : undefined;
+}
+
+export interface ParsedSqliteColumn {
+  name: string;
+  type: string;
+  nullable: boolean;
+  primary_key: boolean;
+  not_null: boolean;
+  unique: boolean;
+  references: string | null;
+  sensitive_hint?: string;
+}
+
+export interface ParsedSqliteCreateTable {
+  schema: string | null;
+  name: string;
+  temporary: boolean;
+  columns: ParsedSqliteColumn[];
+}
+
+export interface ParsedSqliteAlterAddColumn {
+  schema: string | null;
+  tableName: string;
+  column: ParsedSqliteColumn;
+}
+
+const COLUMN_CONSTRAINT_STARTERS = new Set([
+  "CONSTRAINT",
+  "PRIMARY",
+  "NOT",
+  "NULL",
+  "UNIQUE",
+  "CHECK",
+  "DEFAULT",
+  "COLLATE",
+  "REFERENCES",
+  "GENERATED",
+  "AS",
+]);
+
+const TABLE_CONSTRAINT_STARTERS = new Set([
+  "CONSTRAINT",
+  "PRIMARY",
+  "UNIQUE",
+  "FOREIGN",
+  "CHECK",
+]);
+
+function splitTokensAtTopLevelCommas(tokens: readonly string[]): string[][] {
+  const parts: string[][] = [];
+  let cur: string[] = [];
+  let depth = 0;
+  for (const tok of tokens) {
+    if (tok === "(") {
+      depth++;
+      cur.push(tok);
+    } else if (tok === ")") {
+      if (depth > 0) depth--;
+      cur.push(tok);
+    } else if (tok === "," && depth === 0) {
+      if (cur.length > 0) parts.push(cur);
+      cur = [];
+    } else {
+      cur.push(tok);
+    }
+  }
+  if (cur.length > 0) parts.push(cur);
+  return parts;
+}
+
+export function parseSqliteColumnDef(
+  tokens: readonly string[],
+): ParsedSqliteColumn | null {
+  if (tokens.length === 0) return null;
+  const firstUpper = tokens[0]!.toUpperCase();
+  if (TABLE_CONSTRAINT_STARTERS.has(firstUpper)) {
+    return null;
+  }
+
+  const colName = unquoteSqlIdentifier(tokens[0]);
+  if (!colName) return null;
+
+  // Read optional type tokens until first column constraint starter at parenDepth 0
+  let i = 1;
+  const typeParts: string[] = [];
+  let depth = 0;
+  while (i < tokens.length) {
+    const tok = tokens[i]!;
+    if (tok === "(") {
+      depth++;
+      typeParts.push(tok);
+      i++;
+      continue;
+    }
+    if (tok === ")") {
+      if (depth > 0) depth--;
+      typeParts.push(tok);
+      i++;
+      continue;
+    }
+    if (depth === 0 && COLUMN_CONSTRAINT_STARTERS.has(tok.toUpperCase())) {
+      break;
+    }
+    typeParts.push(tok);
+    i++;
+  }
+
+  const rawType = typeParts
+    .join(" ")
+    .replace(/\s*\(\s*/g, "(")
+    .replace(/\s*\)/g, ")")
+    .replace(/\s*,\s*/g, ", ")
+    .trim();
+  const colType = rawType.length > 0 ? rawType : "ANY";
+
+  let primaryKey = false;
+  let notNull = false;
+  let unique = false;
+  let references: string | null = null;
+
+  let cDepth = 0;
+  for (let j = i; j < tokens.length; j++) {
+    const tok = tokens[j]!;
+    if (tok === "(") {
+      cDepth++;
+      continue;
+    }
+    if (tok === ")") {
+      if (cDepth > 0) cDepth--;
+      continue;
+    }
+    if (cDepth !== 0) continue;
+
+    const up = tok.toUpperCase();
+    if (up === "PRIMARY" && tokens[j + 1]?.toUpperCase() === "KEY") {
+      primaryKey = true;
+      j++;
+    } else if (up === "NOT" && tokens[j + 1]?.toUpperCase() === "NULL") {
+      notNull = true;
+      j++;
+    } else if (up === "UNIQUE") {
+      unique = true;
+    } else if (up === "REFERENCES") {
+      const refTbl = readTableRef(tokens, j + 1);
+      if (refTbl) {
+        let refStr = refTbl.table;
+        let k = refTbl.nextIdx;
+        if (tokens[k] === "(") {
+          const refCols: string[] = [];
+          k++;
+          while (k < tokens.length && tokens[k] !== ")") {
+            if (tokens[k] !== ",") {
+              const rc = unquoteSqlIdentifier(tokens[k]);
+              if (rc) refCols.push(rc);
+            }
+            k++;
+          }
+          if (refCols.length > 0) {
+            refStr = `${refStr}(${refCols.join(", ")})`;
+          }
+        }
+        references = refStr;
+      }
+    }
+  }
+
+  const hint = detectSensitiveColumnHint(colName);
+  return {
+    name: colName,
+    type: colType,
+    nullable: !notNull && !primaryKey,
+    primary_key: primaryKey,
+    not_null: notNull,
+    unique,
+    references,
+    ...(hint ? { sensitive_hint: hint } : {}),
+  };
+}
+
+/**
+ * Parses a SQLite `CREATE [TEMP|TEMPORARY] TABLE [IF NOT EXISTS] [schema.]name (...)`
+ * statement into table metadata + column definitions.
+ * Returns `{ dynamicTableName: true }` when the table name is a `$N` placeholder
+ * produced by an unresolved template interpolation.
+ */
+export function parseSqliteCreateTable(
+  stmtText: string,
+): ParsedSqliteCreateTable | { dynamicTableName: true } | null {
+  const tokens = tokenizeSqlStatement(stmtText);
+  if (tokens.length < 4 || tokens[0]?.toUpperCase() !== "CREATE") {
+    return null;
+  }
+
+  let i = 1;
+  let temporary = false;
+  while (i < tokens.length) {
+    const up = tokens[i]!.toUpperCase();
+    if (up === "TEMP" || up === "TEMPORARY") {
+      temporary = true;
+      i++;
+      continue;
+    }
+    break;
+  }
+
+  if (tokens[i]?.toUpperCase() !== "TABLE") {
+    return null;
+  }
+  i++;
+
+  if (
+    tokens[i]?.toUpperCase() === "IF" &&
+    tokens[i + 1]?.toUpperCase() === "NOT" &&
+    tokens[i + 2]?.toUpperCase() === "EXISTS"
+  ) {
+    i += 3;
+  }
+
+  // Detect interpolated table name placeholder `$1`
+  const nameRaw = tokens[i];
+  if (!nameRaw) return null;
+  if (
+    nameRaw.startsWith("$") ||
+    (tokens[i + 1] === "." && tokens[i + 2]?.startsWith("$"))
+  ) {
+    return { dynamicTableName: true };
+  }
+
+  const tblRef = readTableRef(tokens, i);
+  if (!tblRef) return null;
+  i = tblRef.nextIdx;
+
+  // Must have a `(...)` column body (skip `CREATE TABLE x AS SELECT ...`)
+  if (tokens[i] !== "(") {
+    return null;
+  }
+
+  // Find matching closing `)` for column body
+  let depth = 0;
+  let closeIdx = -1;
+  for (let k = i; k < tokens.length; k++) {
+    if (tokens[k] === "(") depth++;
+    else if (tokens[k] === ")") {
+      depth--;
+      if (depth === 0) {
+        closeIdx = k;
+        break;
+      }
+    }
+  }
+  if (closeIdx < 0) return null;
+
+  const bodyTokens = tokens.slice(i + 1, closeIdx);
+  const items = splitTokensAtTopLevelCommas(bodyTokens);
+  const columns: ParsedSqliteColumn[] = [];
+  const tablePkCols = new Set<string>();
+
+  for (const item of items) {
+    if (item.length === 0) continue;
+    const head = item[0]!.toUpperCase();
+    if (head === "PRIMARY" && item[1]?.toUpperCase() === "KEY" && item[2] === "(") {
+      for (let k = 3; k < item.length && item[k] !== ")"; k++) {
+        if (item[k] !== ",") {
+          const pkCol = unquoteSqlIdentifier(item[k]);
+          if (pkCol) tablePkCols.add(pkCol);
+        }
+      }
+      continue;
+    }
+    if (TABLE_CONSTRAINT_STARTERS.has(head)) {
+      continue;
+    }
+    const parsedCol = parseSqliteColumnDef(item);
+    if (parsedCol) {
+      columns.push(parsedCol);
+    }
+  }
+
+  if (tablePkCols.size > 0) {
+    for (const c of columns) {
+      if (tablePkCols.has(c.name)) {
+        c.primary_key = true;
+        c.nullable = false;
+      }
+    }
+  }
+
+  return {
+    schema: tblRef.schema,
+    name: tblRef.table,
+    temporary,
+    columns,
+  };
+}
+
+/**
+ * Parses a SQLite `ALTER TABLE [schema.]name ADD [COLUMN] <colDef>` statement.
+ */
+export function parseSqliteAlterAddColumn(
+  stmtText: string,
+): ParsedSqliteAlterAddColumn | { dynamicTableName: true } | null {
+  const tokens = tokenizeSqlStatement(stmtText);
+  if (
+    tokens.length < 5 ||
+    tokens[0]?.toUpperCase() !== "ALTER" ||
+    tokens[1]?.toUpperCase() !== "TABLE"
+  ) {
+    return null;
+  }
+
+  const nameRaw = tokens[2];
+  if (!nameRaw) return null;
+  if (
+    nameRaw.startsWith("$") ||
+    (tokens[3] === "." && tokens[4]?.startsWith("$"))
+  ) {
+    return { dynamicTableName: true };
+  }
+
+  const tblRef = readTableRef(tokens, 2);
+  if (!tblRef) return null;
+
+  let i = tblRef.nextIdx;
+  if (tokens[i]?.toUpperCase() !== "ADD") {
+    return null;
+  }
+  i++;
+  if (tokens[i]?.toUpperCase() === "COLUMN") {
+    i++;
+  }
+
+  const colTokens = tokens.slice(i).filter((t) => t !== ";");
+  const column = parseSqliteColumnDef(colTokens);
+  if (!column) return null;
+
+  return {
+    schema: tblRef.schema,
+    tableName: tblRef.table,
+    column,
+  };
+}

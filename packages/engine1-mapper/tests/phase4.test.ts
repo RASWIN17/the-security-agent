@@ -556,6 +556,8 @@ describe("Phase 4: Data Access, Cyclic DB Tracing, Schemas (Prisma & libpg-query
         rls_enabled: true,
         rls_forced: false,
         file_path: "migrations/001_init.sql",
+        dialect: "postgres",
+        source_kind: "sql_file",
         columns: [
           { name: "id", type: "uuid", nullable: false, primary_key: true },
           { name: "tenant_id", type: "uuid", nullable: false, primary_key: false },
