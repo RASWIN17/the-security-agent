@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { UNTRUSTED_DATA_NOTICE } from "../utils/sanitize.js";
 
-export const ARCHITECTURE_SCHEMA_VERSION = "4.4.0" as const;
+export const ARCHITECTURE_SCHEMA_VERSION = "4.5.0" as const;
 
 export const UNIVERSAL_CATEGORY_IDS = [
   "U1_ACCESS_CONTROL",
@@ -259,6 +259,7 @@ export const ArchitectureOutputSchema = z.object({
   unmapped_surface_warnings: z.array(UnmappedSurfaceWarningSchema),
   non_runtime_summary: z.record(z.string(), z.number().int().nonnegative()).default({}),
   non_runtime_env_vars: z.array(NonRuntimeEnvVarSchema).default([]),
+  compatibility_warnings: z.array(z.string()).optional(),
   tables: z.array(ArchitectureTableMetadataSchema).optional(),
   requirements: z.array(RequirementSchema),
 });

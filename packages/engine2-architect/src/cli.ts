@@ -188,6 +188,15 @@ export function runCli(
     writeAtomicUtf8Lf(args.repo, "security-architecture.json", jsonText);
     writeAtomicUtf8Lf(args.repo, "security-architecture.md", mdText);
 
+    if (
+      architecture.compatibility_warnings &&
+      architecture.compatibility_warnings.length > 0
+    ) {
+      for (const warn of architecture.compatibility_warnings) {
+        streams.stderr(`[engine2-architect] WARN (COMPAT_MODE): ${warn}`);
+      }
+    }
+
     const summary = {
       schema_version: architecture.schema_version,
       architecture_hash: architecture.architecture_hash,

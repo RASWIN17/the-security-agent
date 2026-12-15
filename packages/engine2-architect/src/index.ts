@@ -34,6 +34,8 @@ export {
   Engine1StructuralMapSchema,
   parseEngine1StructuralMap,
   loadEngine1StructuralMap,
+  isLegacyEngine1SchemaVersion,
+  getEngine1CompatibilityWarnings,
   type Engine1InputErrorCode,
   type Engine1Ecosystem,
   type Engine1Framework,

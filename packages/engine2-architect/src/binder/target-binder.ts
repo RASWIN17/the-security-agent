@@ -12,9 +12,10 @@ import {
   type SqlTableTarget,
   type TargetScope,
 } from "../schemas/architecture-output.js";
-import type {
-  Engine1StructuralMap,
-  LoadedEngine1Map,
+import {
+  getEngine1CompatibilityWarnings,
+  type Engine1StructuralMap,
+  type LoadedEngine1Map,
 } from "../schemas/engine1-input.js";
 import { loadAsvsCatalog } from "../data/asvs-loader.js";
 import type { RouteOverridesMap } from "../config.js";
@@ -983,6 +984,10 @@ export function compileSecurityArchitecture(
     REQUIREMENT_CATALOG,
   );
 
+  const compatibilityWarnings = getEngine1CompatibilityWarnings(
+    loaded.map.schema_version,
+  );
+
   const draftWithoutHash = {
     schema_version: ARCHITECTURE_SCHEMA_VERSION,
     untrusted_data_notice: UNTRUSTED_DATA_NOTICE,
@@ -995,6 +1000,9 @@ export function compileSecurityArchitecture(
     unmapped_surface_warnings: allWarnings,
     non_runtime_summary: features.non_runtime_summary,
     non_runtime_env_vars: features.non_runtime_env_vars,
+    ...(compatibilityWarnings.length > 0
+      ? { compatibility_warnings: sortStrings(compatibilityWarnings) }
+      : {}),
     ...(features.table_metadata.length > 0
       ? { tables: features.table_metadata }
       : {}),

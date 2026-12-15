@@ -378,6 +378,23 @@ export interface LoadedEngine1Map {
   sourceStructuralHash: string;
 }
 
+export function isLegacyEngine1SchemaVersion(schemaVersion: string): boolean {
+  const m = /^(\d+)\.(\d+)\.(\d+)$/.exec(schemaVersion);
+  if (!m) return false;
+  const major = Number.parseInt(m[1]!, 10);
+  const minor = Number.parseInt(m[2]!, 10);
+  return major === 1 && minor < 2;
+}
+
+export function getEngine1CompatibilityWarnings(schemaVersion: string): string[] {
+  if (!isLegacyEngine1SchemaVersion(schemaVersion)) {
+    return [];
+  }
+  return [
+    `Input Engine 1 structural-map schema_version ${schemaVersion} is older than 1.2.0; running in degraded compatibility mode without Engine 1 1.2.0 additive metadata (non_runtime flags, SQL dialect/columns, guard_details, direct_db_operations, os_command_calls, realtime, auth_sdk_calls).`,
+  ];
+}
+
 const REQUIRED_UPGRADE_KEYS = new Set([
   "directives",
   "packages",

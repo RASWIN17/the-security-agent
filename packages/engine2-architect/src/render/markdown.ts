@@ -127,6 +127,15 @@ export function renderArchitectureMarkdown(output: ArchitectureOutput): string {
   lines.push(`| Catalog Fingerprint | \`${output.catalog_fingerprint}\` |`);
   lines.push("");
 
+  if (output.compatibility_warnings && output.compatibility_warnings.length > 0) {
+    lines.push("### Schema Compatibility Warnings");
+    lines.push("");
+    for (const warn of output.compatibility_warnings) {
+      lines.push(`- ${escapeMarkdown(warn)}`);
+    }
+    lines.push("");
+  }
+
   // Domain & Assurance Level Summary
   const dc = output.domain_classification;
   lines.push("## 2. Domain & Assurance Level Summary");

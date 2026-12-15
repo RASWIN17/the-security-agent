@@ -1,7 +1,7 @@
 {
   "name": "@secplan/engine2-architect",
-  "version": "4.4.0",
-  "description": "Engine 2 (v4.4) — Deterministic multi-language security architecture & ASVS 5.0.0 specification engine",
+  "version": "4.5.0",
+  "description": "Engine 2 (v4.5) — Deterministic multi-language security architecture & ASVS 5.0.0 specification engine",
   "type": "module",
   "engines": {
     "node": ">=24.0.0"
