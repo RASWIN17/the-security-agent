@@ -1227,3 +1227,118 @@ export function parseSqliteAlterAddColumn(
     column,
   };
 }
+
+export interface AnalyzedSqlFunctionBody {
+  classification: "write" | "read" | "unknown";
+  reads: string[];
+  writes: string[];
+}
+
+/**
+ * Classifies a Postgres SQL / PL/pgSQL `CREATE FUNCTION` body into
+ * `"write"` (any INSERT/UPDATE/DELETE/REPLACE), `"read"` (SELECT only),
+ * or `"unknown"`, returning the touched table names.
+ */
+export function analyzePlpgsqlFunctionBody(
+  bodyText: string,
+): AnalyzedSqlFunctionBody {
+  const reads = new Set<string>();
+  const writes = new Set<string>();
+
+  const rawChunks = splitSqlStatementsWithLines(bodyText, 1);
+
+  for (const chunk of rawChunks) {
+    const tokens = tokenizeSqlStatement(chunk.text);
+    if (tokens.length === 0) continue;
+
+    // Strip leading PL/pgSQL control-flow / block wrappers to reach the embedded SQL statement
+    let idx = 0;
+    let changed = true;
+    while (changed && idx < tokens.length) {
+      changed = false;
+      const up = tokens[idx]!.toUpperCase();
+
+      if (up === "DECLARE") {
+        // Skip forward to `BEGIN`
+        let b = idx + 1;
+        while (b < tokens.length && tokens[b]!.toUpperCase() !== "BEGIN") b++;
+        if (b < tokens.length) {
+          idx = b + 1;
+          changed = true;
+          continue;
+        }
+        idx = tokens.length;
+        break;
+      }
+      if (up === "BEGIN" || up === "LOOP" || up === "ELSE") {
+        idx++;
+        changed = true;
+        continue;
+      }
+      if (up === "IF" || up === "ELSIF" || up === "ELSEIF") {
+        let t = idx + 1;
+        while (t < tokens.length && tokens[t]!.toUpperCase() !== "THEN") t++;
+        if (t < tokens.length) {
+          idx = t + 1;
+          changed = true;
+          continue;
+        }
+      }
+      if (up === "RETURN" && tokens[idx + 1]?.toUpperCase() === "QUERY") {
+        idx += 2;
+        changed = true;
+        continue;
+      }
+      if (up === "PERFORM") {
+        // `PERFORM pg_advisory_xact_lock(...)` — not a table write
+        idx = tokens.length;
+        break;
+      }
+      if (
+        up === "END" ||
+        up === "RETURN" ||
+        up === "RAISE" ||
+        up === "GET" ||
+        up === "EXIT" ||
+        up === "CONTINUE"
+      ) {
+        idx = tokens.length;
+        break;
+      }
+      // PL/pgSQL variable assignment `v_x := ...`
+      if (tokens[idx + 1] === ":" && tokens[idx + 2] === "=") {
+        idx = tokens.length;
+        break;
+      }
+      if (tokens[idx + 1] === ":=") {
+        idx = tokens.length;
+        break;
+      }
+    }
+
+    if (idx >= tokens.length) continue;
+    const slicedStmt = tokens.slice(idx).join(" ");
+    const classified = classifySqlStatement(slicedStmt);
+    if (classified.category === "write") {
+      for (const w of classified.writes) writes.add(w);
+      for (const r of classified.reads) reads.add(r);
+    } else if (classified.category === "read") {
+      for (const r of classified.reads) reads.add(r);
+    }
+  }
+
+  const sortedWrites = sortUtf8([...writes]);
+  const sortedReads = sortUtf8([...reads]);
+  const classification: "write" | "read" | "unknown" =
+    sortedWrites.length > 0
+      ? "write"
+      : sortedReads.length > 0
+        ? "read"
+        : "unknown";
+
+  return {
+    classification,
+    reads: sortedReads,
+    writes: sortedWrites,
+  };
+}

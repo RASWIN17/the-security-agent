@@ -169,6 +169,8 @@ export {
   extractDataAccessAndSchemas,
   type DbOrmKind,
   type DirectDbOperation,
+  type RouteRpcCall,
+  type RouteDbAccessDetail,
   type SchemaDdlRecord,
   type DbDynamicRecord,
   type EntryPointDataTrace,

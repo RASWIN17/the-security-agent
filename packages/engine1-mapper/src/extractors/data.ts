@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { Node } from "web-tree-sitter";
+import type { Node, Tree } from "web-tree-sitter";
 import {
   isRollbackMigrationPath,
   type Engine1Config,
@@ -17,11 +17,17 @@ import type { WorkspaceGraph } from "../resolver.js";
 import { normalizeLF, sortUtf8, utf8Compare } from "../utils/determinism.js";
 import type { RouteEntryPoint } from "./routes.js";
 import {
+  analyzePlpgsqlFunctionBody,
   classifySqlStatement,
   parseSqliteAlterAddColumn,
   parseSqliteCreateTable,
   splitSqlStatementsWithLines,
+  type AnalyzedSqlFunctionBody,
 } from "./sql-statements.js";
+import {
+  buildSupabaseWorkspaceTracker,
+  type SupabaseClientRole,
+} from "./supabase-clients.js";
 import type { FileParseResult } from "./symbols.js";
 
 export type DbOrmKind =
@@ -49,6 +55,20 @@ export interface DirectDbOperation {
   operation: "read" | "write";
   target: string;
   start_line: number;
+  kind?: "table" | "rpc";
+  client_role?: SupabaseClientRole;
+}
+
+export interface RouteRpcCall {
+  fn: string;
+  client_role: SupabaseClientRole;
+  classification?: "write" | "read" | "unknown";
+}
+
+export interface RouteDbAccessDetail {
+  target: string;
+  kind?: "table" | "rpc";
+  client_role?: SupabaseClientRole;
 }
 
 export interface SchemaDdlRecord {
@@ -72,6 +92,9 @@ export interface EntryPointDataTrace {
   handler_symbol_id: string;
   db_reads: string[];
   db_writes: string[];
+  db_rpc?: RouteRpcCall[];
+  db_read_details?: RouteDbAccessDetail[];
+  db_write_details?: RouteDbAccessDetail[];
   db_ddl?: SchemaDdlRecord[];
   db_dynamic?: DbDynamicRecord[];
   traced_symbols: string[];
@@ -820,10 +843,12 @@ export async function parseSqlMigrations(
   tables: SqlTable[];
   policies: SqlPolicy[];
   excluded: ExcludedEntry[];
+  functions: Map<string, AnalyzedSqlFunctionBody>;
 }> {
   const tablesByKey = new Map<string, SqlTable>();
   const droppedColumnsByKey = new Map<string, Set<string>>();
   const policiesByKey = new Map<string, SqlPolicy>();
+  const functionsByName = new Map<string, AnalyzedSqlFunctionBody>();
   const excluded: ExcludedEntry[] = [];
 
   const forwardFiles: Array<{ path: string; content: string }> = [];
@@ -1028,6 +1053,54 @@ export async function parseSqlMigrations(
             const tableName = parts[parts.length - 2]!;
             policiesByKey.delete(`${tableName.toLowerCase()}\0${policyName}`);
           }
+        } else if (ds.removeType === "OBJECT_FUNCTION") {
+          for (const obj of ds.objects ?? []) {
+            const owa = (obj as { ObjectWithArgs?: { objname?: Array<{ String?: { sval?: string } }> } })
+              .ObjectWithArgs;
+            const fnParts = (owa?.objname ?? [])
+              .map((p) => p.String?.sval)
+              .filter((s): s is string => typeof s === "string" && s.length > 0);
+            if (fnParts.length > 0) {
+              functionsByName.delete(fnParts[fnParts.length - 1]!.toLowerCase());
+            }
+          }
+        }
+      } else if ("CreateFunctionStmt" in stmt && stmt["CreateFunctionStmt"]) {
+        const cfs = stmt["CreateFunctionStmt"] as {
+          funcname?: Array<{ String?: { sval?: string } }>;
+          options?: Array<{
+            DefElem?: {
+              defname?: string;
+              arg?: {
+                List?: { items?: Array<{ String?: { sval?: string } }> };
+                String?: { sval?: string };
+              };
+            };
+          }>;
+        };
+        const fnParts = (cfs.funcname ?? [])
+          .map((p) => p.String?.sval)
+          .filter((s): s is string => typeof s === "string" && s.length > 0);
+        const fnName = fnParts[fnParts.length - 1];
+        if (fnName) {
+          let bodyText = "";
+          for (const opt of cfs.options ?? []) {
+            const de = opt.DefElem;
+            if (!de || de.defname !== "as" || !de.arg) continue;
+            if (de.arg.String?.sval) {
+              bodyText += "\n" + de.arg.String.sval;
+            } else if (de.arg.List?.items) {
+              for (const item of de.arg.List.items) {
+                if (item.String?.sval) bodyText += "\n" + item.String.sval;
+              }
+            }
+          }
+          if (bodyText.trim().length > 0) {
+            functionsByName.set(
+              fnName.toLowerCase(),
+              analyzePlpgsqlFunctionBody(bodyText),
+            );
+          }
         }
       } else if ("CreatePolicyStmt" in stmt && stmt["CreatePolicyStmt"]) {
         const cps = stmt["CreatePolicyStmt"] as {
@@ -1084,7 +1157,7 @@ export async function parseSqlMigrations(
       utf8Compare(a.file_path, b.file_path),
   );
 
-  return { tables, policies, excluded };
+  return { tables, policies, excluded, functions: functionsByName };
 }
 
 function classifySdkPackage(
@@ -1220,12 +1293,34 @@ export async function extractDataAccessAndSchemas(
   const drizzleTableVarToSqlName = new Map<string, string>();
   const walkedByPath = new Map(graph.files.map((f) => [f.path, f]));
   const embeddedSqliteTables = new Map<string, SqlTable>();
+  const directRpcBySymbol = new Map<string, RouteRpcCall[]>();
   const pendingEmbeddedAlters: Array<{
     tableName: string;
     column: SqlColumn;
     filePath: string;
     line: number;
   }> = [];
+
+  // Parse forward `.sql` migrations FIRST so `.rpc("fn")` can classify Postgres `CREATE FUNCTION` bodies
+  const sqlFileInputs: Array<{ path: string; content: string }> = [];
+  for (const f of graph.files) {
+    if (f.skipParse) continue;
+    if (/\.sql$/i.test(f.path)) {
+      const safeAbs = jail.assertExistingInsideJail(f.path);
+      sqlFileInputs.push({
+        path: f.path,
+        content: fs.readFileSync(safeAbs, "utf8"),
+      });
+    }
+  }
+  const {
+    tables: pgSqlTables,
+    policies: sqlPolicies,
+    excluded: excludedMigrations,
+    functions: sqlFunctions,
+  } = await parseSqlMigrations(sqlFileInputs, {
+    excludePatterns: options.config?.migrations?.exclude_patterns,
+  });
 
   // Map inline anonymous handlers by file -> line -> handler_symbol_id
   const anonHandlersByFile = new Map<string, Map<number, string>>();
@@ -1241,19 +1336,28 @@ export async function extractDataAccessAndSchemas(
     }
   }
 
-  // Pre-pass: collect Drizzle table variable -> SQL table name mappings across TS/JS files
-  for (const pf of graph.parsed_files) {
-    if (
-      pf.language !== "typescript" &&
-      pf.language !== "tsx" &&
-      pf.language !== "javascript"
-    ) {
-      continue;
-    }
-    const absSafe = jail.assertExistingInsideJail(pf.path);
-    const source = fs.readFileSync(absSafe, "utf8");
-    await codeParser.withParsedTree(source, pf.language, (parsed) => {
-      for (const vd of parsed.tree.rootNode.descendantsOfType("variable_declarator")) {
+  // Parse JS/TS files ONCE and share trees across Drizzle pre-pass, Supabase client tracker, and main pass
+  const tsParsedList: Array<{ pf: FileParseResult; tree: Tree; root: Node }> = [];
+  const tsParsedByPath = new Map<string, { pf: FileParseResult; tree: Tree; root: Node }>();
+
+  try {
+    for (const pf of graph.parsed_files) {
+      if (
+        pf.language !== "typescript" &&
+        pf.language !== "tsx" &&
+        pf.language !== "javascript"
+      ) {
+        continue;
+      }
+      const absSafe = jail.assertExistingInsideJail(pf.path);
+      const source = fs.readFileSync(absSafe, "utf8");
+      const parsed = await codeParser.parse(source, pf.language);
+      const bundle = { pf, tree: parsed.tree, root: parsed.tree.rootNode };
+      tsParsedList.push(bundle);
+      tsParsedByPath.set(pf.path, bundle);
+
+      // Drizzle table variable -> SQL table name mapping
+      for (const vd of bundle.root.descendantsOfType("variable_declarator")) {
         if (!vd) continue;
         const nameNode = vd.childForFieldName("name");
         const valNode = vd.childForFieldName("value");
@@ -1270,67 +1374,86 @@ export async function extractDataAccessAndSchemas(
           drizzleTableVarToSqlName.set(nameNode.text, sqlName);
         }
       }
-    });
-  }
-
-  // Main AST pass over code files for DB operations + external SDK calls
-  for (const pf of graph.parsed_files) {
-    const absSafe = jail.assertExistingInsideJail(pf.path);
-    const source = fs.readFileSync(absSafe, "utf8");
-    const anonMap = anonHandlersByFile.get(pf.path) ?? new Map<number, string>();
-
-    // Track imported external SDK bindings in this file
-    const sdkBindings = new Map<
-      string,
-      { provider: ExternalSdkProvider; sdk_package: string }
-    >();
-    const hasDrizzleImport = pf.imports.some(
-      (i) => i.specifier !== null && i.specifier.startsWith("drizzle-orm"),
-    );
-    const hasSqlAlchemyImport = pf.imports.some(
-      (i) => i.specifier !== null && i.specifier.startsWith("sqlalchemy"),
-    );
-    const hasSqliteImport = pf.imports.some(
-      (i) => i.specifier !== null && SQL_DRIVER_IMPORTS.has(i.specifier),
-    );
-    const isRuntimeTsJsFile =
-      (pf.language === "typescript" ||
-        pf.language === "tsx" ||
-        pf.language === "javascript") &&
-      !walkedByPath.get(pf.path)?.nonRuntime &&
-      !isTestOrFixtureFile(pf.path);
-    const seenEmbeddedSqlNodeStarts = new Set<number>();
-    const pendingEmbeddedDdlCandidates: Array<{
-      sql: string;
-      baseLine: number;
-    }> = [];
-
-    for (const imp of pf.imports) {
-      if (!imp.specifier || !imp.local_name) continue;
-      const classified = classifySdkPackage(imp.specifier);
-      if (classified) {
-        sdkBindings.set(imp.local_name, classified);
-      }
     }
 
-    const pendingRawSql: Array<{
-      sql: string;
-      symbolId: string;
-      startLine: number;
-      orm: DbOrmKind;
-    }> = [];
-    const pendingSqliteSql: Array<{
-      sql: string;
-      symbolId: string;
-      startLine: number;
-      sqlBaseLine: number;
-      hasUnresolvedInterpolation: boolean;
-      rawExpression: string;
-    }> = [];
-    const dbInstantiatingSymbols = new Set<string>();
+    // E1-04: Build workspace-wide Supabase client tracker (static + dynamic imports, helpers, runtime constructor-injected stores)
+    const supabaseTracker = buildSupabaseWorkspaceTracker(
+      tsParsedList,
+      graph,
+      walkedByPath,
+    );
+    for (const dw of supabaseTracker.dynamicImportWarnings) {
+      const dynRec: DbDynamicRecord = {
+        file: dw.file,
+        line: dw.line,
+        symbol_id: dw.symbol_id,
+        expression: dw.expression,
+      };
+      dbDynamic.push(dynRec);
+      let dList = dynamicBySymbol.get(dw.symbol_id);
+      if (!dList) {
+        dList = [];
+        dynamicBySymbol.set(dw.symbol_id, dList);
+      }
+      dList.push(dynRec);
+      warnings.push(dw.warning);
+    }
 
-    await codeParser.withParsedTree(source, pf.language, (parsed) => {
-      const root = parsed.tree.rootNode;
+    // Main AST pass over code files for DB operations + external SDK calls
+    for (const pf of graph.parsed_files) {
+      const anonMap = anonHandlersByFile.get(pf.path) ?? new Map<number, string>();
+
+      // Track imported external SDK bindings in this file
+      const sdkBindings = new Map<
+        string,
+        { provider: ExternalSdkProvider; sdk_package: string }
+      >();
+      const hasDrizzleImport = pf.imports.some(
+        (i) => i.specifier !== null && i.specifier.startsWith("drizzle-orm"),
+      );
+      const hasSqlAlchemyImport = pf.imports.some(
+        (i) => i.specifier !== null && i.specifier.startsWith("sqlalchemy"),
+      );
+      const hasSqliteImport = pf.imports.some(
+        (i) => i.specifier !== null && SQL_DRIVER_IMPORTS.has(i.specifier),
+      );
+      const isRuntimeTsJsFile =
+        (pf.language === "typescript" ||
+          pf.language === "tsx" ||
+          pf.language === "javascript") &&
+        !walkedByPath.get(pf.path)?.nonRuntime &&
+        !isTestOrFixtureFile(pf.path);
+      const seenEmbeddedSqlNodeStarts = new Set<number>();
+      const pendingEmbeddedDdlCandidates: Array<{
+        sql: string;
+        baseLine: number;
+      }> = [];
+
+      for (const imp of pf.imports) {
+        if (!imp.specifier || !imp.local_name) continue;
+        const classified = classifySdkPackage(imp.specifier);
+        if (classified) {
+          sdkBindings.set(imp.local_name, classified);
+        }
+      }
+
+      const pendingRawSql: Array<{
+        sql: string;
+        symbolId: string;
+        startLine: number;
+        orm: DbOrmKind;
+      }> = [];
+      const pendingSqliteSql: Array<{
+        sql: string;
+        symbolId: string;
+        startLine: number;
+        sqlBaseLine: number;
+        hasUnresolvedInterpolation: boolean;
+        rawExpression: string;
+      }> = [];
+      const dbInstantiatingSymbols = new Set<string>();
+
+      const analyzeRoot = (root: Node): void => {
 
       // Track instances constructed from SDK classes/factories (`const stripe = new Stripe(...)`, `const s3 = new S3Client(...)`, `client = boto3.client("s3")`),
       // local RegExp / SQLite DB variables, and class `this.<prop>` default string fields (`private readonly tableName = "..."`).
@@ -1708,10 +1831,21 @@ export async function extractDataAccessAndSchemas(
                   const sepIdx = enclosingId.indexOf("::");
                   const qual = sepIdx >= 0 ? enclosingId.slice(sepIdx + 2) : enclosingId;
                   const clsName = qual.split(".")[0] ?? "";
-                  tableName = classStringProps.get(clsName)?.get(propKey) ?? null;
+                  tableName =
+                    supabaseTracker.resolveClassTableProp(pf.path, clsName, propKey) ??
+                    classStringProps.get(clsName)?.get(propKey) ??
+                    null;
                 }
               }
               if (tableName && tableName.trim().length > 0) {
+                const clientObjNode = innerFn.childForFieldName("object");
+                const clientInfo = clientObjNode
+                  ? supabaseTracker.resolveClientForReceiver(
+                      pf.path,
+                      clientObjNode,
+                      enclosingId,
+                    )
+                  : { tracked: false, role: "unknown" as SupabaseClientRole, origin: "untracked" as const };
                 directOps.push({
                   symbol_id: enclosingId,
                   file_path: pf.path,
@@ -1719,6 +1853,8 @@ export async function extractDataAccessAndSchemas(
                   operation: propName === "select" ? "read" : "write",
                   target: `supabase:${tableName.trim()}`,
                   start_line: startLine,
+                  kind: "table",
+                  ...(clientInfo.tracked ? { client_role: clientInfo.role } : {}),
                 });
                 continue;
               }
@@ -1729,14 +1865,81 @@ export async function extractDataAccessAndSchemas(
             const firstArg = argsNode.namedChildren.find((c): c is Node => c !== null);
             const fnName = firstArg ? unquoteNode(firstArg) : null;
             if (fnName && fnName.trim().length > 0) {
-              directOps.push({
-                symbol_id: enclosingId,
-                file_path: pf.path,
-                orm: "supabase",
-                operation: "write",
-                target: `supabase_rpc:${fnName.trim()}`,
-                start_line: startLine,
+              const cleanFn = fnName.trim();
+              const clientInfo = supabaseTracker.resolveClientForReceiver(
+                pf.path,
+                obj,
+                enclosingId,
+              );
+              const sqlFn = sqlFunctions.get(cleanFn.toLowerCase());
+              const classification: "write" | "read" | "unknown" = sqlFn
+                ? sqlFn.classification
+                : "unknown";
+              const roleForRpc: SupabaseClientRole = clientInfo.tracked
+                ? clientInfo.role
+                : "unknown";
+
+              let rList = directRpcBySymbol.get(enclosingId);
+              if (!rList) {
+                rList = [];
+                directRpcBySymbol.set(enclosingId, rList);
+              }
+              rList.push({
+                fn: cleanFn,
+                client_role: roleForRpc,
+                classification,
               });
+
+              if (sqlFn && sqlFn.classification === "write") {
+                for (const wTbl of sqlFn.writes) {
+                  directOps.push({
+                    symbol_id: enclosingId,
+                    file_path: pf.path,
+                    orm: "supabase",
+                    operation: "write",
+                    target: `supabase:${wTbl}`,
+                    start_line: startLine,
+                    kind: "rpc",
+                    ...(clientInfo.tracked ? { client_role: clientInfo.role } : {}),
+                  });
+                }
+                for (const rTbl of sqlFn.reads) {
+                  directOps.push({
+                    symbol_id: enclosingId,
+                    file_path: pf.path,
+                    orm: "supabase",
+                    operation: "read",
+                    target: `supabase:${rTbl}`,
+                    start_line: startLine,
+                    kind: "rpc",
+                    ...(clientInfo.tracked ? { client_role: clientInfo.role } : {}),
+                  });
+                }
+              } else if (sqlFn && sqlFn.classification === "read") {
+                for (const rTbl of sqlFn.reads) {
+                  directOps.push({
+                    symbol_id: enclosingId,
+                    file_path: pf.path,
+                    orm: "supabase",
+                    operation: "read",
+                    target: `supabase:${rTbl}`,
+                    start_line: startLine,
+                    kind: "rpc",
+                    ...(clientInfo.tracked ? { client_role: clientInfo.role } : {}),
+                  });
+                }
+              } else if (!clientInfo.tracked && clientInfo.origin !== "uninstantiated_class") {
+                // Legacy untracked ambient `supabase.rpc("fn")` compatibility
+                directOps.push({
+                  symbol_id: enclosingId,
+                  file_path: pf.path,
+                  orm: "supabase",
+                  operation: "write",
+                  target: `supabase_rpc:${cleanFn}`,
+                  start_line: startLine,
+                  kind: "rpc",
+                });
+              }
               continue;
             }
           }
@@ -2103,7 +2306,18 @@ export async function extractDataAccessAndSchemas(
           }
         }
       }
-    });
+      };
+
+      const cachedTs = tsParsedByPath.get(pf.path);
+      if (cachedTs) {
+        analyzeRoot(cachedTs.root);
+      } else {
+        const absSafe = jail.assertExistingInsideJail(pf.path);
+        const source = fs.readFileSync(absSafe, "utf8");
+        await codeParser.withParsedTree(source, pf.language, (parsed) => {
+          analyzeRoot(parsed.tree.rootNode);
+        });
+      }
 
     // E1-02: Parse embedded SQLite CREATE TABLE and ALTER TABLE ADD COLUMN statements
     for (const cand of pendingEmbeddedDdlCandidates) {
@@ -2269,11 +2483,16 @@ export async function extractDataAccessAndSchemas(
       }
     }
   }
+  } finally {
+    for (const item of tsParsedList) {
+      item.tree.delete();
+    }
+  }
 
   // Deduplicate and sort direct DB operations
   const dedupOps = new Map<string, DirectDbOperation>();
   for (const op of directOps) {
-    const key = `${op.symbol_id}\0${op.orm}\0${op.operation}\0${op.target}\0${op.start_line}`;
+    const key = `${op.symbol_id}\0${op.orm}\0${op.operation}\0${op.target}\0${op.start_line}\0${op.kind ?? ""}\0${op.client_role ?? ""}`;
     if (!dedupOps.has(key)) {
       dedupOps.set(key, op);
     }
@@ -2283,7 +2502,8 @@ export async function extractDataAccessAndSchemas(
       utf8Compare(a.symbol_id, b.symbol_id) ||
       utf8Compare(a.operation, b.operation) ||
       utf8Compare(a.target, b.target) ||
-      a.start_line - b.start_line,
+      a.start_line - b.start_line ||
+      utf8Compare(a.client_role ?? "", b.client_role ?? ""),
   );
 
   // Build adjacency list and per-symbol direct read/write maps for cycle-safe transitive tracing
@@ -2299,6 +2519,8 @@ export async function extractDataAccessAndSchemas(
 
   const directReadsBySymbol = new Map<string, Set<string>>();
   const directWritesBySymbol = new Map<string, Set<string>>();
+  const directReadDetailsBySymbol = new Map<string, RouteDbAccessDetail[]>();
+  const directWriteDetailsBySymbol = new Map<string, RouteDbAccessDetail[]>();
   for (const op of sortedDirectOps) {
     const map = op.operation === "read" ? directReadsBySymbol : directWritesBySymbol;
     let set = map.get(op.symbol_id);
@@ -2307,6 +2529,23 @@ export async function extractDataAccessAndSchemas(
       map.set(op.symbol_id, set);
     }
     set.add(op.target);
+
+    if (op.client_role || op.kind === "rpc") {
+      const detMap =
+        op.operation === "read"
+          ? directReadDetailsBySymbol
+          : directWriteDetailsBySymbol;
+      let dList = detMap.get(op.symbol_id);
+      if (!dList) {
+        dList = [];
+        detMap.set(op.symbol_id, dList);
+      }
+      dList.push({
+        target: op.target,
+        ...(op.kind ? { kind: op.kind } : {}),
+        ...(op.client_role ? { client_role: op.client_role } : {}),
+      });
+    }
   }
 
   const entryPointTraces: EntryPointDataTrace[] = [];
@@ -2314,6 +2553,9 @@ export async function extractDataAccessAndSchemas(
     const visited = new Set<string>();
     const reads = new Set<string>();
     const writes = new Set<string>();
+    const routeRpcMap = new Map<string, RouteRpcCall>();
+    const routeReadDetMap = new Map<string, RouteDbAccessDetail>();
+    const routeWriteDetMap = new Map<string, RouteDbAccessDetail>();
     const routeDdlMap = new Map<string, SchemaDdlRecord>();
     const routeDynMap = new Map<string, DbDynamicRecord>();
     const stack: string[] = [ep.handler_symbol_id];
@@ -2330,6 +2572,18 @@ export async function extractDataAccessAndSchemas(
       const symWrites = directWritesBySymbol.get(curSym);
       if (symWrites) {
         for (const w of symWrites) writes.add(w);
+      }
+      for (const rpc of directRpcBySymbol.get(curSym) ?? []) {
+        const rk = `${rpc.fn}\0${rpc.client_role}\0${rpc.classification ?? ""}`;
+        if (!routeRpcMap.has(rk)) routeRpcMap.set(rk, rpc);
+      }
+      for (const rd of directReadDetailsBySymbol.get(curSym) ?? []) {
+        const dk = `${rd.target}\0${rd.kind ?? ""}\0${rd.client_role ?? ""}`;
+        if (!routeReadDetMap.has(dk)) routeReadDetMap.set(dk, rd);
+      }
+      for (const wd of directWriteDetailsBySymbol.get(curSym) ?? []) {
+        const dk = `${wd.target}\0${wd.kind ?? ""}\0${wd.client_role ?? ""}`;
+        if (!routeWriteDetMap.has(dk)) routeWriteDetMap.set(dk, wd);
       }
       const symDdl = runtimeDdlBySymbol.get(curSym);
       if (symDdl) {
@@ -2356,6 +2610,22 @@ export async function extractDataAccessAndSchemas(
       }
     }
 
+    const sortedRouteRpc = [...routeRpcMap.values()].sort(
+      (a, b) =>
+        utf8Compare(a.fn, b.fn) ||
+        utf8Compare(a.client_role, b.client_role) ||
+        utf8Compare(a.classification ?? "", b.classification ?? ""),
+    );
+    const sortDetails = (arr: RouteDbAccessDetail[]): RouteDbAccessDetail[] =>
+      arr.sort(
+        (a, b) =>
+          utf8Compare(a.target, b.target) ||
+          utf8Compare(a.kind ?? "", b.kind ?? "") ||
+          utf8Compare(a.client_role ?? "", b.client_role ?? ""),
+      );
+    const sortedReadDetails = sortDetails([...routeReadDetMap.values()]);
+    const sortedWriteDetails = sortDetails([...routeWriteDetMap.values()]);
+
     const sortedRouteDdl = [...routeDdlMap.values()].sort(
       (a, b) =>
         utf8Compare(a.file, b.file) ||
@@ -2375,6 +2645,9 @@ export async function extractDataAccessAndSchemas(
       handler_symbol_id: ep.handler_symbol_id,
       db_reads: sortUtf8([...reads]),
       db_writes: sortUtf8([...writes]),
+      ...(sortedRouteRpc.length > 0 ? { db_rpc: sortedRouteRpc } : {}),
+      ...(sortedReadDetails.length > 0 ? { db_read_details: sortedReadDetails } : {}),
+      ...(sortedWriteDetails.length > 0 ? { db_write_details: sortedWriteDetails } : {}),
       ...(sortedRouteDdl.length > 0 ? { db_ddl: sortedRouteDdl } : {}),
       ...(sortedRouteDyn.length > 0 ? { db_dynamic: sortedRouteDyn } : {}),
       traced_symbols: sortUtf8([...visited]),
@@ -2396,26 +2669,6 @@ export async function extractDataAccessAndSchemas(
     (a, b) =>
       utf8Compare(a.file_path, b.file_path) || utf8Compare(a.name, b.name),
   );
-
-  // Parse `.sql` migrations via `libpg-query` WASM (case-insensitive extension, excluding rollback/down/undo)
-  const sqlFileInputs: Array<{ path: string; content: string }> = [];
-  for (const f of graph.files) {
-    if (f.skipParse) continue;
-    if (/\.sql$/i.test(f.path)) {
-      const safeAbs = jail.assertExistingInsideJail(f.path);
-      sqlFileInputs.push({
-        path: f.path,
-        content: fs.readFileSync(safeAbs, "utf8"),
-      });
-    }
-  }
-  const {
-    tables: pgSqlTables,
-    policies: sqlPolicies,
-    excluded: excludedMigrations,
-  } = await parseSqlMigrations(sqlFileInputs, {
-    excludePatterns: options.config?.migrations?.exclude_patterns,
-  });
 
   // Apply in-code `ALTER TABLE ... ADD COLUMN` to embedded SQLite tables
   for (const alt of pendingEmbeddedAlters) {

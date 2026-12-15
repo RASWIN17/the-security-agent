@@ -12,6 +12,8 @@ import {
   type DirectDbOperation,
   type ExternalSdkCall,
   type PrismaModel,
+  type RouteDbAccessDetail,
+  type RouteRpcCall,
   type SchemaDdlRecord,
   type SqlPolicy,
   type SqlTable,
@@ -105,6 +107,9 @@ export interface StructuralMapSymbolRecord
 export interface StructuralMapEntryPoint extends RouteEntryPoint {
   db_reads: string[];
   db_writes: string[];
+  db_rpc?: RouteRpcCall[];
+  db_read_details?: RouteDbAccessDetail[];
+  db_write_details?: RouteDbAccessDetail[];
   db_ddl?: SchemaDdlRecord[];
   db_dynamic?: DbDynamicRecord[];
   traced_symbols: string[];
@@ -851,7 +856,7 @@ export async function compileCodebaseMap(
     // Merge direct DB ops
     const directDbOpsMap = new Map<string, DirectDbOperation>();
     for (const op of [...data.direct_db_operations, ...adapterDirectDbOps]) {
-      const key = `${op.symbol_id}\0${op.orm}\0${op.operation}\0${op.target}\0${op.start_line}`;
+      const key = `${op.symbol_id}\0${op.orm}\0${op.operation}\0${op.target}\0${op.start_line}\0${op.kind ?? ""}\0${op.client_role ?? ""}`;
       if (!directDbOpsMap.has(key)) directDbOpsMap.set(key, op);
     }
     const directDbOperations = [...directDbOpsMap.values()].sort(
@@ -950,6 +955,13 @@ export async function compileCodebaseMap(
             ep.body_mode === "none" && hasMultipart ? "multipart" : ep.body_mode,
           db_reads: sortUtf8([...reads]),
           db_writes: sortUtf8([...writes]),
+          ...(trace?.db_rpc && trace.db_rpc.length > 0 ? { db_rpc: trace.db_rpc } : {}),
+          ...(trace?.db_read_details && trace.db_read_details.length > 0
+            ? { db_read_details: trace.db_read_details }
+            : {}),
+          ...(trace?.db_write_details && trace.db_write_details.length > 0
+            ? { db_write_details: trace.db_write_details }
+            : {}),
           ...(trace?.db_ddl && trace.db_ddl.length > 0 ? { db_ddl: trace.db_ddl } : {}),
           ...(trace?.db_dynamic && trace.db_dynamic.length > 0
             ? { db_dynamic: trace.db_dynamic }
