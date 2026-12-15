@@ -45,8 +45,8 @@ Schema `4.5.0` is **strictly additive** over `4.4.0`: no existing field was remo
 ### `requirements[].targets` (`E2-03`, `E2-04`, `E2-05`)
 
 - `sql_table_targets?: Array<{ dialect: "postgres" | "sqlite"; name: string }>` (`E2-04`; existing `sql_tables: string[]` preserved cleanly).
-- `realtime_streams?: Array<{ route_id: string; kind: "sse" | "ndjson" | "readable_stream" | "websocket"; max_duration_s?: number; proxy_buffering_disabled: boolean; file: string; line: number }>` (`E2-03`, on `F14_REALTIME_STREAMING`).
-- `os_command_sinks?: Array<{ route_id: string | null; location: string; api: string; command_dynamic: boolean; shell: boolean; shell_expr: string | null; implicit_shell: boolean; guard_status: "guarded" | "unguarded"; guards: string[]; sql_tables: string[] }>` (`E2-05`, on `U2-02`).
+- `realtime_streams?: Array<{ route_id: string; kinds: string[]; max_duration_s?: number | null; proxy_buffering_disabled?: boolean }>` (`E2-03`, on `F14_REALTIME_STREAMING`).
+- `os_command_sinks?: Array<{ route_id: string | null; file: string; line: number; location: string; api: string; command_dynamic: boolean; shell: boolean | "conditional" | "unset"; shell_expr: string | null; guard_status: "guarded" | "unguarded"; guards: string[]; sql_tables: string[] }>` (`E2-05`, on `U2-02`).
 
 ## CLI Config (`--config <path>`, `E2-06`)
 
