@@ -26,7 +26,89 @@ export type SkipReason =
   | "minified"
   | "symlink_loop"
   | "broken_symlink"
-  | "symlink_escape";
+  | "symlink_escape"
+  | "unsupported_language";
+
+/**
+ * Source-code extensions for programming languages outside Engine 1's 8
+ * supported languages (JS/TS, Python, Go, Java, PHP, Ruby, C#, Rust).
+ * Explicitly recorded in `skipped_files[]` with `reason: "unsupported_language"`
+ * so there are zero silent blind spots.
+ */
+export const UNSUPPORTED_SOURCE_EXTENSIONS = new Set<string>([
+  ".kt",
+  ".kts",
+  ".scala",
+  ".sc",
+  ".groovy",
+  ".clj",
+  ".cljs",
+  ".cljc",
+  ".swift",
+  ".m",
+  ".mm",
+  ".dart",
+  ".c",
+  ".h",
+  ".cc",
+  ".cpp",
+  ".cxx",
+  ".hpp",
+  ".hh",
+  ".hxx",
+  ".zig",
+  ".nim",
+  ".v",
+  ".asm",
+  ".s",
+  ".f",
+  ".f90",
+  ".f95",
+  ".cob",
+  ".cbl",
+  ".ex",
+  ".exs",
+  ".erl",
+  ".hrl",
+  ".hs",
+  ".lhs",
+  ".ml",
+  ".mli",
+  ".fs",
+  ".fsx",
+  ".fsi",
+  ".elm",
+  ".purs",
+  ".lua",
+  ".pl",
+  ".pm",
+  ".r",
+  ".jl",
+  ".tcl",
+  ".vb",
+  ".vbs",
+  ".pas",
+  ".d",
+  ".ada",
+  ".adb",
+  ".ads",
+  ".sol",
+  ".move",
+  ".cairo",
+  ".vy",
+  ".coffee",
+  ".ls",
+]);
+
+export function isUnsupportedSourceLanguage(relPosix: string): boolean {
+  const baseLower = path.posix.basename(relPosix).toLowerCase();
+  // Gradle Kotlin DSL manifests (`build.gradle.kts`, `settings.gradle.kts`) are parsed by the Java adapter.
+  if (baseLower.endsWith(".gradle.kts")) {
+    return false;
+  }
+  const ext = path.posix.extname(baseLower);
+  return ext.length > 0 && UNSUPPORTED_SOURCE_EXTENSIONS.has(ext);
+}
 
 export interface SkippedFile {
   path: string;
@@ -459,6 +541,11 @@ export function walkWorkspace(
     const normalized = normalizeLF(rawBuf.toString("utf8"));
     if (isMinifiedText(normalized)) {
       skippedFiles.push({ path: relPosix, reason: "minified" });
+      return;
+    }
+
+    if (isUnsupportedSourceLanguage(relPosix)) {
+      skippedFiles.push({ path: relPosix, reason: "unsupported_language" });
       return;
     }
 

@@ -19,6 +19,7 @@ import {
   type DockerfileConfig,
   type DynamicEnvLookup,
   type EnvVarRecord,
+  type EnvVarSource,
   type GithubWorkflowConfig,
   type K8sManifestConfig,
   type LockfileDependency,
@@ -30,6 +31,17 @@ import {
 } from "./extractors/routes.js";
 import type { ExtractedSymbol } from "./extractors/symbols.js";
 import { createWorkspaceJail, type WorkspaceJail } from "./jail.js";
+import type {
+  AdapterWorkspaceFile,
+  DirectiveKind,
+  Engine2DependencyRecord,
+  PackageRecord,
+  RepoFileInput,
+} from "./languages/adapter.js";
+import {
+  getAdapterForLanguage,
+  getRegisteredAdapters,
+} from "./languages/registry.js";
 import {
   createCodeParser,
   detectLanguage,
@@ -45,12 +57,13 @@ import {
 import {
   hashContent,
   normalizeLF,
+  sortUtf8,
   stableStringify,
   utf8Compare,
 } from "./utils/determinism.js";
 import type { SkippedFile } from "./walker.js";
 
-export const STRUCTURAL_MAP_SCHEMA_VERSION = "1.0.0" as const;
+export const STRUCTURAL_MAP_SCHEMA_VERSION = "1.1.0" as const;
 
 export const FORBIDDEN_PROSE_REGEX =
   /\b(should|insecure|recommended|missing|fix|vulnerable)\b/i;
@@ -75,6 +88,9 @@ export interface StructuralMapFileRecord {
   content_hash: string;
   language: SupportedLanguage | null;
   is_env_file: boolean;
+  directives: DirectiveKind[];
+  has_multipart: boolean;
+  has_realtime: boolean;
 }
 
 export interface StructuralMapSymbolRecord
@@ -86,11 +102,14 @@ export interface StructuralMapEntryPoint extends RouteEntryPoint {
   db_reads: string[];
   db_writes: string[];
   traced_symbols: string[];
+  has_multipart: boolean;
+  has_realtime: boolean;
 }
 
 export interface StructuralMapBody {
   schema_version: typeof STRUCTURAL_MAP_SCHEMA_VERSION;
   resolver_config_hash: string;
+  packages: PackageRecord[];
   files: StructuralMapFileRecord[];
   skipped_files: SkippedFile[];
   symbols: StructuralMapSymbolRecord[];
@@ -113,6 +132,7 @@ export interface StructuralMapBody {
   k8s_manifests: K8sManifestConfig[];
   dockerfiles: DockerfileConfig[];
   dependencies: LockfileDependency[];
+  lockfile_dependencies: Engine2DependencyRecord[];
 }
 
 export interface StructuralMap extends StructuralMapBody {
@@ -185,7 +205,6 @@ function stripInlineBackticks(line: string): string {
       const closeMarker = "`".repeat(tickCount);
       const searchStart = i + tickCount;
       let closeIdx = line.indexOf(closeMarker, searchStart);
-      // Ensure closing delimiter has exact length `tickCount`
       while (closeIdx !== -1) {
         const beforeOk = closeIdx === 0 || line[closeIdx - 1] !== "`";
         const afterOk =
@@ -201,7 +220,6 @@ function stripInlineBackticks(line: string): string {
         i = closeIdx + tickCount;
         continue;
       }
-      // Unclosed backticks — treat literally
       out += closeMarker;
       i += tickCount;
       continue;
@@ -251,7 +269,6 @@ export function writeAtomicSafe(
 
   fs.mkdirSync(absDir, { recursive: true });
 
-  // Re-validate after directory creation before writing and renaming
   const safeTmpAbs = jail.assertSafeWritePath(tmpRelPath);
   const safeFinalAbs = jail.assertSafeWritePath(relTargetPath);
 
@@ -293,6 +310,7 @@ export function renderCodebaseReport(map: StructuralMap): string {
   lines.push(`- Schema Version: ${inlineCode(map.schema_version)}`);
   lines.push(`- Structural Hash: ${inlineCode(map.structural_hash)}`);
   lines.push(`- Resolver Config Hash: ${inlineCode(map.resolver_config_hash)}`);
+  lines.push(`- Packages Detected: ${map.packages.length}`);
   lines.push(`- Files Indexed: ${map.files.length}`);
   lines.push(`- Symbols Extracted: ${map.symbols.length}`);
   lines.push(`- File Edges: ${map.file_edges.length}`);
@@ -308,8 +326,22 @@ export function renderCodebaseReport(map: StructuralMap): string {
   lines.push(`- Skipped Files: ${map.skipped_files.length}`);
   lines.push(`- Opaque Dynamic Edges: ${map.opaque_edges.length}`);
   lines.push(`- Unresolved Imports: ${map.unresolved_imports.length}`);
-  lines.push(`- Lockfile Dependencies: ${map.dependencies.length}`);
+  lines.push(`- Lockfile Dependencies: ${map.lockfile_dependencies.length}`);
   lines.push("");
+
+  // Packages
+  if (map.packages.length > 0) {
+    lines.push("## Packages");
+    lines.push("");
+    lines.push("| Root Directory | Ecosystem | Framework |");
+    lines.push("| --- | --- | --- |");
+    for (const pkg of map.packages) {
+      lines.push(
+        `| ${escapeCell(inlineCode(pkg.root_dir))} | ${inlineCode(pkg.ecosystem)} | ${inlineCode(pkg.framework)} |`,
+      );
+    }
+    lines.push("");
+  }
 
   // Entry Points
   lines.push("## Entry Points");
@@ -502,14 +534,14 @@ export function renderCodebaseReport(map: StructuralMap): string {
   }
 
   // Dependencies
-  if (map.dependencies.length > 0) {
+  if (map.lockfile_dependencies.length > 0) {
     lines.push("## Lockfile Dependencies");
     lines.push("");
-    lines.push("| Ecosystem | Package | Lockfile |");
-    lines.push("| --- | --- | --- |");
-    for (const dep of map.dependencies) {
+    lines.push("| Ecosystem | Package | Version | Direct |");
+    lines.push("| --- | --- | --- | --- |");
+    for (const dep of map.lockfile_dependencies) {
       lines.push(
-        `| ${inlineCode(dep.ecosystem)} | ${escapeCell(inlineCode(dep.id))} | ${escapeCell(inlineCode(dep.lockfile))} |`,
+        `| ${inlineCode(dep.ecosystem)} | ${escapeCell(inlineCode(dep.name))} | ${escapeCell(inlineCode(dep.version))} | ${dep.is_direct} |`,
       );
     }
     lines.push("");
@@ -570,8 +602,8 @@ export function renderCodebaseReport(map: StructuralMap): string {
 
 /**
  * Runs the complete deterministic Engine 1 pipeline, compiles `.secplan/structural-map.json`
- * and `.secplan/codebase-report.md`, validates prose with `lintReportProse`, and writes
- * outputs atomically via `assertSafeWritePath`.
+ * (`schema_version: "1.1.0"`) and `.secplan/codebase-report.md`, validates prose with
+ * `lintReportProse`, and writes outputs atomically via `assertSafeWritePath`.
  */
 export async function compileCodebaseMap(
   fixedRootOrJail: string | WorkspaceJail,
@@ -602,46 +634,408 @@ export async function compileCodebaseMap(
     );
     const envAndConfigs = await extractEnvAndConfigs(graph, jail, codeParser);
 
-    const traceByRouteId = new Map(
-      data.entry_point_traces.map((t) => [t.route_id, t]),
-    );
+    // Prepare lazy content reader over walked non-env files (never exposes .env values)
+    const contentCache = new Map<string, string>();
+    const repoFiles: RepoFileInput[] = graph.files
+      .filter((f) => !f.isEnvFile)
+      .map((f) => ({
+        path: f.path,
+        absPath: f.absPath,
+        readContent: () => {
+          let cached = contentCache.get(f.path);
+          if (cached === undefined) {
+            const safeAbs = jail.assertExistingInsideJail(f.path);
+            cached = fs.readFileSync(safeAbs, "utf8");
+            contentCache.set(f.path, cached);
+          }
+          return cached;
+        },
+      }));
 
-    const files: StructuralMapFileRecord[] = graph.files.map((f) => ({
-      path: f.path,
-      size: f.size,
-      content_hash: f.contentHash,
-      language: detectLanguage(f.path),
-      is_env_file: f.isEnvFile,
-    }));
+    // Collect packages[] and lockfile_dependencies[] across all registered LanguageAdapters
+    const packageMap = new Map<string, PackageRecord>();
+    const depMap = new Map<string, Engine2DependencyRecord>();
+    const adapters = getRegisteredAdapters();
 
-    const symbols: StructuralMapSymbolRecord[] = [];
+    for (const adapter of adapters) {
+      const manifestRes = await adapter.parseManifests(repoFiles);
+      for (const pkg of manifestRes.packages) {
+        const key = `${pkg.root_dir}\0${pkg.ecosystem}`;
+        const existing = packageMap.get(key);
+        if (!existing || (existing.framework === "unknown" && pkg.framework !== "unknown")) {
+          packageMap.set(key, pkg);
+        }
+      }
+      for (const dep of manifestRes.dependencies) {
+        const key = `${dep.ecosystem}\0${dep.name}\0${dep.version}`;
+        const existing = depMap.get(key);
+        if (existing) {
+          if (dep.is_direct) existing.is_direct = true;
+        } else {
+          depMap.set(key, { ...dep });
+        }
+      }
+    }
+
+    // Per-file adapter pass: directives, multipart/realtime signals, plus authoritative multi-language extraction
+    const fileMetaByPath = new Map<
+      string,
+      { directives: DirectiveKind[]; hasMultipart: boolean; hasRealtime: boolean }
+    >();
+
+    const extraSymbolsById = new Map<string, StructuralMapSymbolRecord>();
+    const authoritativeLanguages = new Set<SupportedLanguage>();
+    const adapterEntryPoints: RouteEntryPoint[] = [];
+    const adapterDirectDbOps: DirectDbOperation[] = [];
+    const adapterSqlTables: SqlTable[] = [];
+    const adapterSqlPolicies: SqlPolicy[] = [];
+    const adapterSdkCalls: ExternalSdkCall[] = [];
+    const adapterEnvVars: Array<{ name: string; source: EnvVarSource }> = [];
+    const adapterDynamicEnvs: DynamicEnvLookup[] = [];
+
+    // Group files per authoritative adapter that implements extractWorkspaceRoutes
+    const workspaceFilesByAdapterId = new Map<
+      string,
+      Array<{ path: string; source: string; language: SupportedLanguage }>
+    >();
+
+    for (const f of graph.files) {
+      if (f.isEnvFile) continue;
+      const lang = detectLanguage(f.path);
+      if (!lang) continue;
+      const adapter = getAdapterForLanguage(lang);
+      if (!adapter) continue;
+
+      const safeAbs = jail.assertExistingInsideJail(f.path);
+      const source = contentCache.get(f.path) ?? fs.readFileSync(safeAbs, "utf8");
+      contentCache.set(f.path, source);
+
+      if (adapter.authoritativeExtractor) {
+        authoritativeLanguages.add(lang);
+        if (adapter.extractWorkspaceRoutes) {
+          let list = workspaceFilesByAdapterId.get(adapter.id);
+          if (!list) {
+            list = [];
+            workspaceFilesByAdapterId.set(adapter.id, list);
+          }
+          list.push({ path: f.path, source, language: lang });
+        }
+      }
+
+      const adapterRes = await codeParser.withParsedAst(
+        source,
+        lang,
+        (parsed) =>
+          adapter.parseFile(parsed.tree, parsed.normalizedSource, f.path, {
+            language: lang,
+          }),
+      );
+
+      fileMetaByPath.set(f.path, {
+        directives: sortUtf8([...new Set(adapterRes.directives)]) as DirectiveKind[],
+        hasMultipart: adapterRes.hasMultipart,
+        hasRealtime: adapterRes.hasRealtime,
+      });
+
+      if (adapter.authoritativeExtractor) {
+        for (const sym of adapterRes.symbols) {
+          const { skeleton: _sk, ...rest } = sym;
+          extraSymbolsById.set(sym.symbol_id, { ...rest, file_path: f.path });
+        }
+        adapterEntryPoints.push(...adapterRes.entryPoints);
+        adapterDirectDbOps.push(...adapterRes.directDbOperations);
+        adapterSqlTables.push(...adapterRes.sqlTables);
+        adapterSqlPolicies.push(...adapterRes.sqlPolicies);
+        adapterSdkCalls.push(...adapterRes.externalSdkCalls);
+        for (const ev of adapterRes.envVars) {
+          adapterEnvVars.push({
+            name: ev.name,
+            source: {
+              file_path: f.path,
+              kind: "code",
+              ...(ev.start_line !== undefined ? { start_line: ev.start_line } : {}),
+            },
+          });
+        }
+        adapterDynamicEnvs.push(...adapterRes.dynamicEnvLookups);
+      }
+    }
+
+    // Run workspace-level route extractors for authoritative multi-language adapters
+    for (const adapter of adapters) {
+      if (!adapter.authoritativeExtractor || !adapter.extractWorkspaceRoutes) {
+        continue;
+      }
+      const pending = workspaceFilesByAdapterId.get(adapter.id);
+      if (!pending || pending.length === 0) continue;
+
+      const parsedBundle: AdapterWorkspaceFile[] = [];
+      try {
+        for (const item of pending) {
+          const parsed = await codeParser.parse(item.source, item.language);
+          parsedBundle.push({
+            path: item.path,
+            source: parsed.normalizedSource,
+            tree: parsed.tree,
+            language: item.language,
+          });
+        }
+        const wsRoutes = adapter.extractWorkspaceRoutes(parsedBundle);
+        adapterEntryPoints.push(...wsRoutes);
+      } finally {
+        for (const item of parsedBundle) {
+          item.tree.delete();
+        }
+      }
+    }
+
+    // Build files[] with directives + multipart/realtime flags
+    const files: StructuralMapFileRecord[] = graph.files.map((f) => {
+      const meta = fileMetaByPath.get(f.path);
+      return {
+        path: f.path,
+        size: f.size,
+        content_hash: f.contentHash,
+        language: detectLanguage(f.path),
+        is_env_file: f.isEnvFile,
+        directives: meta?.directives ?? [],
+        has_multipart: meta?.hasMultipart ?? false,
+        has_realtime: meta?.hasRealtime ?? false,
+      };
+    });
+
+    // Merge symbols (base graph symbols + authoritative adapter symbols)
+    const mergedSymbolsById = new Map<string, StructuralMapSymbolRecord>();
     for (const pf of graph.parsed_files) {
       for (const sym of pf.symbols) {
         const { skeleton: _skeleton, ...rest } = sym;
-        symbols.push({
+        mergedSymbolsById.set(sym.symbol_id, {
           ...rest,
           file_path: pf.path,
         });
       }
     }
-    symbols.sort((a, b) => utf8Compare(a.symbol_id, b.symbol_id));
+    for (const [id, sym] of extraSymbolsById.entries()) {
+      if (!mergedSymbolsById.has(id)) {
+        mergedSymbolsById.set(id, sym);
+      }
+    }
+    const symbols = [...mergedSymbolsById.values()].sort((a, b) =>
+      utf8Compare(a.symbol_id, b.symbol_id),
+    );
 
-    const entryPoints: StructuralMapEntryPoint[] = routes.entry_points.map(
+    // Merge direct DB ops
+    const directDbOpsMap = new Map<string, DirectDbOperation>();
+    for (const op of [...data.direct_db_operations, ...adapterDirectDbOps]) {
+      const key = `${op.symbol_id}\0${op.orm}\0${op.operation}\0${op.target}\0${op.start_line}`;
+      if (!directDbOpsMap.has(key)) directDbOpsMap.set(key, op);
+    }
+    const directDbOperations = [...directDbOpsMap.values()].sort(
+      (a, b) =>
+        utf8Compare(a.file_path, b.file_path) ||
+        utf8Compare(a.symbol_id, b.symbol_id) ||
+        a.start_line - b.start_line ||
+        utf8Compare(a.operation, b.operation) ||
+        utf8Compare(a.target, b.target),
+    );
+
+    // Build transitive DB trace map including adapter direct ops
+    const traceByRouteId = new Map(
+      data.entry_point_traces.map((t) => [t.route_id, t]),
+    );
+    const callAdj = new Map<string, string[]>();
+    for (const edge of graph.call_graph) {
+      let list = callAdj.get(edge.caller_symbol_id);
+      if (!list) {
+        list = [];
+        callAdj.set(edge.caller_symbol_id, list);
+      }
+      list.push(edge.callee_symbol_id);
+    }
+    const traceReachableSymbols = (startId: string): string[] => {
+      const visited = new Set<string>([startId]);
+      const queue = [startId];
+      while (queue.length > 0) {
+        const cur = queue.shift()!;
+        for (const next of callAdj.get(cur) ?? []) {
+          if (!visited.has(next)) {
+            visited.add(next);
+            queue.push(next);
+          }
+        }
+      }
+      return sortUtf8([...visited]);
+    };
+
+    const directOpsBySymbol = new Map<string, DirectDbOperation[]>();
+    for (const op of directDbOperations) {
+      let sList = directOpsBySymbol.get(op.symbol_id);
+      if (!sList) {
+        sList = [];
+        directOpsBySymbol.set(op.symbol_id, sList);
+      }
+      sList.push(op);
+    }
+
+    // Merge entry points: keep non-authoritative legacy routes (JS/TS) + authoritative adapter routes
+    const mergedRouteMap = new Map<string, RouteEntryPoint>();
+    for (const ep of routes.entry_points) {
+      const lang = detectLanguage(ep.file_path);
+      if (lang && authoritativeLanguages.has(lang)) {
+        // Authoritative language adapter handles this language with full prefixes & {name} params
+        continue;
+      }
+      mergedRouteMap.set(ep.route_id, ep);
+    }
+    for (const ep of adapterEntryPoints) {
+      if (!mergedRouteMap.has(ep.route_id)) {
+        mergedRouteMap.set(ep.route_id, ep);
+      }
+    }
+
+    const entryPoints: StructuralMapEntryPoint[] = [...mergedRouteMap.values()].map(
       (ep) => {
         const trace = traceByRouteId.get(ep.route_id);
+        const reads = new Set<string>(trace?.db_reads ?? []);
+        const writes = new Set<string>(trace?.db_writes ?? []);
+        const traced = trace?.traced_symbols ?? traceReachableSymbols(ep.handler_symbol_id);
+
+        for (const symId of traced) {
+          for (const op of directOpsBySymbol.get(symId) ?? []) {
+            if (op.operation === "read") reads.add(op.target);
+            else writes.add(op.target);
+          }
+        }
+        // Also attach module-level DB ops for authoritative adapters when handler_symbol_id matches file
+        const lang = detectLanguage(ep.file_path);
+        if (lang && authoritativeLanguages.has(lang)) {
+          for (const op of directOpsBySymbol.get(`${ep.file_path}::<module>`) ?? []) {
+            if (op.operation === "read") reads.add(op.target);
+            else writes.add(op.target);
+          }
+        }
+
+        const fileMeta = fileMetaByPath.get(ep.file_path);
+        const hasMultipart =
+          ep.body_mode === "multipart" || (fileMeta?.hasMultipart ?? false);
+        const hasRealtime = fileMeta?.hasRealtime ?? false;
+
         return {
           ...ep,
-          db_reads: trace?.db_reads ?? [],
-          db_writes: trace?.db_writes ?? [],
-          traced_symbols: trace?.traced_symbols ?? [ep.handler_symbol_id],
+          body_mode:
+            ep.body_mode === "none" && hasMultipart ? "multipart" : ep.body_mode,
+          db_reads: sortUtf8([...reads]),
+          db_writes: sortUtf8([...writes]),
+          traced_symbols: traced,
+          has_multipart: hasMultipart,
+          has_realtime: hasRealtime,
         };
       },
     );
     entryPoints.sort((a, b) => utf8Compare(a.route_id, b.route_id));
 
+    // Merge SQL tables & policies
+    const sqlTablesMap = new Map<string, SqlTable>();
+    for (const t of [...data.sql_tables, ...adapterSqlTables]) {
+      const key = `${t.schema ?? ""}\0${t.name}`;
+      if (!sqlTablesMap.has(key)) {
+        sqlTablesMap.set(key, t);
+      }
+    }
+    const sqlTables = [...sqlTablesMap.values()].sort(
+      (a, b) =>
+        utf8Compare(a.schema ?? "", b.schema ?? "") ||
+        utf8Compare(a.name, b.name),
+    );
+
+    const sqlPoliciesMap = new Map<string, SqlPolicy>();
+    for (const p of [...data.sql_policies, ...adapterSqlPolicies]) {
+      const key = `${p.table}\0${p.name}\0${p.file_path}`;
+      if (!sqlPoliciesMap.has(key)) sqlPoliciesMap.set(key, p);
+    }
+    const sqlPolicies = [...sqlPoliciesMap.values()].sort(
+      (a, b) =>
+        utf8Compare(a.table, b.table) ||
+        utf8Compare(a.name, b.name) ||
+        utf8Compare(a.file_path, b.file_path),
+    );
+
+    // Merge External SDK calls
+    const sdkMap = new Map<string, ExternalSdkCall>();
+    for (const c of [...data.external_sdk_calls, ...adapterSdkCalls]) {
+      const key = `${c.file_path}\0${c.start_line}\0${c.provider}\0${c.sdk_package}\0${c.call_expression}`;
+      if (!sdkMap.has(key)) sdkMap.set(key, c);
+    }
+    const externalSdkCalls = [...sdkMap.values()].sort(
+      (a, b) =>
+        utf8Compare(a.provider, b.provider) ||
+        utf8Compare(a.file_path, b.file_path) ||
+        a.start_line - b.start_line ||
+        utf8Compare(a.call_expression, b.call_expression),
+    );
+
+    // Merge env_vars
+    const envVarSourcesByName = new Map<string, EnvVarSource[]>();
+    for (const ev of envAndConfigs.env_vars) {
+      envVarSourcesByName.set(ev.name, [...ev.sources]);
+    }
+    for (const item of adapterEnvVars) {
+      let list = envVarSourcesByName.get(item.name);
+      if (!list) {
+        list = [];
+        envVarSourcesByName.set(item.name, list);
+      }
+      list.push(item.source);
+    }
+    const envVars: EnvVarRecord[] = [...envVarSourcesByName.entries()]
+      .sort(([a], [b]) => utf8Compare(a, b))
+      .map(([name, sources]) => {
+        const dedup = new Map<string, EnvVarSource>();
+        for (const s of sources) {
+          const key = `${s.file_path}\0${s.kind}\0${s.start_line ?? -1}`;
+          if (!dedup.has(key)) dedup.set(key, s);
+        }
+        const sortedSources = [...dedup.values()].sort(
+          (a, b) =>
+            utf8Compare(a.file_path, b.file_path) ||
+            utf8Compare(a.kind, b.kind) ||
+            (a.start_line ?? 0) - (b.start_line ?? 0),
+        );
+        return { name, sources: sortedSources };
+      });
+
+    // Merge env_vars_dynamic
+    const dynEnvMap = new Map<string, DynamicEnvLookup>();
+    for (const d of [...envAndConfigs.env_vars_dynamic, ...adapterDynamicEnvs]) {
+      const key = `${d.file_path}\0${d.start_line}\0${d.start_col}\0${d.expression}`;
+      if (!dynEnvMap.has(key)) dynEnvMap.set(key, d);
+    }
+    const envVarsDynamic = [...dynEnvMap.values()].sort(
+      (a, b) =>
+        utf8Compare(a.file_path, b.file_path) ||
+        a.start_line - b.start_line ||
+        a.start_col - b.start_col ||
+        utf8Compare(a.expression, b.expression),
+    );
+
+    // Final sorted packages[] and lockfile_dependencies[]
+    const packages = [...packageMap.values()].sort(
+      (a, b) =>
+        utf8Compare(a.root_dir, b.root_dir) ||
+        utf8Compare(a.ecosystem, b.ecosystem),
+    );
+
+    const lockfileDependencies = [...depMap.values()].sort(
+      (a, b) =>
+        utf8Compare(a.ecosystem, b.ecosystem) ||
+        utf8Compare(a.name, b.name) ||
+        utf8Compare(a.version, b.version),
+    );
+
     const body: StructuralMapBody = {
       schema_version: STRUCTURAL_MAP_SCHEMA_VERSION,
       resolver_config_hash: graph.resolver_config_hash,
+      packages,
       files,
       skipped_files: graph.skipped_files,
       symbols,
@@ -652,18 +1046,19 @@ export async function compileCodebaseMap(
       call_graph: graph.call_graph,
       entry_points: entryPoints,
       next_middlewares: routes.next_middlewares,
-      direct_db_operations: data.direct_db_operations,
+      direct_db_operations: directDbOperations,
       prisma_models: data.prisma_models,
-      sql_tables: data.sql_tables,
-      sql_policies: data.sql_policies,
-      external_sdk_calls: data.external_sdk_calls,
-      env_vars: envAndConfigs.env_vars,
-      env_vars_dynamic: envAndConfigs.env_vars_dynamic,
+      sql_tables: sqlTables,
+      sql_policies: sqlPolicies,
+      external_sdk_calls: externalSdkCalls,
+      env_vars: envVars,
+      env_vars_dynamic: envVarsDynamic,
       docker_compose_services: envAndConfigs.docker_compose_services,
       github_workflows: envAndConfigs.github_workflows,
       k8s_manifests: envAndConfigs.k8s_manifests,
       dockerfiles: envAndConfigs.dockerfiles,
       dependencies: envAndConfigs.dependencies,
+      lockfile_dependencies: lockfileDependencies,
     };
 
     const structural_hash = hashContent(stableStringify(body));
@@ -671,6 +1066,7 @@ export async function compileCodebaseMap(
       schema_version: body.schema_version,
       structural_hash,
       resolver_config_hash: body.resolver_config_hash,
+      packages: body.packages,
       files: body.files,
       skipped_files: body.skipped_files,
       symbols: body.symbols,
@@ -693,6 +1089,7 @@ export async function compileCodebaseMap(
       k8s_manifests: body.k8s_manifests,
       dockerfiles: body.dockerfiles,
       dependencies: body.dependencies,
+      lockfile_dependencies: body.lockfile_dependencies,
     };
 
     const mapJson = JSON.stringify(map, null, 2) + "\n";

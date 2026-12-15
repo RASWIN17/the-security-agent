@@ -1,11 +1,15 @@
 {
   "name": "@secplan/engine1-mapper",
   "version": "1.0.0",
-  "description": "Engine 1 (v2.3) — Production deterministic codebase mapping engine",
+  "description": "Engine 1 (v3.1) — Production multi-language deterministic codebase mapping engine",
   "type": "module",
   "engines": {
     "node": ">=22.13.0"
   },
+  "files": [
+    "dist",
+    "grammars"
+  ],
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "bin": {
@@ -21,8 +25,7 @@
     "ignore": "^7.0.5",
     "libpg-query": ">=17.0.0",
     "oxc-resolver": "^11.0.0",
-    "tree-sitter-wasms": "^0.1.13",
-    "web-tree-sitter": "0.25.10",
+    "web-tree-sitter": "0.27.3",
     "yaml": "^2.7.0",
     "zod": "^3.24.0"
   },

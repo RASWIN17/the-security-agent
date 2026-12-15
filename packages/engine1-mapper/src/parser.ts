@@ -3,7 +3,11 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Language, Parser, Query, type Tree } from "web-tree-sitter";
-import { loadModule as loadPgQueryModule, parse as parsePgSql, type ParseResult as PgParseResult } from "libpg-query";
+import {
+  loadModule as loadPgQueryModule,
+  parse as parsePgSql,
+  type ParseResult as PgParseResult,
+} from "libpg-query";
 import { normalizeLF } from "./utils/determinism.js";
 
 export const SUPPORTED_LANGUAGES = [
@@ -12,16 +16,26 @@ export const SUPPORTED_LANGUAGES = [
   "javascript",
   "python",
   "go",
+  "java",
+  "php",
+  "ruby",
+  "c_sharp",
+  "rust",
 ] as const;
 
 export type SupportedLanguage = (typeof SUPPORTED_LANGUAGES)[number];
 
-const WASM_FILES: Record<SupportedLanguage, string> = {
-  typescript: "tree-sitter-wasms/out/tree-sitter-typescript.wasm",
-  tsx: "tree-sitter-wasms/out/tree-sitter-tsx.wasm",
-  javascript: "tree-sitter-wasms/out/tree-sitter-javascript.wasm",
-  python: "tree-sitter-wasms/out/tree-sitter-python.wasm",
-  go: "tree-sitter-wasms/out/tree-sitter-go.wasm",
+const WASM_FILENAMES: Record<SupportedLanguage, string> = {
+  typescript: "tree-sitter-typescript.wasm",
+  tsx: "tree-sitter-tsx.wasm",
+  javascript: "tree-sitter-javascript.wasm",
+  python: "tree-sitter-python.wasm",
+  go: "tree-sitter-go.wasm",
+  java: "tree-sitter-java.wasm",
+  php: "tree-sitter-php.wasm",
+  ruby: "tree-sitter-ruby.wasm",
+  c_sharp: "tree-sitter-c_sharp.wasm",
+  rust: "tree-sitter-rust.wasm",
 };
 
 const EXTENSION_TO_LANGUAGE: Record<string, SupportedLanguage> = {
@@ -36,11 +50,33 @@ const EXTENSION_TO_LANGUAGE: Record<string, SupportedLanguage> = {
   ".py": "python",
   ".pyi": "python",
   ".go": "go",
+  ".java": "java",
+  ".php": "php",
+  ".phtml": "php",
+  ".rb": "ruby",
+  ".rake": "ruby",
+  ".gemspec": "ruby",
+  ".cs": "c_sharp",
+  ".rs": "rust",
+};
+
+/**
+ * Minimal compiled queries for languages handled by AST traversal adapters
+ * (`java`, `php`, `ruby`, `c_sharp`, `rust`) when no external `.scm` file exists
+ * in `src/queries/`.
+ */
+const INLINE_LANGUAGE_QUERIES: Partial<Record<SupportedLanguage, string>> = {
+  java: "(class_declaration) @class\n(method_declaration) @method\n(method_invocation) @call\n",
+  php: "(class_declaration) @class\n(method_declaration) @method\n(function_definition) @fn\n(function_call_expression) @call\n",
+  ruby: "(class) @class\n(method) @method\n(call) @call\n",
+  c_sharp: "(class_declaration) @class\n(method_declaration) @method\n(invocation_expression) @call\n",
+  rust: "(struct_item) @struct\n(function_item) @fn\n(call_expression) @call\n",
 };
 
 const require = createRequire(import.meta.url);
 const currentDir = path.dirname(fileURLToPath(import.meta.url));
 const defaultQueriesDir = path.join(currentDir, "queries");
+const defaultGrammarsDir = path.resolve(currentDir, "..", "grammars");
 
 let treeSitterInitPromise: Promise<void> | null = null;
 let pgQueryInitPromise: Promise<void> | null = null;
@@ -48,26 +84,41 @@ const languageCache = new Map<SupportedLanguage, Promise<Language>>();
 
 /**
  * Detects the supported Tree-Sitter language for a file path by extension.
+ * Template files such as `.blade.php` return `null` so they are indexed as
+ * template files rather than parsed as pure PHP modules.
  */
 export function detectLanguage(filePath: string): SupportedLanguage | null {
-  const ext = path.extname(filePath).toLowerCase();
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith(".blade.php")) {
+    return null;
+  }
+  const ext = path.extname(lower);
   return EXTENSION_TO_LANGUAGE[ext] ?? null;
 }
 
 /**
- * Resolves the absolute path to a grammar `.wasm` file inside `tree-sitter-wasms`
- * via `createRequire(import.meta.url).resolve(...)`.
+ * Returns the directory containing the 10 vendored `.wasm` grammar files.
  */
-export function resolveGrammarWasmPath(language: SupportedLanguage): string {
-  return require.resolve(WASM_FILES[language]);
+export function getGrammarsDir(): string {
+  return defaultGrammarsDir;
 }
 
 /**
- * Initializes `web-tree-sitter` runtime WASM once per process.
+ * Resolves the absolute path to a vendored grammar `.wasm` file inside
+ * `packages/engine1-mapper/grammars/`.
+ */
+export function resolveGrammarWasmPath(language: SupportedLanguage): string {
+  return path.join(defaultGrammarsDir, WASM_FILENAMES[language]);
+}
+
+/**
+ * Initializes `web-tree-sitter@0.27.3` runtime WASM once per process.
  */
 export function initTreeSitter(): Promise<void> {
   if (!treeSitterInitPromise) {
-    const runtimeWasmPath = require.resolve("web-tree-sitter/tree-sitter.wasm");
+    const runtimeWasmPath = require.resolve(
+      "web-tree-sitter/web-tree-sitter.wasm",
+    );
     treeSitterInitPromise = Parser.init({
       locateFile: () => runtimeWasmPath,
     });
@@ -76,9 +127,11 @@ export function initTreeSitter(): Promise<void> {
 }
 
 /**
- * Loads and caches a single `tree-sitter-wasms` grammar.
+ * Loads and caches a single vendored grammar `.wasm` file.
  */
-export async function loadLanguage(language: SupportedLanguage): Promise<Language> {
+export async function loadLanguage(
+  language: SupportedLanguage,
+): Promise<Language> {
   await initTreeSitter();
   let pending = languageCache.get(language);
   if (!pending) {
@@ -90,11 +143,16 @@ export async function loadLanguage(language: SupportedLanguage): Promise<Languag
 }
 
 /**
- * Loads all 5 supported `tree-sitter-wasms` grammars (TS, TSX, JS, Python, Go).
+ * Loads all 10 supported vendored grammars
+ * (TS, TSX, JS, Python, Go, Java, PHP, Ruby, C#, Rust).
  */
-export async function loadAllLanguages(): Promise<Record<SupportedLanguage, Language>> {
+export async function loadAllLanguages(): Promise<
+  Record<SupportedLanguage, Language>
+> {
   const entries = await Promise.all(
-    SUPPORTED_LANGUAGES.map(async (lang) => [lang, await loadLanguage(lang)] as const),
+    SUPPORTED_LANGUAGES.map(
+      async (lang) => [lang, await loadLanguage(lang)] as const,
+    ),
   );
   return Object.fromEntries(entries) as Record<SupportedLanguage, Language>;
 }
@@ -161,7 +219,14 @@ export class CodeParser {
     }
     const lang = await loadLanguage(language);
     const scmPath = path.join(this.queriesDir, `${language}.scm`);
-    const scmSource = normalizeLF(fs.readFileSync(scmPath, "utf8"));
+    let scmSource: string;
+    if (fs.existsSync(scmPath)) {
+      scmSource = normalizeLF(fs.readFileSync(scmPath, "utf8"));
+    } else if (INLINE_LANGUAGE_QUERIES[language]) {
+      scmSource = INLINE_LANGUAGE_QUERIES[language]!;
+    } else {
+      throw new Error(`No Tree-Sitter query available for language: ${language}`);
+    }
     const compiled = new Query(lang, scmSource);
     this.compiledQueries.set(language, compiled);
     return compiled;
@@ -169,9 +234,12 @@ export class CodeParser {
 
   /**
    * Normalizes CRLF to LF and parses `source` into a Tree-Sitter syntax tree.
-   * Caller MUST invoke `tree.delete()` when finished (or use `withParsedTree`).
+   * Caller MUST invoke `tree.delete()` when finished (or use `withParsedTree` / `withParsedAst`).
    */
-  public async parse(source: string, language: SupportedLanguage): Promise<ParsedSource> {
+  public async parse(
+    source: string,
+    language: SupportedLanguage,
+  ): Promise<ParsedSource> {
     const parser = await this.ensureParser();
     const lang = await loadLanguage(language);
     parser.setLanguage(lang);
@@ -181,6 +249,23 @@ export class CodeParser {
       throw new Error(`Tree-sitter failed to parse source as ${language}`);
     }
     return { language, normalizedSource, tree };
+  }
+
+  /**
+   * Parses `source`, passes the resulting tree to `fn`, and deterministically
+   * frees the WASM `Tree` in `finally` without compiling a `.scm` query.
+   */
+  public async withParsedAst<T>(
+    source: string,
+    language: SupportedLanguage,
+    fn: (parsed: ParsedSource) => T | Promise<T>,
+  ): Promise<T> {
+    const parsed = await this.parse(source, language);
+    try {
+      return await fn(parsed);
+    } finally {
+      parsed.tree.delete();
+    }
   }
 
   /**

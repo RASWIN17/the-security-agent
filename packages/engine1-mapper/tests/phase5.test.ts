@@ -103,7 +103,7 @@ describe("Phase 5: Determinism, Zero-Suggestion Prose Lint & Safe Atomic Writes"
     const bytes1 = fs.readFileSync(path.join(ws, ".secplan", "structural-map.json"));
     const report1 = fs.readFileSync(path.join(ws, ".secplan", "codebase-report.md"), "utf8");
 
-    expect(run1.map.schema_version).toBe("1.0.0");
+    expect(run1.map.schema_version).toBe("1.1.0");
     expect(run1.map.structural_hash).toMatch(/^[0-9a-f]{32}$/);
     expect(bytes1.toString("utf8")).not.toContain("SUPER_SECRET_PHASE5");
     expect(report1).not.toContain("SUPER_SECRET_PHASE5");
@@ -239,7 +239,7 @@ describe("Phase 5: Build Artifact & Executable dist/cli.js", () => {
       structural_hash: string;
       entry_points: number;
     };
-    expect(stdoutJson.schema_version).toBe("1.0.0");
+    expect(stdoutJson.schema_version).toBe("1.1.0");
     expect(stdoutJson.structural_hash).toMatch(/^[0-9a-f]{32}$/);
     expect(stdoutJson.entry_points).toBeGreaterThanOrEqual(1);
     expect(fs.existsSync(path.join(ws, ".secplan", "structural-map.json"))).toBe(true);
@@ -343,7 +343,7 @@ describe("Phase 5: Fixed-Root Read-Only MCP Server", () => {
         structural_hash: string;
         entry_points: Array<{ route_id: string }>;
       };
-      expect(mapped.schema_version).toBe("1.0.0");
+      expect(mapped.schema_version).toBe("1.1.0");
       expect(mapped.structural_hash).toMatch(/^[0-9a-f]{32}$/);
 
       // 3. Call get_entry_point({ route_id })

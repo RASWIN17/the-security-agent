@@ -18,6 +18,8 @@ export {
   MAX_FILE_SIZE_BYTES,
   BINARY_PROBE_BYTES,
   MAX_AVG_LINE_LENGTH,
+  UNSUPPORTED_SOURCE_EXTENSIONS,
+  isUnsupportedSourceLanguage,
   walkWorkspace,
   computeResolverConfigHash,
   extractEnvKeysFromBuffer,
@@ -46,6 +48,7 @@ export {
 export {
   SUPPORTED_LANGUAGES,
   detectLanguage,
+  getGrammarsDir,
   resolveGrammarWasmPath,
   initTreeSitter,
   loadLanguage,
@@ -57,6 +60,46 @@ export {
   type SupportedLanguage,
   type ParsedSource,
 } from "./parser.js";
+
+export {
+  emptyAdapterFileResult,
+  joinRoutePath,
+  normalizeNonJsRouteParams,
+  type DirectiveKind,
+  type PackageEcosystem,
+  type PackageFramework,
+  type PackageRecord,
+  type Engine2DependencyRecord,
+  type AdapterEnvVarOccurrence,
+  type AdapterFileResult,
+  type RepoFileInput,
+  type AdapterManifestResult,
+  type AdapterWorkspaceFile,
+  type LanguageAdapter,
+} from "./languages/adapter.js";
+
+export {
+  JavaScriptLanguageAdapter,
+  javascriptAdapter,
+  extractJsDirectivesFromTree,
+  detectJsMultipartAndRealtime,
+} from "./languages/javascript.js";
+
+export { SqlLanguageAdapter, sqlAdapter } from "./languages/sql.js";
+export { PythonLanguageAdapter, pythonAdapter } from "./languages/python.js";
+export { GoLanguageAdapter, goAdapter } from "./languages/go.js";
+export { JavaLanguageAdapter, javaAdapter } from "./languages/java.js";
+export { CSharpLanguageAdapter, csharpAdapter } from "./languages/csharp.js";
+export { PhpLanguageAdapter, phpAdapter } from "./languages/php.js";
+export { RubyLanguageAdapter, rubyAdapter } from "./languages/ruby.js";
+export { RustLanguageAdapter, rustAdapter } from "./languages/rust.js";
+
+export {
+  registerLanguageAdapter,
+  getRegisteredAdapters,
+  getAdapterForLanguage,
+  getAdapterForFile,
+} from "./languages/registry.js";
 
 export {
   buildAstSkeleton,

@@ -16,6 +16,16 @@ export type DbOrmKind =
   | "prisma"
   | "drizzle"
   | "sqlalchemy"
+  | "django_orm"
+  | "gorm"
+  | "jpa"
+  | "ef_core"
+  | "dapper"
+  | "eloquent"
+  | "activerecord"
+  | "diesel"
+  | "sqlx"
+  | "sea_orm"
   | "raw_sql"
   | "supabase"
   | "sqlite";
@@ -87,7 +97,8 @@ export type ExternalSdkProvider =
   | "anthropic"
   | "twilio"
   | "resend"
-  | "http_client";
+  | "http_client"
+  | "smtp";
 
 export interface ExternalSdkCall {
   provider: ExternalSdkProvider;
@@ -1035,12 +1046,21 @@ function classifySdkPackage(
     specifier === "got" ||
     specifier === "undici" ||
     specifier === "node-fetch" ||
+    specifier === "http" ||
+    specifier === "https" ||
+    specifier === "node:http" ||
+    specifier === "node:https" ||
     specifier === "requests" ||
     specifier === "httpx" ||
     specifier === "aiohttp" ||
+    specifier === "urllib" ||
+    specifier.startsWith("urllib.") ||
     specifier === "net/http"
   ) {
     return { provider: "http_client", sdk_package: specifier };
+  }
+  if (specifier === "smtplib" || specifier === "net/smtp") {
+    return { provider: "smtp", sdk_package: specifier };
   }
   return null;
 }
@@ -1288,18 +1308,27 @@ export async function extractDataAccessAndSchemas(
             continue;
           }
 
-          // Imported SDK bare call (`twilio(...)`, `axios(...)`)
+          // Imported SDK bare call (`twilio(...)`, `axios(...)`, `got(...)`, `request(...)`)
           if (fn.type === "identifier") {
             const binding = sdkBindings.get(fn.text);
             if (binding) {
-              externalSdkCalls.push({
-                provider: binding.provider,
-                sdk_package: binding.sdk_package,
-                call_expression: fn.text,
-                file_path: pf.path,
-                enclosing_symbol_id: enclosingId,
-                start_line: startLine,
-              });
+              const isNodeHttpPkg =
+                binding.sdk_package === "http" ||
+                binding.sdk_package === "https" ||
+                binding.sdk_package === "node:http" ||
+                binding.sdk_package === "node:https";
+              const allowCall =
+                !isNodeHttpPkg || fn.text === "request" || fn.text === "get";
+              if (allowCall) {
+                externalSdkCalls.push({
+                  provider: binding.provider,
+                  sdk_package: binding.sdk_package,
+                  call_expression: fn.text,
+                  file_path: pf.path,
+                  enclosing_symbol_id: enclosingId,
+                  start_line: startLine,
+                });
+              }
             }
             continue;
           }
@@ -1314,17 +1343,28 @@ export async function extractDataAccessAndSchemas(
           const fullCallee = fn.text;
           const rootObjIdent = fullCallee.split(".")[0] ?? "";
 
-          // External SDK member calls (`stripe.checkout.sessions.create`, `openai.chat.completions.create`, `s3.send`, `axios.post`, etc.)
+          // External SDK member calls (`stripe.checkout.sessions.create`, `openai.chat.completions.create`, `s3.send`, `axios.post`, `http.request`, etc.)
           const sdkHit = sdkBindings.get(rootObjIdent);
           if (sdkHit) {
-            externalSdkCalls.push({
-              provider: sdkHit.provider,
-              sdk_package: sdkHit.sdk_package,
-              call_expression: fullCallee,
-              file_path: pf.path,
-              enclosing_symbol_id: enclosingId,
-              start_line: startLine,
-            });
+            const isNodeHttpPkg =
+              sdkHit.sdk_package === "http" ||
+              sdkHit.sdk_package === "https" ||
+              sdkHit.sdk_package === "node:http" ||
+              sdkHit.sdk_package === "node:https";
+            const allowCall =
+              !isNodeHttpPkg ||
+              propName === "request" ||
+              propName === "get";
+            if (allowCall) {
+              externalSdkCalls.push({
+                provider: sdkHit.provider,
+                sdk_package: sdkHit.sdk_package,
+                call_expression: fullCallee,
+                file_path: pf.path,
+                enclosing_symbol_id: enclosingId,
+                start_line: startLine,
+              });
+            }
           }
 
           // 1. Prisma: `prisma.<model>.<op>(...)`, `tx.<model>.<op>(...)`, `db.<model>.<op>(...)`

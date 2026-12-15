@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -58,9 +59,41 @@ export interface OpenMapCacheOptions {
 
 const GRAMMAR_PACKAGES = [
   "web-tree-sitter",
-  "tree-sitter-wasms",
   "libpg-query",
 ] as const;
+
+const vendoredGrammarDigestCache = new Map<string, string>();
+
+function getVendoredGrammarDigest(pkgRoot: string): string {
+  const cached = vendoredGrammarDigestCache.get(pkgRoot);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const grammarsDir = path.join(pkgRoot, "grammars");
+  const vendoredGrammars: string[] = [];
+  if (fs.existsSync(grammarsDir)) {
+    const wasmNames = fs
+      .readdirSync(grammarsDir)
+      .filter((f) => f.endsWith(".wasm"))
+      .sort(utf8Compare);
+    for (const wasmName of wasmNames) {
+      try {
+        const buf = fs.readFileSync(path.join(grammarsDir, wasmName));
+        const digest = crypto
+          .createHash("blake2b512")
+          .update(buf)
+          .digest("hex")
+          .slice(0, 16);
+        vendoredGrammars.push(`${wasmName}:${buf.byteLength}:${digest}`);
+      } catch {
+        // Ignore unreadable grammar
+      }
+    }
+  }
+  const joined = vendoredGrammars.join(",");
+  vendoredGrammarDigestCache.set(pkgRoot, joined);
+  return joined;
+}
 
 function readJsonVersion(jsonPath: string): string | null {
   try {
@@ -131,6 +164,8 @@ export function computeEngineFingerprint(options?: { queriesDir?: string }): str
     grammarVersions.push(`${pkgName}@${ver}`);
   }
 
+  const vendoredDigest = getVendoredGrammarDigest(pkgRoot);
+
   const queriesDir = options?.queriesDir ?? path.join(srcOrDistDir, "queries");
   const scmFiles: Array<{ rel: string; content: string }> = [];
   collectScmFilesRecursive(queriesDir, queriesDir, scmFiles);
@@ -138,6 +173,7 @@ export function computeEngineFingerprint(options?: { queriesDir?: string }): str
 
   let payload = `pkg:${pkgVersion}\n`;
   payload += `grammars:${grammarVersions.join(",")}\n`;
+  payload += `vendored_wasm:${vendoredDigest}\n`;
   for (const scm of scmFiles) {
     payload += `scm:${scm.rel}\0${scm.content.length}\0${scm.content}\n`;
   }

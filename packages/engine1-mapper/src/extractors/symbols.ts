@@ -95,17 +95,25 @@ export interface FileParseResult {
 
 const COMMENT_NODE_TYPES = new Set([
   "comment",
+  "line_comment",
+  "block_comment",
   "html_comment",
   "hash_bang_line",
 ]);
 
 const STRING_LITERAL_NODE_TYPES = new Set([
   "string",
+  "string_literal",
+  "verbatim_string_literal",
+  "interpolated_string_expression",
   "template_string",
   "template_literal_type",
   "concatenated_string",
   "interpreted_string_literal",
   "raw_string_literal",
+  "encapsed_string",
+  "heredoc",
+  "nowdoc",
 ]);
 
 interface SpanReplacement {

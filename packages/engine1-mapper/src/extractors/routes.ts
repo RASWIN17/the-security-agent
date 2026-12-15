@@ -23,7 +23,16 @@ export type FrameworkKind =
   | "flask"
   | "django"
   | "go_net_http"
-  | "go_gin";
+  | "go_gin"
+  | "go_echo"
+  | "go_chi"
+  | "go_fiber"
+  | "spring_boot"
+  | "aspnet_core"
+  | "laravel"
+  | "rails"
+  | "axum"
+  | "actix_web";
 
 export interface NextMiddlewareRecord {
   kind: "proxy" | "middleware";
