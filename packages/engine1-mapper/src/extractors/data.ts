@@ -87,6 +87,81 @@ export interface DbDynamicRecord {
   expression: string;
 }
 
+export type AuthSdkReceiverOrigin =
+  | "tracked_client"
+  | "helper_client"
+  | "ctor_injected"
+  | "name_heuristic";
+
+export interface AuthSdkCall {
+  method: string;
+  receiver_origin: AuthSdkReceiverOrigin;
+  file: string;
+  line: number;
+  affects: string[];
+}
+
+export const SUPABASE_AUTH_DIRECT_METHODS = new Set([
+  "signUp",
+  "signInWithPassword",
+  "signInWithOtp",
+  "signInWithOAuth",
+  "signOut",
+  "resetPasswordForEmail",
+  "resend",
+  "updateUser",
+  "getUser",
+  "getSession",
+  "refreshSession",
+  "exchangeCodeForSession",
+  "verifyOtp",
+  "setSession",
+]);
+
+export const SUPABASE_AUTH_AFFECTS_MAP: Readonly<Record<string, readonly string[]>> = {
+  signUp: ["auth.users", "auth.identities", "auth.sessions"],
+  signInWithPassword: ["auth.users", "auth.sessions"],
+  signInWithOtp: ["auth.users", "auth.one_time_tokens", "auth.sessions"],
+  signInWithOAuth: ["auth.users", "auth.identities", "auth.sessions"],
+  signOut: ["auth.sessions", "auth.refresh_tokens"],
+  resetPasswordForEmail: ["auth.users", "auth.one_time_tokens"],
+  resend: ["auth.users", "auth.one_time_tokens"],
+  updateUser: ["auth.users"],
+  getUser: ["auth.users"],
+  getSession: ["auth.sessions"],
+  refreshSession: ["auth.sessions", "auth.refresh_tokens"],
+  exchangeCodeForSession: ["auth.sessions", "auth.refresh_tokens"],
+  verifyOtp: ["auth.users", "auth.one_time_tokens", "auth.sessions"],
+  setSession: ["auth.sessions", "auth.refresh_tokens"],
+  "admin.generateLink": ["auth.users", "auth.one_time_tokens"],
+  "admin.createUser": ["auth.users", "auth.identities"],
+  "admin.deleteUser": ["auth.users", "auth.identities", "auth.sessions"],
+  "admin.updateUserById": ["auth.users"],
+  "admin.getUserById": ["auth.users"],
+  "admin.listUsers": ["auth.users"],
+  "admin.inviteUserByEmail": ["auth.users", "auth.one_time_tokens"],
+  "admin.signOut": ["auth.sessions", "auth.refresh_tokens"],
+};
+
+const SUPABASE_AUTH_NAME_HEURISTIC_RE =
+  /^(?:supabase|sb|client|supabaseClient|supabaseAdmin|sbClient|sbAdmin|authClient)$/i;
+
+function getSupabaseAuthAffects(method: string): string[] {
+  const mapped = SUPABASE_AUTH_AFFECTS_MAP[method];
+  if (mapped) return [...mapped];
+  if (method.startsWith("admin.")) return ["auth.users"];
+  return [];
+}
+
+function extractLeafReceiverName(node: Node | null): string | null {
+  if (!node) return null;
+  if (node.type === "identifier") return node.text;
+  if (node.type === "member_expression") {
+    return node.childForFieldName("property")?.text ?? null;
+  }
+  return null;
+}
+
 export interface EntryPointDataTrace {
   route_id: string;
   handler_symbol_id: string;
@@ -97,6 +172,7 @@ export interface EntryPointDataTrace {
   db_write_details?: RouteDbAccessDetail[];
   db_ddl?: SchemaDdlRecord[];
   db_dynamic?: DbDynamicRecord[];
+  auth_sdk_calls: AuthSdkCall[];
   traced_symbols: string[];
 }
 
@@ -1294,6 +1370,7 @@ export async function extractDataAccessAndSchemas(
   const walkedByPath = new Map(graph.files.map((f) => [f.path, f]));
   const embeddedSqliteTables = new Map<string, SqlTable>();
   const directRpcBySymbol = new Map<string, RouteRpcCall[]>();
+  const directAuthSdkBySymbol = new Map<string, AuthSdkCall[]>();
   const pendingEmbeddedAlters: Array<{
     tableName: string;
     column: SqlColumn;
@@ -1944,6 +2021,65 @@ export async function extractDataAccessAndSchemas(
             }
           }
 
+          // 2a-ii. Supabase Auth SDK calls (`<client>.auth.<method>(...)` and `<client>.auth.admin.<method>(...)`)
+          {
+            let authMethod: string | null = null;
+            let authClientObj: Node | null = null;
+            if (obj.type === "member_expression") {
+              const objProp = obj.childForFieldName("property")?.text;
+              const objParent = obj.childForFieldName("object");
+              if (objProp === "auth" && SUPABASE_AUTH_DIRECT_METHODS.has(propName)) {
+                authMethod = propName;
+                authClientObj = objParent;
+              } else if (
+                objProp === "admin" &&
+                objParent?.type === "member_expression" &&
+                objParent.childForFieldName("property")?.text === "auth"
+              ) {
+                authMethod = `admin.${propName}`;
+                authClientObj = objParent.childForFieldName("object");
+              }
+            }
+
+            if (authMethod && authClientObj) {
+              const clientInfo = supabaseTracker.resolveClientForReceiver(
+                pf.path,
+                authClientObj,
+                enclosingId,
+              );
+              let resolvedOrigin: AuthSdkReceiverOrigin | null = null;
+              if (
+                clientInfo.tracked &&
+                (clientInfo.origin === "tracked_client" ||
+                  clientInfo.origin === "helper_client" ||
+                  clientInfo.origin === "ctor_injected")
+              ) {
+                resolvedOrigin = clientInfo.origin;
+              } else if (clientInfo.origin === "untracked") {
+                const leaf = extractLeafReceiverName(authClientObj);
+                if (leaf && SUPABASE_AUTH_NAME_HEURISTIC_RE.test(leaf)) {
+                  resolvedOrigin = "name_heuristic";
+                }
+              }
+
+              if (resolvedOrigin) {
+                let aList = directAuthSdkBySymbol.get(enclosingId);
+                if (!aList) {
+                  aList = [];
+                  directAuthSdkBySymbol.set(enclosingId, aList);
+                }
+                aList.push({
+                  method: authMethod,
+                  receiver_origin: resolvedOrigin,
+                  file: pf.path,
+                  line: startLine,
+                  affects: getSupabaseAuthAffects(authMethod),
+                });
+              }
+              continue;
+            }
+          }
+
           // 2b. SQLite (`node:sqlite` / `better-sqlite3`): `.prepare(...)` and `.exec(...)`
           if ((propName === "prepare" || propName === "exec") && argsNode) {
             const firstArg = argsNode.namedChildren.find((c): c is Node => c !== null);
@@ -2558,6 +2694,7 @@ export async function extractDataAccessAndSchemas(
     const routeWriteDetMap = new Map<string, RouteDbAccessDetail>();
     const routeDdlMap = new Map<string, SchemaDdlRecord>();
     const routeDynMap = new Map<string, DbDynamicRecord>();
+    const routeAuthSdkMap = new Map<string, AuthSdkCall>();
     const stack: string[] = [ep.handler_symbol_id];
 
     while (stack.length > 0) {
@@ -2597,6 +2734,13 @@ export async function extractDataAccessAndSchemas(
         for (const dy of symDyn) {
           const yk = `${dy.file}\0${dy.line}\0${dy.symbol_id}\0${dy.expression}`;
           if (!routeDynMap.has(yk)) routeDynMap.set(yk, dy);
+        }
+      }
+      const symAuthSdk = directAuthSdkBySymbol.get(curSym);
+      if (symAuthSdk) {
+        for (const ac of symAuthSdk) {
+          const ak = `${ac.file}\0${ac.line}\0${ac.method}\0${ac.receiver_origin}`;
+          if (!routeAuthSdkMap.has(ak)) routeAuthSdkMap.set(ak, ac);
         }
       }
 
@@ -2639,6 +2783,13 @@ export async function extractDataAccessAndSchemas(
         a.line - b.line ||
         utf8Compare(a.symbol_id, b.symbol_id),
     );
+    const sortedAuthSdkCalls = [...routeAuthSdkMap.values()].sort(
+      (a, b) =>
+        utf8Compare(a.file, b.file) ||
+        a.line - b.line ||
+        utf8Compare(a.method, b.method) ||
+        utf8Compare(a.receiver_origin, b.receiver_origin),
+    );
 
     entryPointTraces.push({
       route_id: ep.route_id,
@@ -2650,6 +2801,7 @@ export async function extractDataAccessAndSchemas(
       ...(sortedWriteDetails.length > 0 ? { db_write_details: sortedWriteDetails } : {}),
       ...(sortedRouteDdl.length > 0 ? { db_ddl: sortedRouteDdl } : {}),
       ...(sortedRouteDyn.length > 0 ? { db_dynamic: sortedRouteDyn } : {}),
+      auth_sdk_calls: sortedAuthSdkCalls,
       traced_symbols: sortUtf8([...visited]),
     });
   }

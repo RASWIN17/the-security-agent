@@ -8,6 +8,7 @@ import type {
 import type { Engine1Config, ExcludedEntry, MapWarning } from "./config.js";
 import {
   extractDataAccessAndSchemas,
+  type AuthSdkCall,
   type DbDynamicRecord,
   type DirectDbOperation,
   type ExternalSdkCall,
@@ -138,6 +139,7 @@ export interface StructuralMapEntryPoint extends RouteEntryPoint {
   proxy_buffering_disabled?: boolean;
   route_config?: RouteConfigRecord;
   os_command_calls?: OsCommandCall[];
+  auth_sdk_calls: AuthSdkCall[];
 }
 
 export interface StructuralMapBody {
@@ -1155,6 +1157,7 @@ export async function compileCodebaseMap(
           ...(routeOsCommandCalls.length > 0
             ? { os_command_calls: routeOsCommandCalls }
             : {}),
+          auth_sdk_calls: trace?.auth_sdk_calls ?? [],
         };
       },
     );
