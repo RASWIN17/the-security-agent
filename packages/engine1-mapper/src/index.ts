@@ -155,6 +155,17 @@ export {
 } from "./resolver.js";
 
 export {
+  BODY_MODE_PRIORITY,
+  pickPrimaryBodyMode,
+  extractDirectRequestBodyModesFromFn,
+  extractJsBodyReadData,
+  resolveHandlerBodyModes,
+  type RequestBodyMode,
+  type ForwardedRequestCall,
+  type FunctionBodyReadSummary,
+} from "./extractors/body-mode.js";
+
+export {
   classifyBuiltinGuardKind,
   extractJsGuardInferenceData,
   inferGuardsForHandler,

@@ -31,6 +31,11 @@ import {
   type LockfileDependency,
 } from "./extractors/env-and-configs.js";
 import {
+  extractJsBodyReadData,
+  resolveHandlerBodyModes,
+  type FunctionBodyReadSummary,
+} from "./extractors/body-mode.js";
+import {
   extractJsGuardInferenceData,
   inferGuardsForHandler,
   mergeRouteGuardDetails,
@@ -750,6 +755,7 @@ export async function compileCodebaseMap(
     const osCommandCallsBySymbol = new Map<string, OsCommandCall[]>();
     const guardFactsBySymbol = new Map<string, SymbolGuardFacts>();
     const gateCandidatesByHandler = new Map<string, HandlerGuardGateCandidate[]>();
+    const bodyReadSummariesBySymbol = new Map<string, FunctionBodyReadSummary>();
 
     const extraSymbolsById = new Map<string, StructuralMapSymbolRecord>();
     const authoritativeLanguages = new Set<SupportedLanguage>();
@@ -844,6 +850,14 @@ export async function compileCodebaseMap(
             }
             for (const [hId, cands] of gInf.gateCandidatesByHandler.entries()) {
               gateCandidatesByHandler.set(hId, cands);
+            }
+            const bodyReads = extractJsBodyReadData(
+              parsed.tree.rootNode,
+              f.path,
+              parsedSymbolsByPath.get(f.path) ?? [],
+            );
+            for (const [symId, summary] of bodyReads.entries()) {
+              bodyReadSummariesBySymbol.set(symId, summary);
             }
           }
           return adapter.parseFile(parsed.tree, parsed.normalizedSource, f.path, {
@@ -1048,13 +1062,35 @@ export async function compileCodebaseMap(
         const targetFileMeta = ep.reexport_of
           ? fileMetaByPath.get(ep.reexport_of.file)
           : undefined;
-        const hasMultipart =
-          ep.body_mode === "multipart" ||
-          (fileMeta?.hasMultipart ?? false) ||
-          (targetFileMeta?.hasMultipart ?? false);
 
         const isJsTsRoute =
           lang === "typescript" || lang === "tsx" || lang === "javascript";
+
+        let resolvedBodyMode = ep.body_mode;
+        let resolvedBodyModes: string[] | undefined = ep.body_modes;
+        if (ep.framework === "nextjs_app") {
+          const bm = resolveHandlerBodyModes(
+            ep.handler_symbol_id,
+            bodyReadSummariesBySymbol,
+            callEdgesByCaller,
+          );
+          resolvedBodyMode = bm.bodyMode;
+          resolvedBodyModes = bm.bodyModes;
+        }
+
+        const hasMultipart =
+          resolvedBodyMode === "multipart" ||
+          resolvedBodyMode === "form" ||
+          (resolvedBodyModes?.includes("form") ?? false) ||
+          (fileMeta?.hasMultipart ?? false) ||
+          (targetFileMeta?.hasMultipart ?? false);
+
+        const finalBodyMode =
+          ep.framework !== "nextjs_app" &&
+          resolvedBodyMode === "none" &&
+          hasMultipart
+            ? "multipart"
+            : resolvedBodyMode;
 
         let routeRealtimeSignals: RouteRealtimeSignal[] = [];
         let proxyBufferingDisabled = false;
@@ -1131,8 +1167,10 @@ export async function compileCodebaseMap(
           ...(mergedGuards.guard_details.length > 0
             ? { guard_details: mergedGuards.guard_details }
             : {}),
-          body_mode:
-            ep.body_mode === "none" && hasMultipart ? "multipart" : ep.body_mode,
+          body_mode: finalBodyMode,
+          ...(resolvedBodyModes !== undefined
+            ? { body_modes: resolvedBodyModes }
+            : {}),
           db_reads: sortUtf8([...reads]),
           db_writes: sortUtf8([...writes]),
           ...(trace?.db_rpc && trace.db_rpc.length > 0 ? { db_rpc: trace.db_rpc } : {}),

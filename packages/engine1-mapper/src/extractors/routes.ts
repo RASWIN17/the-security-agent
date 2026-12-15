@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Node } from "web-tree-sitter";
 import type { Engine1Config, MapWarning } from "../config.js";
+import { extractDirectRequestBodyModesFromFn } from "./body-mode.js";
 import type { RouteGuardDetail } from "./guard-inference.js";
 import type { WorkspaceJail } from "../jail.js";
 import type { CodeParser, SupportedLanguage } from "../parser.js";
@@ -13,7 +14,16 @@ import {
 import { sortUtf8, toPosix, utf8Compare } from "../utils/determinism.js";
 import type { FileParseResult } from "./symbols.js";
 
-export type HttpBodyMode = "json" | "urlencoded" | "raw" | "multipart" | "none";
+export type HttpBodyMode =
+  | "json"
+  | "form"
+  | "text"
+  | "binary"
+  | "stream"
+  | "urlencoded"
+  | "raw"
+  | "multipart"
+  | "none";
 
 export type FrameworkKind =
   | "express"
@@ -61,6 +71,7 @@ export interface RouteEntryPoint {
   guard_details?: RouteGuardDetail[];
   validators: string[];
   body_mode: HttpBodyMode;
+  body_modes?: string[];
   reexport_of?: ReexportOrigin;
 }
 
@@ -471,42 +482,17 @@ function extractBodyGuardsFromNode(node: Node, language: SupportedLanguage): str
 }
 
 function detectNextBodyModeFromNode(node: Node): HttpBodyMode {
-  let mode: HttpBodyMode = "none";
-  const cursor = node.walk();
-  try {
-    let visiting = true;
-    while (visiting) {
-      const cur = cursor.currentNode;
-      if (cur.type === "call_expression") {
-        const fn = cur.childForFieldName("function");
-        if (fn?.type === "member_expression") {
-          const prop = fn.childForFieldName("property")?.text;
-          if (prop === "json") mode = "json";
-          else if (prop === "formData") mode = "multipart";
-          else if (prop === "text" || prop === "arrayBuffer" || prop === "blob") {
-            mode = "raw";
-          }
-        }
-      } else if (cur.type === "member_expression") {
-        const prop = cur.childForFieldName("property")?.text;
-        const obj = cur.childForFieldName("object")?.text;
-        if (prop === "body" && (obj === "req" || obj === "request")) {
-          if (mode === "none") mode = "json";
-        }
-      }
-
-      if (cursor.gotoFirstChild()) continue;
-      while (!cursor.gotoNextSibling()) {
-        if (!cursor.gotoParent()) {
-          visiting = false;
-          break;
-        }
-      }
-    }
-  } finally {
-    cursor.delete();
+  if (
+    node.type === "function_declaration" ||
+    node.type === "generator_function_declaration" ||
+    node.type === "function_expression" ||
+    node.type === "generator_function" ||
+    node.type === "arrow_function" ||
+    node.type === "method_definition"
+  ) {
+    return extractDirectRequestBodyModesFromFn(node).bodyMode;
   }
-  return mode;
+  return "none";
 }
 
 function collectJsTsValidatorVars(rootNode: Node): Set<string> {
