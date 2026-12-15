@@ -1,0 +1,523 @@
+import {
+  ALL_CATEGORY_IDS,
+  type CategoryId,
+  type ExcludedCategory,
+  type RouteAuthClassification,
+  type UnmappedSurfaceWarning,
+} from "../schemas/architecture-output.js";
+import type { Engine1StructuralMap } from "../schemas/engine1-input.js";
+import {
+  classifyFileScope,
+  normalizeRepoFilePath,
+  resolveFrameworkForFile,
+  type FileScope,
+} from "../classifiers/file-scope.js";
+import { classifyAllRoutes } from "../classifiers/route-auth.js";
+import { findMatchingDirectPackages } from "../data/ecosystem-packages.js";
+import {
+  canonicalizeIdentifier,
+  singularizeWord,
+} from "../utils/canonicalize.js";
+import {
+  sortExcludedCategories,
+  sortStrings,
+  sortUnmappedSurfaceWarnings,
+} from "../utils/hash.js";
+import { stripControlChars } from "../utils/sanitize.js";
+
+const AUTH_TABLE_TERMS = new Set(["user", "session", "account"]);
+
+const PAYMENT_TABLE_TERMS = new Set([
+  "payment",
+  "invoice",
+  "subscription",
+  "billing",
+  "checkout",
+  "payout",
+  "ledger",
+]);
+
+const PAYMENT_ROUTE_SEGMENTS = new Set([
+  "billing",
+  "checkout",
+  "payment",
+  "invoice",
+  "subscription",
+  "payout",
+]);
+
+const UPLOAD_ROUTE_SEGMENTS = new Set([
+  "upload",
+  "file",
+  "media",
+  "attachment",
+  "avatar",
+  "import",
+]);
+
+const AI_ENV_VAR_NAMES = new Set([
+  "OPENAI_API_KEY",
+  "ANTHROPIC_API_KEY",
+  "GEMINI_API_KEY",
+  "GOOGLE_GENERATIVE_AI_API_KEY",
+  "GOOGLE_AI_API_KEY",
+  "GROQ_API_KEY",
+  "OPENROUTER_API_KEY",
+  "DEEPSEEK_API_KEY",
+  "MISTRAL_API_KEY",
+  "COHERE_API_KEY",
+]);
+
+const MULTITENANCY_RBAC_TERMS = new Set([
+  "tenant",
+  "organization",
+  "org",
+  "workspace",
+  "team",
+  "role",
+  "permission",
+  "membership",
+]);
+
+const MULTITENANCY_ROUTE_SEGMENTS = new Set([
+  "tenant",
+  "organization",
+  "org",
+  "workspace",
+]);
+
+const WEBHOOK_ENV_VAR_REGEX =
+  /^(?:[A-Z0-9_]+_)?WEBHOOK(?:_[A-Z0-9_]+)?_SECRET$|^WEBHOOK_SECRET$|^SVIX_SECRET$/i;
+
+const PII_TABLE_OR_COLUMN_TERMS = new Set([
+  "ssn",
+  "national_id",
+  "passport",
+  "dob",
+  "date_of_birth",
+  "credit_card",
+  "tax_id",
+  "medical_record",
+  "patient",
+  "health_record",
+  "phone_number",
+  "home_address",
+]);
+
+const REALTIME_ROUTE_SEGMENTS = new Set(["stream", "events", "ws", "socket"]);
+
+function hasAnyToken(tokens: ReadonlySet<string>, targetTerms: ReadonlySet<string>): boolean {
+  for (const t of tokens) {
+    if (targetTerms.has(t)) return true;
+  }
+  return false;
+}
+
+function getNormalizedRouteSegments(normalizedPath: string): string[] {
+  return normalizedPath
+    .split("/")
+    .filter((s) => s.length > 0 && !(s.startsWith("{") && s.endsWith("}")));
+}
+
+function routeHasSegment(
+  routes: readonly RouteAuthClassification[],
+  targetSegments: ReadonlySet<string>,
+  singularize: boolean,
+): boolean {
+  for (const r of routes) {
+    for (const seg of getNormalizedRouteSegments(r.normalized_path)) {
+      const lower = seg.toLowerCase();
+      if (targetSegments.has(lower)) return true;
+      if (singularize && targetSegments.has(singularizeWord(lower))) return true;
+    }
+  }
+  return false;
+}
+
+export interface TableRecord {
+  name: string;
+  columns: string[];
+}
+
+export interface FeatureDetectionResult {
+  file_scopes: ReadonlyMap<string, FileScope>;
+  runtime_server_files: string[];
+  runtime_client_files: string[];
+  infra_config_files: string[];
+  non_runtime_files: string[];
+  route_auth_classifications: RouteAuthClassification[];
+  active_categories: CategoryId[];
+  excluded_categories: ExcludedCategory[];
+  unmapped_surface_warnings: UnmappedSurfaceWarning[];
+  tables: TableRecord[];
+}
+
+/**
+ * Extracts Engine 1's four static blind-spot categories into sorted, sanitized
+ * `unmapped_surface_warnings[]`:
+ * 1. `env_vars_dynamic[]` -> `DYNAMIC_ENV_LOOKUP`
+ * 2. `opaque_edges[]` -> `OPAQUE_DYNAMIC_EDGE`
+ * 3. `unresolved_imports[]` -> `UNRESOLVED_IMPORT`
+ * 4. `skipped_files[]` -> `SKIPPED_FILE`
+ */
+export function collectEngine1BlindSpotWarnings(
+  map: Engine1StructuralMap,
+): UnmappedSurfaceWarning[] {
+  const warnings: UnmappedSurfaceWarning[] = [];
+
+  for (const dyn of map.env_vars_dynamic) {
+    const src = stripControlChars(dyn.file_path) || "unknown";
+    const expr = stripControlChars(dyn.expression) || "dynamic_env";
+    const linePart = dyn.start_line !== undefined ? ` (line ${dyn.start_line})` : "";
+    warnings.push({
+      code: "DYNAMIC_ENV_LOOKUP",
+      source: src,
+      message: stripControlChars(
+        `Dynamic environment variable lookup \`${expr}\`${linePart} could not be statically resolved.`,
+      ),
+    });
+  }
+
+  for (const edge of map.opaque_edges) {
+    const src = stripControlChars(edge.src_path) || "unknown";
+    const kind = stripControlChars(edge.kind) || "dynamic_import";
+    const expr = stripControlChars(edge.raw_expression) || "unknown";
+    const linePart = edge.start_line !== undefined ? ` (line ${edge.start_line})` : "";
+    warnings.push({
+      code: "OPAQUE_DYNAMIC_EDGE",
+      source: src,
+      message: stripControlChars(
+        `Opaque dynamic edge (${kind}) \`${expr}\`${linePart} could not be statically resolved.`,
+      ),
+    });
+  }
+
+  for (const unres of map.unresolved_imports) {
+    const src = stripControlChars(unres.src_path) || "unknown";
+    const spec = stripControlChars(unres.specifier) || "unknown";
+    warnings.push({
+      code: "UNRESOLVED_IMPORT",
+      source: src,
+      message: stripControlChars(
+        `Unresolved import specifier \`${spec}\` in structural map.`,
+      ),
+    });
+  }
+
+  for (const skipped of map.skipped_files) {
+    const src = stripControlChars(skipped.path) || "unknown";
+    const reason = stripControlChars(skipped.reason) || "unknown";
+    warnings.push({
+      code: "SKIPPED_FILE",
+      source: src,
+      message: stripControlChars(`File skipped by Engine 1 (reason: ${reason}).`),
+    });
+  }
+
+  return sortUnmappedSurfaceWarnings(warnings);
+}
+
+/**
+ * Classifies all files (4-class scope), classifies all routes (5-class auth),
+ * detects active universal (`U1–U3`) and feature (`F1–F15`) categories with
+ * exact factual exclusion reasons, and surfaces all 4 Engine 1 static blind spots.
+ */
+export function detectFeatures(map: Engine1StructuralMap): FeatureDetectionResult {
+  // 1. Classify every file into one of 4 scopes
+  const fileScopes = new Map<string, FileScope>();
+  const runtimeServerFiles: string[] = [];
+  const runtimeClientFiles: string[] = [];
+  const infraConfigFiles: string[] = [];
+  const nonRuntimeFiles: string[] = [];
+
+  for (const file of map.files) {
+    const normPath = normalizeRepoFilePath(stripControlChars(file.path));
+    const framework = resolveFrameworkForFile(normPath, map.packages);
+    const scope = classifyFileScope({
+      path: normPath,
+      directives: file.directives,
+      framework,
+    });
+    fileScopes.set(normPath, scope);
+    fileScopes.set(file.path, scope);
+
+    if (scope === "runtime_server") runtimeServerFiles.push(normPath);
+    else if (scope === "runtime_client") runtimeClientFiles.push(normPath);
+    else if (scope === "infra_config") infraConfigFiles.push(normPath);
+    else nonRuntimeFiles.push(normPath);
+  }
+
+  const getScopeForPath = (rawPath: string): FileScope => {
+    const norm = normalizeRepoFilePath(stripControlChars(rawPath));
+    const cached = fileScopes.get(norm) ?? fileScopes.get(rawPath);
+    if (cached) return cached;
+    const framework = resolveFrameworkForFile(norm, map.packages);
+    return classifyFileScope({ path: norm, directives: [], framework });
+  };
+
+  // 2. Classify all entry points (routes)
+  const routeAuthClassifications = classifyAllRoutes(map.entry_points);
+
+  // 3. Collect unified table + column records from sql_tables[] and prisma_models[]
+  const tables: TableRecord[] = [];
+  for (const t of map.sql_tables) {
+    tables.push({
+      name: stripControlChars(t.name),
+      columns: t.columns.map((c) => stripControlChars(c.name)),
+    });
+  }
+  for (const pm of map.prisma_models) {
+    const tableName = stripControlChars(pm.mapped_table || pm.name);
+    tables.push({
+      name: tableName,
+      columns: pm.fields.map((f) => stripControlChars(f.name)),
+    });
+  }
+
+  const tableNameTokens = new Set<string>();
+  const tableAndColumnTokens = new Set<string>();
+  for (const tbl of tables) {
+    for (const tok of canonicalizeIdentifier(tbl.name).all) {
+      tableNameTokens.add(tok);
+      tableAndColumnTokens.add(tok);
+    }
+    for (const col of tbl.columns) {
+      for (const tok of canonicalizeIdentifier(col).all) {
+        tableAndColumnTokens.add(tok);
+      }
+    }
+  }
+
+  const deps = map.lockfile_dependencies;
+  const hasServerFiles = runtimeServerFiles.length > 0;
+
+  // 4. Evaluate each of the 18 frozen categories
+  const activeSet = new Set<CategoryId>();
+  const excluded: ExcludedCategory[] = [];
+
+  const recordCategory = (
+    id: CategoryId,
+    isActive: boolean,
+    exclusionReason: string,
+  ): void => {
+    if (isActive) {
+      activeSet.add(id);
+    } else {
+      excluded.push({ category: id, reason: exclusionReason });
+    }
+  };
+
+  // U1_ACCESS_CONTROL
+  recordCategory(
+    "U1_ACCESS_CONTROL",
+    map.entry_points.length > 0 || tables.length > 0,
+    "No entry_points and no sql_tables/prisma_models present in structural-map.json.",
+  );
+
+  // U2_INPUT_VALIDATION_INJECTION (Always active)
+  recordCategory("U2_INPUT_VALIDATION_INJECTION", true, "");
+
+  // U3_TRANSPORT_HEADERS_CONFIG (Always active)
+  recordCategory("U3_TRANSPORT_HEADERS_CONFIG", true, "");
+
+  // F1_AUTH_SESSIONS
+  const f1Pkgs = findMatchingDirectPackages("F1_AUTH_SESSIONS", deps);
+  const f1AuthRoutes = routeAuthClassifications.some(
+    (r) => r.auth_class === "public_auth_endpoint",
+  );
+  const f1AuthTables = hasAnyToken(tableNameTokens, AUTH_TABLE_TERMS);
+  recordCategory(
+    "F1_AUTH_SESSIONS",
+    f1Pkgs.length > 0 || f1AuthRoutes || f1AuthTables,
+    "No direct auth/JWT/session packages, no public_auth_endpoint routes, and no user/session/account SQL tables detected.",
+  );
+
+  // F2_DATABASE_SQL_ORM
+  const f2Pkgs = findMatchingDirectPackages("F2_DATABASE_SQL_ORM", deps);
+  recordCategory(
+    "F2_DATABASE_SQL_ORM",
+    tables.length > 0 || f2Pkgs.length > 0,
+    "No sql_tables/prisma_models and no direct database/ORM packages detected.",
+  );
+
+  // F3_PAYMENTS_BILLING
+  const f3Pkgs = findMatchingDirectPackages("F3_PAYMENTS_BILLING", deps);
+  const f3Tables = hasAnyToken(tableNameTokens, PAYMENT_TABLE_TERMS);
+  const f3Routes = routeHasSegment(
+    routeAuthClassifications,
+    PAYMENT_ROUTE_SEGMENTS,
+    true,
+  );
+  recordCategory(
+    "F3_PAYMENTS_BILLING",
+    f3Pkgs.length > 0 || f3Tables || f3Routes,
+    "No direct payment SDK packages, no payment/billing/ledger SQL tables, and no billing/checkout routes detected.",
+  );
+
+  // F4_FILE_UPLOAD_STORAGE
+  const f4MultipartEntryPoint = map.entry_points.some(
+    (ep) => ep.has_multipart || ep.body_mode.toLowerCase() === "multipart",
+  );
+  const f4MultipartFile = map.files.some((f) => {
+    if (!f.has_multipart) return false;
+    const scope = getScopeForPath(f.path);
+    return scope === "runtime_server" || scope === "runtime_client";
+  });
+  const f4Pkgs = findMatchingDirectPackages("F4_FILE_UPLOAD_STORAGE", deps);
+  const f4Routes = routeHasSegment(
+    routeAuthClassifications,
+    UPLOAD_ROUTE_SEGMENTS,
+    true,
+  );
+  recordCategory(
+    "F4_FILE_UPLOAD_STORAGE",
+    f4MultipartEntryPoint || f4MultipartFile || f4Pkgs.length > 0 || f4Routes,
+    "No multipart signals in entry_points/files, no direct upload/storage SDK packages, and no upload/file/media routes detected.",
+  );
+
+  // F5_OUTBOUND_HTTP_SSRF (runtime_server ONLY)
+  const f5ServerCalls = map.external_sdk_calls.some(
+    (c) => getScopeForPath(c.file_path) === "runtime_server",
+  );
+  const f5Pkgs = hasServerFiles
+    ? findMatchingDirectPackages("F5_OUTBOUND_HTTP_SSRF", deps)
+    : [];
+  recordCategory(
+    "F5_OUTBOUND_HTTP_SSRF",
+    f5ServerCalls || f5Pkgs.length > 0,
+    "No external_sdk_calls in runtime_server files and no direct HTTP client packages paired with runtime_server code detected.",
+  );
+
+  // F6_AI_LLM_AGENTS
+  const f6Pkgs = findMatchingDirectPackages("F6_AI_LLM_AGENTS", deps);
+  const f6Env = map.env_vars.some((ev) =>
+    AI_ENV_VAR_NAMES.has(ev.name.trim().toUpperCase()),
+  );
+  recordCategory(
+    "F6_AI_LLM_AGENTS",
+    f6Pkgs.length > 0 || f6Env,
+    "No direct AI/LLM/MCP SDK packages and no AI provider API key env_vars detected.",
+  );
+
+  // F7_PUBLIC_API_GRAPHQL
+  const f7Graphql = routeAuthClassifications.some(
+    (r) => r.auth_class === "graphql_endpoint",
+  );
+  recordCategory(
+    "F7_PUBLIC_API_GRAPHQL",
+    map.entry_points.length > 0 || f7Graphql,
+    "No entry_points or GraphQL endpoints detected in structural-map.json.",
+  );
+
+  // F8_SECRETS_ENV_CONFIG
+  recordCategory(
+    "F8_SECRETS_ENV_CONFIG",
+    map.env_vars.length > 0 || map.env_vars_dynamic.length > 0,
+    "No static env_vars and no env_vars_dynamic entries detected in structural-map.json.",
+  );
+
+  // F9_MULTITENANCY_RBAC
+  const f9TablesOrCols = hasAnyToken(
+    tableAndColumnTokens,
+    MULTITENANCY_RBAC_TERMS,
+  );
+  const f9Rls =
+    map.sql_policies.length > 0 || map.sql_tables.some((t) => t.rls_enabled);
+  const f9Routes = routeHasSegment(
+    routeAuthClassifications,
+    MULTITENANCY_ROUTE_SEGMENTS,
+    true,
+  );
+  recordCategory(
+    "F9_MULTITENANCY_RBAC",
+    f9TablesOrCols || f9Rls || f9Routes,
+    "No tenant/org/workspace/role/permission SQL tables or columns, no sql_policies/rls_enabled tables, and no tenant/org/workspace routes detected.",
+  );
+
+  // F10_WEBHOOKS_ASYNC
+  const f10WebhookRoutes = routeAuthClassifications.some(
+    (r) => r.auth_class === "public_webhook_signature_required",
+  );
+  const f10Pkgs = findMatchingDirectPackages("F10_WEBHOOKS_ASYNC", deps);
+  const f10Env = map.env_vars.some((ev) =>
+    WEBHOOK_ENV_VAR_REGEX.test(ev.name.trim()),
+  );
+  recordCategory(
+    "F10_WEBHOOKS_ASYNC",
+    f10WebhookRoutes || f10Pkgs.length > 0 || f10Env,
+    "No public_webhook_signature_required routes, no direct webhook verification SDKs, and no webhook secret env_vars detected.",
+  );
+
+  // F11_SUPPLY_CHAIN_DEPS
+  recordCategory(
+    "F11_SUPPLY_CHAIN_DEPS",
+    deps.length > 0 || infraConfigFiles.length > 0,
+    "No lockfile_dependencies and no infra_config manifest/lockfile files detected in structural-map.json.",
+  );
+
+  // F12_CRYPTO_PII
+  const f12Pkgs = findMatchingDirectPackages("F12_CRYPTO_PII", deps);
+  const f12PiiTablesOrCols = hasAnyToken(
+    tableAndColumnTokens,
+    PII_TABLE_OR_COLUMN_TERMS,
+  );
+  recordCategory(
+    "F12_CRYPTO_PII",
+    f12Pkgs.length > 0 || f12PiiTablesOrCols,
+    "No direct crypto/KMS packages and no PII/PHI SQL tables or columns detected.",
+  );
+
+  // F13_LOGGING_AUDIT_ERRORS (runtime_server OR entry_points ONLY; NOT infra_config or non_runtime alone)
+  recordCategory(
+    "F13_LOGGING_AUDIT_ERRORS",
+    hasServerFiles || map.entry_points.length > 0,
+    "No runtime_server files and no entry_points detected (infra_config and non_runtime files alone do not activate server logging controls).",
+  );
+
+  // F14_REALTIME_STREAMING
+  const f14RealtimeEntry = map.entry_points.some((ep) => ep.has_realtime);
+  const f14RealtimeFile = map.files.some((f) => {
+    if (!f.has_realtime) return false;
+    const scope = getScopeForPath(f.path);
+    return scope === "runtime_server" || scope === "runtime_client";
+  });
+  const f14Pkgs = findMatchingDirectPackages("F14_REALTIME_STREAMING", deps);
+  const f14Routes = routeHasSegment(
+    routeAuthClassifications,
+    REALTIME_ROUTE_SEGMENTS,
+    false,
+  );
+  recordCategory(
+    "F14_REALTIME_STREAMING",
+    f14RealtimeEntry || f14RealtimeFile || f14Pkgs.length > 0 || f14Routes,
+    "No has_realtime signals in entry_points/files, no direct WebSocket/SSE packages, and no /stream|/events|/ws|/socket routes detected.",
+  );
+
+  // F15_FRONTEND_TEMPLATES
+  const f15Pkgs = findMatchingDirectPackages("F15_FRONTEND_TEMPLATES", deps);
+  recordCategory(
+    "F15_FRONTEND_TEMPLATES",
+    runtimeClientFiles.length > 0 || f15Pkgs.length > 0,
+    "No runtime_client source/template files and no direct frontend framework npm packages detected.",
+  );
+
+  // Sanity: every frozen category is either active or excluded
+  const activeCategories = sortStrings([...activeSet]) as CategoryId[];
+  const excludedCategories = sortExcludedCategories(excluded);
+  if (activeCategories.length + excludedCategories.length !== ALL_CATEGORY_IDS.length) {
+    throw new Error("Internal invariant error: category partition mismatch");
+  }
+
+  return {
+    file_scopes: fileScopes,
+    runtime_server_files: sortStrings(runtimeServerFiles),
+    runtime_client_files: sortStrings(runtimeClientFiles),
+    infra_config_files: sortStrings(infraConfigFiles),
+    non_runtime_files: sortStrings(nonRuntimeFiles),
+    route_auth_classifications: routeAuthClassifications,
+    active_categories: activeCategories,
+    excluded_categories: excludedCategories,
+    unmapped_surface_warnings: collectEngine1BlindSpotWarnings(map),
+    tables,
+  };
+}

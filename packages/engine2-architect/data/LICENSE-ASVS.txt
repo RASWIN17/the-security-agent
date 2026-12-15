@@ -1,0 +1,14 @@
+OWASP Application Security Verification Standard (ASVS) 5.0.0 Attribution
+
+The vendored file `asvs-5.0.0.json` is an unmodified, LF-normalized copy of:
+  OWASP_Application_Security_Verification_Standard_5.0.0_en.flat.json
+from the official OWASP ASVS project (tag v5.0.0):
+  https://github.com/OWASP/ASVS
+
+Copyright (c) The OWASP Foundation.
+Licensed under the Creative Commons Attribution-ShareAlike 4.0 International
+License (CC BY-SA 4.0):
+  https://creativecommons.org/licenses/by-sa/4.0/
+
+You are free to share and adapt the ASVS standard under the terms of CC BY-SA 4.0
+with appropriate attribution to the OWASP Foundation and OWASP ASVS project.

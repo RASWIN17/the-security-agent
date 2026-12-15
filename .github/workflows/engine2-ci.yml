@@ -1,0 +1,90 @@
+name: Engine 2 Architect CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "packages/engine2-architect/**"
+      - ".github/workflows/engine2-ci.yml"
+      - ".gitattributes"
+  pull_request:
+    paths:
+      - "packages/engine2-architect/**"
+      - ".github/workflows/engine2-ci.yml"
+      - ".gitattributes"
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.os }} · Node 24)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    defaults:
+      run:
+        working-directory: packages/engine2-architect
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: packages/engine2-architect/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build
+        run: npm run build
+
+      - name: Run full test suite
+        run: npm test
+
+      - name: Verify cross-OS pinned golden architecture_hash via CLI
+        shell: bash
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const os = require("node:os");
+            const path = require("node:path");
+            const { spawnSync } = require("node:child_process");
+
+            const EXPECTED_HASH = "4a99e4d646b16e8ade9dcfdd8acdc4e12a062833e262548281e4b589326db86b";
+            const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), "engine2-ci-golden-"));
+            try {
+              const secplanDir = path.join(tmpRepo, ".secplan");
+              fs.mkdirSync(secplanDir, { recursive: true });
+              fs.copyFileSync(
+                path.resolve("test/fixtures/sample-structural-map.json"),
+                path.join(secplanDir, "structural-map.json")
+              );
+
+              const res = spawnSync(process.execPath, [path.resolve("dist/cli.js"), "--repo", tmpRepo], {
+                encoding: "utf8"
+              });
+              if (res.status !== 0) {
+                console.error(res.stderr);
+                process.exit(1);
+              }
+              const summary = JSON.parse(res.stdout.trim());
+              if (summary.architecture_hash !== EXPECTED_HASH) {
+                console.error(`Golden hash mismatch: expected ${EXPECTED_HASH}, got ${summary.architecture_hash}`);
+                process.exit(1);
+              }
+              console.log(`Golden architecture_hash verified on ${process.platform}: ${summary.architecture_hash}`);
+            } finally {
+              fs.rmSync(tmpRepo, { recursive: true, force: true });
+            }
+          '

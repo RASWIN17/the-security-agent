@@ -1,0 +1,85 @@
+{
+  "schema_version": "1.1.0",
+  "structural_hash": "11111111111111111111111111111111",
+  "resolver_config_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "packages": [
+    {
+      "root_dir": ".",
+      "ecosystem": "npm",
+      "framework": "vite_spa"
+    }
+  ],
+  "files": [
+    {
+      "path": "package.json",
+      "size": 520,
+      "content_hash": "1001",
+      "language": null,
+      "is_env_file": false,
+      "directives": [],
+      "has_multipart": false,
+      "has_realtime": false
+    },
+    {
+      "path": "package-lock.json",
+      "size": 2400,
+      "content_hash": "1002",
+      "language": null,
+      "is_env_file": false,
+      "directives": [],
+      "has_multipart": false,
+      "has_realtime": false
+    },
+    {
+      "path": "src/App.tsx",
+      "size": 640,
+      "content_hash": "1003",
+      "language": "tsx",
+      "is_env_file": false,
+      "directives": [],
+      "has_multipart": false,
+      "has_realtime": false
+    },
+    {
+      "path": "src/pages/Landing.tsx",
+      "size": 880,
+      "content_hash": "1004",
+      "language": "tsx",
+      "is_env_file": false,
+      "directives": [],
+      "has_multipart": false,
+      "has_realtime": false
+    }
+  ],
+  "skipped_files": [],
+  "unresolved_imports": [],
+  "opaque_edges": [],
+  "entry_points": [],
+  "next_middlewares": [],
+  "prisma_models": [],
+  "sql_tables": [],
+  "sql_policies": [],
+  "external_sdk_calls": [],
+  "env_vars": [],
+  "env_vars_dynamic": [],
+  "lockfile_dependencies": [
+    {
+      "name": "react",
+      "version": "19.0.0",
+      "ecosystem": "npm",
+      "is_direct": true
+    },
+    {
+      "name": "react-dom",
+      "version": "19.0.0",
+      "ecosystem": "npm",
+      "is_direct": true
+    },
+    {
+      "name": "vite",
+      "version": "6.1.0",
+      "ecosystem": "npm",
+      "is_direct": true
+    }
+  ]
+}

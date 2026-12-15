@@ -1,0 +1,195 @@
+{
+  "schema_version": "1.1.0",
+  "structural_hash": "44444444444444444444444444444444",
+  "resolver_config_hash": "dddddddddddddddddddddddddddddddd",
+  "packages": [
+    {
+      "root_dir": ".",
+      "ecosystem": "composer",
+      "framework": "laravel"
+    }
+  ],
+  "files": [
+    {
+      "path": "composer.json",
+      "size": 840,
+      "content_hash": "4001",
+      "language": null,
+      "is_env_file": false,
+      "directives": [],
+      "has_multipart": false,
+      "has_realtime": false
+    },
+    {
+      "path": "composer.lock",
+      "size": 5200,
+      "content_hash": "4002",
+      "language": null,
+      "is_env_file": false,
+      "directives": [],
+      "has_multipart": false,
+      "has_realtime": false
+    },
+    {
+      "path": "routes/api.php",
+      "size": 680,
+      "content_hash": "4003",
+      "language": "php",
+      "is_env_file": false,
+      "directives": [],
+      "has_multipart": false,
+      "has_realtime": false
+    },
+    {
+      "path": "app/Http/Controllers/CheckoutController.php",
+      "size": 1240,
+      "content_hash": "4004",
+      "language": "php",
+      "is_env_file": false,
+      "directives": [],
+      "has_multipart": false,
+      "has_realtime": false
+    },
+    {
+      "path": "resources/views/orders/show.blade.php",
+      "size": 560,
+      "content_hash": "4005",
+      "language": null,
+      "is_env_file": false,
+      "directives": [],
+      "has_multipart": false,
+      "has_realtime": false
+    }
+  ],
+  "skipped_files": [],
+  "unresolved_imports": [],
+  "opaque_edges": [],
+  "entry_points": [
+    {
+      "route_id": "POST /api/login::routes/api.php::login",
+      "framework": "laravel",
+      "method": "POST",
+      "path": "/api/login",
+      "file_path": "routes/api.php",
+      "middlewares": [],
+      "guards": [],
+      "validators": [],
+      "body_mode": "json",
+      "db_reads": ["users"],
+      "db_writes": [],
+      "traced_symbols": [],
+      "has_multipart": false,
+      "has_realtime": false
+    },
+    {
+      "route_id": "POST /api/checkout::app/Http/Controllers/CheckoutController.php::store",
+      "framework": "laravel",
+      "method": "POST",
+      "path": "/api/checkout",
+      "file_path": "app/Http/Controllers/CheckoutController.php",
+      "middlewares": ["auth:sanctum"],
+      "guards": ["auth:sanctum"],
+      "validators": [],
+      "body_mode": "json",
+      "db_reads": ["orders"],
+      "db_writes": ["payments"],
+      "traced_symbols": [],
+      "has_multipart": false,
+      "has_realtime": false
+    },
+    {
+      "route_id": "GET /api/orders/{id}::app/Http/Controllers/CheckoutController.php::show",
+      "framework": "laravel",
+      "method": "GET",
+      "path": "/api/orders/{id}",
+      "file_path": "app/Http/Controllers/CheckoutController.php",
+      "middlewares": ["auth:sanctum"],
+      "guards": ["auth:sanctum"],
+      "validators": [],
+      "body_mode": "none",
+      "db_reads": ["orders"],
+      "db_writes": [],
+      "traced_symbols": [],
+      "has_multipart": false,
+      "has_realtime": false
+    },
+    {
+      "route_id": "POST /api/webhooks/stripe::routes/api.php::handleStripeWebhook",
+      "framework": "laravel",
+      "method": "POST",
+      "path": "/api/webhooks/stripe",
+      "file_path": "routes/api.php",
+      "middlewares": [],
+      "guards": [],
+      "validators": [],
+      "body_mode": "raw",
+      "db_reads": [],
+      "db_writes": ["payments"],
+      "traced_symbols": [],
+      "has_multipart": false,
+      "has_realtime": false
+    }
+  ],
+  "next_middlewares": [],
+  "prisma_models": [],
+  "sql_tables": [
+    {
+      "name": "users",
+      "schema": null,
+      "columns": [{ "name": "id", "type": "bigint", "nullable": false, "primary_key": true }],
+      "rls_enabled": false,
+      "rls_forced": false,
+      "file_path": "database/migrations/001_create_users.php"
+    },
+    {
+      "name": "orders",
+      "schema": null,
+      "columns": [
+        { "name": "id", "type": "bigint", "nullable": false, "primary_key": true },
+        { "name": "user_id", "type": "bigint", "nullable": false, "primary_key": false }
+      ],
+      "rls_enabled": false,
+      "rls_forced": false,
+      "file_path": "database/migrations/002_create_orders.php"
+    },
+    {
+      "name": "payments",
+      "schema": null,
+      "columns": [
+        { "name": "id", "type": "bigint", "nullable": false, "primary_key": true },
+        { "name": "order_id", "type": "bigint", "nullable": false, "primary_key": false }
+      ],
+      "rls_enabled": false,
+      "rls_forced": false,
+      "file_path": "database/migrations/003_create_payments.php"
+    }
+  ],
+  "sql_policies": [],
+  "external_sdk_calls": [],
+  "env_vars": [
+    { "name": "DATABASE_URL", "sources": [{ "file_path": ".env", "kind": "dotenv" }] },
+    { "name": "STRIPE_SECRET_KEY", "sources": [{ "file_path": ".env", "kind": "dotenv" }] },
+    { "name": "STRIPE_WEBHOOK_SECRET", "sources": [{ "file_path": ".env", "kind": "dotenv" }] }
+  ],
+  "env_vars_dynamic": [],
+  "lockfile_dependencies": [
+    {
+      "name": "stripe/stripe-php",
+      "version": "16.4.0",
+      "ecosystem": "composer",
+      "is_direct": true
+    },
+    {
+      "name": "laravel/sanctum",
+      "version": "4.0.8",
+      "ecosystem": "composer",
+      "is_direct": true
+    },
+    {
+      "name": "illuminate/database",
+      "version": "11.36.0",
+      "ecosystem": "composer",
+      "is_direct": true
+    }
+  ]
+}

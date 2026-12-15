@@ -1,0 +1,211 @@
+{
+  "schema_version": "1.1.0",
+  "structural_hash": "22222222222222222222222222222222",
+  "resolver_config_hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "packages": [
+    {
+      "root_dir": ".",
+      "ecosystem": "maven",
+      "framework": "spring_boot"
+    }
+  ],
+  "files": [
+    {
+      "path": "pom.xml",
+      "size": 1950,
+      "content_hash": "2001",
+      "language": null,
+      "is_env_file": false,
+      "directives": [],
+      "has_multipart": false,
+      "has_realtime": false
+    },
+    {
+      "path": "src/main/java/com/bank/WireTransferController.java",
+      "size": 1420,
+      "content_hash": "2002",
+      "language": "java",
+      "is_env_file": false,
+      "directives": [],
+      "has_multipart": false,
+      "has_realtime": false
+    },
+    {
+      "path": "src/main/java/com/bank/AuthController.java",
+      "size": 980,
+      "content_hash": "2003",
+      "language": "java",
+      "is_env_file": false,
+      "directives": [],
+      "has_multipart": false,
+      "has_realtime": false
+    },
+    {
+      "path": "src/main/java/com/bank/SwiftGatewayClient.java",
+      "size": 760,
+      "content_hash": "2004",
+      "language": "java",
+      "is_env_file": false,
+      "directives": [],
+      "has_multipart": false,
+      "has_realtime": false
+    }
+  ],
+  "skipped_files": [],
+  "unresolved_imports": [],
+  "opaque_edges": [],
+  "entry_points": [
+    {
+      "route_id": "POST /api/v1/wire-transfers::src/main/java/com/bank/WireTransferController.java::initiateWire",
+      "framework": "spring_boot",
+      "method": "POST",
+      "path": "/api/v1/wire-transfers",
+      "file_path": "src/main/java/com/bank/WireTransferController.java",
+      "middlewares": [],
+      "guards": ["PreAuthorize"],
+      "validators": ["Valid"],
+      "body_mode": "json",
+      "db_reads": ["bank_accounts"],
+      "db_writes": ["wire_transfers", "ledger_entries"],
+      "traced_symbols": [],
+      "has_multipart": false,
+      "has_realtime": false
+    },
+    {
+      "route_id": "GET /api/v1/bank-accounts/{id}::src/main/java/com/bank/WireTransferController.java::getAccount",
+      "framework": "spring_boot",
+      "method": "GET",
+      "path": "/api/v1/bank-accounts/{id}",
+      "file_path": "src/main/java/com/bank/WireTransferController.java",
+      "middlewares": [],
+      "guards": ["PreAuthorize"],
+      "validators": [],
+      "body_mode": "none",
+      "db_reads": ["bank_accounts"],
+      "db_writes": [],
+      "traced_symbols": [],
+      "has_multipart": false,
+      "has_realtime": false
+    },
+    {
+      "route_id": "POST /api/auth/login::src/main/java/com/bank/AuthController.java::login",
+      "framework": "spring_boot",
+      "method": "POST",
+      "path": "/api/auth/login",
+      "file_path": "src/main/java/com/bank/AuthController.java",
+      "middlewares": [],
+      "guards": [],
+      "validators": ["Valid"],
+      "body_mode": "json",
+      "db_reads": ["users"],
+      "db_writes": [],
+      "traced_symbols": [],
+      "has_multipart": false,
+      "has_realtime": false
+    }
+  ],
+  "next_middlewares": [],
+  "prisma_models": [],
+  "sql_tables": [
+    {
+      "name": "bank_accounts",
+      "schema": "public",
+      "columns": [
+        { "name": "id", "type": "uuid", "nullable": false, "primary_key": true },
+        { "name": "iban", "type": "text", "nullable": false, "primary_key": false },
+        { "name": "ssn", "type": "text", "nullable": false, "primary_key": false },
+        { "name": "tenant_id", "type": "uuid", "nullable": false, "primary_key": false }
+      ],
+      "rls_enabled": true,
+      "rls_forced": true,
+      "file_path": "db/migrations/001_banking.sql"
+    },
+    {
+      "name": "wire_transfers",
+      "schema": "public",
+      "columns": [
+        { "name": "id", "type": "uuid", "nullable": false, "primary_key": true },
+        { "name": "swift_code", "type": "text", "nullable": false, "primary_key": false },
+        { "name": "amount_cents", "type": "bigint", "nullable": false, "primary_key": false }
+      ],
+      "rls_enabled": true,
+      "rls_forced": false,
+      "file_path": "db/migrations/001_banking.sql"
+    },
+    {
+      "name": "ledger_entries",
+      "schema": "public",
+      "columns": [
+        { "name": "id", "type": "uuid", "nullable": false, "primary_key": true },
+        { "name": "account_id", "type": "uuid", "nullable": false, "primary_key": false }
+      ],
+      "rls_enabled": false,
+      "rls_forced": false,
+      "file_path": "db/migrations/001_banking.sql"
+    },
+    {
+      "name": "users",
+      "schema": "public",
+      "columns": [
+        { "name": "id", "type": "uuid", "nullable": false, "primary_key": true }
+      ],
+      "rls_enabled": false,
+      "rls_forced": false,
+      "file_path": "db/migrations/001_banking.sql"
+    }
+  ],
+  "sql_policies": [
+    {
+      "name": "bank_accounts_tenant_isolation",
+      "table": "bank_accounts",
+      "schema": "public",
+      "command": "ALL",
+      "permissive": true,
+      "roles": ["authenticated"],
+      "has_using": true,
+      "has_with_check": true,
+      "file_path": "db/migrations/001_banking.sql"
+    }
+  ],
+  "external_sdk_calls": [
+    {
+      "provider": "http_client",
+      "sdk_package": "okhttp3",
+      "call_expression": "okHttpClient.newCall",
+      "file_path": "src/main/java/com/bank/SwiftGatewayClient.java",
+      "start_line": 24
+    }
+  ],
+  "env_vars": [
+    { "name": "DATABASE_URL", "sources": [{ "file_path": ".env", "kind": "dotenv" }] },
+    { "name": "JWT_SIGNING_SECRET", "sources": [{ "file_path": ".env", "kind": "dotenv" }] },
+    { "name": "KMS_ENCRYPTION_KEY", "sources": [{ "file_path": ".env", "kind": "dotenv" }] }
+  ],
+  "env_vars_dynamic": [],
+  "lockfile_dependencies": [
+    {
+      "name": "org.springframework.boot:spring-boot-starter-security",
+      "version": "3.4.0",
+      "ecosystem": "maven",
+      "is_direct": true
+    },
+    {
+      "name": "org.springframework.boot:spring-boot-starter-data-jpa",
+      "version": "3.4.0",
+      "ecosystem": "maven",
+      "is_direct": true
+    },
+    {
+      "name": "org.bouncycastle:bcprov-jdk18on",
+      "version": "1.79",
+      "ecosystem": "maven",
+      "is_direct": true
+    },
+    {
+      "name": "com.squareup.okhttp3:okhttp",
+      "version": "4.12.0",
+      "ecosystem": "maven",
+      "is_direct": true
+    }
+  ]
+}

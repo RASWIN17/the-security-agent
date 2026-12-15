@@ -1,0 +1,183 @@
+import { z } from "zod";
+import { UNTRUSTED_DATA_NOTICE } from "../utils/sanitize.js";
+
+export const ARCHITECTURE_SCHEMA_VERSION = "4.4.0" as const;
+
+export const UNIVERSAL_CATEGORY_IDS = [
+  "U1_ACCESS_CONTROL",
+  "U2_INPUT_VALIDATION_INJECTION",
+  "U3_TRANSPORT_HEADERS_CONFIG",
+] as const;
+
+export const FEATURE_CATEGORY_IDS = [
+  "F1_AUTH_SESSIONS",
+  "F2_DATABASE_SQL_ORM",
+  "F3_PAYMENTS_BILLING",
+  "F4_FILE_UPLOAD_STORAGE",
+  "F5_OUTBOUND_HTTP_SSRF",
+  "F6_AI_LLM_AGENTS",
+  "F7_PUBLIC_API_GRAPHQL",
+  "F8_SECRETS_ENV_CONFIG",
+  "F9_MULTITENANCY_RBAC",
+  "F10_WEBHOOKS_ASYNC",
+  "F11_SUPPLY_CHAIN_DEPS",
+  "F12_CRYPTO_PII",
+  "F13_LOGGING_AUDIT_ERRORS",
+  "F14_REALTIME_STREAMING",
+  "F15_FRONTEND_TEMPLATES",
+] as const;
+
+export const ALL_CATEGORY_IDS = [
+  ...UNIVERSAL_CATEGORY_IDS,
+  ...FEATURE_CATEGORY_IDS,
+] as const;
+
+export const CategoryIdSchema = z.enum(ALL_CATEGORY_IDS);
+export type CategoryId = z.infer<typeof CategoryIdSchema>;
+
+export const DOMAIN_IDS = [
+  "banking_fintech",
+  "healthcare_phi",
+  "ai_agent",
+  "ecommerce_marketplace",
+  "saas_b2b",
+  "content_marketing_static",
+] as const;
+
+export const DomainIdSchema = z.enum(DOMAIN_IDS);
+export type DomainId = z.infer<typeof DomainIdSchema>;
+
+export const AssuranceLevelSchema = z.enum(["L1", "L2", "L3"]);
+export type AssuranceLevel = z.infer<typeof AssuranceLevelSchema>;
+
+export const ConfidenceSchema = z.enum(["high", "medium", "low"]);
+export type Confidence = z.infer<typeof ConfidenceSchema>;
+
+export const EscalationReasonSchema = z
+  .enum([
+    "l2_floor_auth_multitenant_or_pii",
+    "l3_domain_threshold_met",
+    "cli_domain_override",
+    "cli_level_override",
+  ])
+  .nullable();
+export type EscalationReason = z.infer<typeof EscalationReasonSchema>;
+
+export const MatchedSignalSchema = z.object({
+  domain: DomainIdSchema,
+  group: z.string().min(1),
+  signal: z.string().min(1),
+  weight: z.number(),
+  source_field: z.string().min(1),
+});
+export type MatchedSignal = z.infer<typeof MatchedSignalSchema>;
+
+export const DomainClassificationSchema = z.object({
+  primary_domain: DomainIdSchema,
+  secondary_domains: z.array(DomainIdSchema),
+  assurance_level: AssuranceLevelSchema,
+  confidence: ConfidenceSchema,
+  override_applied: z.boolean(),
+  escalation_reason: EscalationReasonSchema,
+  matched_signals: z.array(MatchedSignalSchema),
+});
+export type DomainClassification = z.infer<typeof DomainClassificationSchema>;
+
+export const RouteAuthClassSchema = z.enum([
+  "public_unauthenticated",
+  "public_auth_endpoint",
+  "public_webhook_signature_required",
+  "session_protected_required",
+  "graphql_endpoint",
+]);
+export type RouteAuthClass = z.infer<typeof RouteAuthClassSchema>;
+
+export const RouteAuthClassificationSchema = z.object({
+  route_id: z.string().min(1),
+  method: z.string().min(1),
+  raw_path: z.string().min(1),
+  normalized_path: z.string().min(1),
+  auth_class: RouteAuthClassSchema,
+});
+export type RouteAuthClassification = z.infer<
+  typeof RouteAuthClassificationSchema
+>;
+
+export const ExcludedCategorySchema = z.object({
+  category: CategoryIdSchema,
+  reason: z.string().min(1),
+});
+export type ExcludedCategory = z.infer<typeof ExcludedCategorySchema>;
+
+export const UnmappedSurfaceWarningCodeSchema = z.enum([
+  "DYNAMIC_ENV_LOOKUP",
+  "OPAQUE_DYNAMIC_EDGE",
+  "UNRESOLVED_IMPORT",
+  "SKIPPED_FILE",
+  "BELOW_L3_THRESHOLD",
+]);
+export type UnmappedSurfaceWarningCode = z.infer<
+  typeof UnmappedSurfaceWarningCodeSchema
+>;
+
+export const UnmappedSurfaceWarningSchema = z.object({
+  code: UnmappedSurfaceWarningCodeSchema,
+  source: z.string().min(1),
+  message: z.string().min(1),
+});
+export type UnmappedSurfaceWarning = z.infer<
+  typeof UnmappedSurfaceWarningSchema
+>;
+
+export const StandardsSchema = z.object({
+  asvs5: z.array(z.string().regex(/^V\d+\.\d+\.\d+$/)),
+  owasp_2025: z.array(z.string().regex(/^A(?:0[1-9]|10):2025$/)),
+  owasp_api: z.array(z.string().regex(/^API(?:[1-9]|10):2023$/)),
+  owasp_asi_2026: z.array(z.string().regex(/^ASI(?:0[1-9]|10):2026$/)),
+  cwe: z.array(z.string().regex(/^CWE-\d+$/)),
+});
+export type Standards = z.infer<typeof StandardsSchema>;
+
+export const RequirementTargetsSchema = z.object({
+  route_ids: z.array(z.string()),
+  sql_tables: z.array(z.string()),
+  env_vars: z.array(z.string()),
+  sdk_calls: z.array(z.string()),
+  files: z.array(z.string()),
+});
+export type RequirementTargets = z.infer<typeof RequirementTargetsSchema>;
+
+export const RequirementPrioritySchema = z.enum(["MUST_HAVE", "SHOULD_HAVE"]);
+export type RequirementPriority = z.infer<typeof RequirementPrioritySchema>;
+
+export const TargetScopeSchema = z.enum(["repo_wide", "bound_targets"]);
+export type TargetScope = z.infer<typeof TargetScopeSchema>;
+
+export const RequirementSchema = z.object({
+  id: z.string().min(1),
+  category: CategoryIdSchema,
+  priority: RequirementPrioritySchema,
+  asvs_level: AssuranceLevelSchema,
+  target_scope: TargetScopeSchema,
+  standards: StandardsSchema,
+  statement: z.string().min(1),
+  verification_intent: z.string().min(1),
+  targets: RequirementTargetsSchema,
+});
+export type Requirement = z.infer<typeof RequirementSchema>;
+
+export const ArchitectureOutputSchema = z.object({
+  schema_version: z.literal(ARCHITECTURE_SCHEMA_VERSION),
+  untrusted_data_notice: z.literal(UNTRUSTED_DATA_NOTICE),
+  source_structural_hash: z.string().regex(/^[0-9a-f]{64}$/),
+  catalog_fingerprint: z.string().regex(/^[0-9a-f]{64}$/),
+  architecture_hash: z.string().regex(/^[0-9a-f]{64}$/),
+  domain_classification: DomainClassificationSchema,
+  route_auth_classifications: z.array(RouteAuthClassificationSchema),
+  active_categories: z.array(CategoryIdSchema),
+  excluded_categories: z.array(ExcludedCategorySchema),
+  unmapped_surface_warnings: z.array(UnmappedSurfaceWarningSchema),
+  requirements: z.array(RequirementSchema),
+});
+
+export type ArchitectureOutput = z.infer<typeof ArchitectureOutputSchema>;

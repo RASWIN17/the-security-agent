@@ -1,0 +1,411 @@
+{
+  "schema_version": "1.1.0",
+  "structural_hash": "0123456789abcdef0123456789abcdef",
+  "resolver_config_hash": "fedcba9876543210fedcba9876543210",
+  "packages": [
+    {
+      "root_dir": ".",
+      "ecosystem": "npm",
+      "framework": "nextjs"
+    }
+  ],
+  "files": [
+    {
+      "path": "package.json",
+      "size": 1024,
+      "content_hash": "aaaa1111bbbb2222cccc3333dddd4444",
+      "language": null,
+      "is_env_file": false,
+      "directives": [],
+      "has_multipart": false,
+      "has_realtime": false
+    },
+    {
+      "path": "package-lock.json",
+      "size": 4096,
+      "content_hash": "aaaa1111bbbb2222cccc3333dddd5555",
+      "language": null,
+      "is_env_file": false,
+      "directives": [],
+      "has_multipart": false,
+      "has_realtime": false
+    },
+    {
+      "path": "src/app/api/health/route.ts",
+      "size": 180,
+      "content_hash": "bbbb1111cccc2222dddd3333eeee4444",
+      "language": "typescript",
+      "is_env_file": false,
+      "directives": [],
+      "has_multipart": false,
+      "has_realtime": false
+    },
+    {
+      "path": "src/app/api/auth/login/route.ts",
+      "size": 620,
+      "content_hash": "cccc1111dddd2222eeee3333ffff4444",
+      "language": "typescript",
+      "is_env_file": false,
+      "directives": [],
+      "has_multipart": false,
+      "has_realtime": false
+    },
+    {
+      "path": "src/app/api/orders/[id]/route.ts",
+      "size": 940,
+      "content_hash": "dddd1111eeee2222ffff3333aaaa4444",
+      "language": "typescript",
+      "is_env_file": false,
+      "directives": [],
+      "has_multipart": false,
+      "has_realtime": false
+    },
+    {
+      "path": "src/app/api/webhooks/stripe/route.ts",
+      "size": 540,
+      "content_hash": "eeee1111ffff2222aaaa3333bbbb4444",
+      "language": "typescript",
+      "is_env_file": false,
+      "directives": [],
+      "has_multipart": false,
+      "has_realtime": false
+    },
+    {
+      "path": "src/components/CheckoutForm.tsx",
+      "size": 420,
+      "content_hash": "ffff1111aaaa2222bbbb3333cccc4444",
+      "language": "tsx",
+      "is_env_file": false,
+      "directives": [
+        "use client"
+      ],
+      "has_multipart": false,
+      "has_realtime": false
+    },
+    {
+      "path": "src/lib/notify.ts",
+      "size": 310,
+      "content_hash": "11112222333344445555666677778888",
+      "language": "typescript",
+      "is_env_file": false,
+      "directives": [],
+      "has_multipart": false,
+      "has_realtime": false
+    }
+  ],
+  "skipped_files": [
+    {
+      "path": "public/logo.png",
+      "reason": "binary"
+    }
+  ],
+  "symbols": [],
+  "file_edges": [],
+  "unresolved_imports": [
+    {
+      "src_path": "src/lib/notify.ts",
+      "specifier": "./optional-telemetry"
+    }
+  ],
+  "import_aliases": [],
+  "opaque_edges": [
+    {
+      "src_path": "src/lib/notify.ts",
+      "kind": "dynamic_import",
+      "specifier": null,
+      "raw_expression": "providerName",
+      "resolved_target": null,
+      "start_line": 12,
+      "start_col": 18
+    }
+  ],
+  "call_graph": [],
+  "entry_points": [
+    {
+      "route_id": "GET /api/health::src/app/api/health/route.ts::GET",
+      "framework": "nextjs_app",
+      "method": "GET",
+      "path": "/api/health",
+      "file_path": "src/app/api/health/route.ts",
+      "handler_symbol_id": "src/app/api/health/route.ts::GET",
+      "start_line": 1,
+      "middlewares": [],
+      "guards": [],
+      "validators": [],
+      "body_mode": "none",
+      "db_reads": [],
+      "db_writes": [],
+      "traced_symbols": [
+        "src/app/api/health/route.ts::GET"
+      ],
+      "has_multipart": false,
+      "has_realtime": false
+    },
+    {
+      "route_id": "POST /api/auth/login::src/app/api/auth/login/route.ts::POST",
+      "framework": "nextjs_app",
+      "method": "POST",
+      "path": "/api/auth/login",
+      "file_path": "src/app/api/auth/login/route.ts",
+      "handler_symbol_id": "src/app/api/auth/login/route.ts::POST",
+      "start_line": 3,
+      "middlewares": [],
+      "guards": [],
+      "validators": [
+        "LoginSchema.safeParse"
+      ],
+      "body_mode": "json",
+      "db_reads": [
+        "users"
+      ],
+      "db_writes": [
+        "sessions"
+      ],
+      "traced_symbols": [
+        "src/app/api/auth/login/route.ts::POST"
+      ],
+      "has_multipart": false,
+      "has_realtime": false
+    },
+    {
+      "route_id": "GET /api/orders/[id]::src/app/api/orders/[id]/route.ts::GET",
+      "framework": "nextjs_app",
+      "method": "GET",
+      "path": "/api/orders/[id]",
+      "file_path": "src/app/api/orders/[id]/route.ts",
+      "handler_symbol_id": "src/app/api/orders/[id]/route.ts::GET",
+      "start_line": 4,
+      "middlewares": [],
+      "guards": [
+        "auth.getUser"
+      ],
+      "validators": [],
+      "body_mode": "none",
+      "db_reads": [
+        "orders"
+      ],
+      "db_writes": [],
+      "traced_symbols": [
+        "src/app/api/orders/[id]/route.ts::GET"
+      ],
+      "has_multipart": false,
+      "has_realtime": false
+    },
+    {
+      "route_id": "POST /api/webhooks/stripe::src/app/api/webhooks/stripe/route.ts::POST",
+      "framework": "nextjs_app",
+      "method": "POST",
+      "path": "/api/webhooks/stripe",
+      "file_path": "src/app/api/webhooks/stripe/route.ts",
+      "handler_symbol_id": "src/app/api/webhooks/stripe/route.ts::POST",
+      "start_line": 2,
+      "middlewares": [],
+      "guards": [],
+      "validators": [],
+      "body_mode": "raw",
+      "db_reads": [],
+      "db_writes": [
+        "orders"
+      ],
+      "traced_symbols": [
+        "src/app/api/webhooks/stripe/route.ts::POST"
+      ],
+      "has_multipart": false,
+      "has_realtime": false
+    }
+  ],
+  "next_middlewares": [
+    {
+      "kind": "middleware",
+      "file_path": "src/middleware.ts",
+      "matchers": [
+        "/api/:path*"
+      ],
+      "exported_symbol_id": "src/middleware.ts::middleware"
+    }
+  ],
+  "direct_db_operations": [],
+  "prisma_models": [],
+  "sql_tables": [
+    {
+      "name": "orders",
+      "schema": "public",
+      "columns": [
+        {
+          "name": "id",
+          "type": "uuid",
+          "nullable": false,
+          "primary_key": true
+        },
+        {
+          "name": "user_id",
+          "type": "uuid",
+          "nullable": false,
+          "primary_key": false
+        },
+        {
+          "name": "amount_cents",
+          "type": "int4",
+          "nullable": false,
+          "primary_key": false
+        }
+      ],
+      "rls_enabled": true,
+      "rls_forced": false,
+      "file_path": "supabase/migrations/001_init.sql"
+    },
+    {
+      "name": "users",
+      "schema": "public",
+      "columns": [
+        {
+          "name": "id",
+          "type": "uuid",
+          "nullable": false,
+          "primary_key": true
+        },
+        {
+          "name": "email",
+          "type": "text",
+          "nullable": false,
+          "primary_key": false
+        }
+      ],
+      "rls_enabled": true,
+      "rls_forced": false,
+      "file_path": "supabase/migrations/001_init.sql"
+    }
+  ],
+  "sql_policies": [
+    {
+      "name": "orders_owner_read",
+      "table": "orders",
+      "schema": "public",
+      "command": "SELECT",
+      "permissive": true,
+      "roles": [
+        "authenticated"
+      ],
+      "has_using": true,
+      "has_with_check": false,
+      "file_path": "supabase/migrations/001_init.sql"
+    }
+  ],
+  "external_sdk_calls": [
+    {
+      "provider": "stripe",
+      "sdk_package": "stripe",
+      "call_expression": "stripe.checkout.sessions.create",
+      "file_path": "src/app/api/orders/[id]/route.ts",
+      "enclosing_symbol_id": "src/app/api/orders/[id]/route.ts::GET",
+      "start_line": 14
+    },
+    {
+      "provider": "http_client",
+      "sdk_package": "fetch",
+      "call_expression": "fetch",
+      "file_path": "src/lib/notify.ts",
+      "enclosing_symbol_id": "src/lib/notify.ts::sendHook",
+      "start_line": 8
+    }
+  ],
+  "env_vars": [
+    {
+      "name": "DATABASE_URL",
+      "sources": [
+        {
+          "file_path": ".env",
+          "kind": "dotenv"
+        }
+      ]
+    },
+    {
+      "name": "STRIPE_SECRET_KEY",
+      "sources": [
+        {
+          "file_path": "src/app/api/orders/[id]/route.ts",
+          "kind": "code",
+          "start_line": 6
+        }
+      ]
+    },
+    {
+      "name": "STRIPE_WEBHOOK_SECRET",
+      "sources": [
+        {
+          "file_path": "src/app/api/webhooks/stripe/route.ts",
+          "kind": "code",
+          "start_line": 5
+        }
+      ]
+    }
+  ],
+  "env_vars_dynamic": [
+    {
+      "file_path": "src/lib/notify.ts",
+      "expression": "process.env[envKey]",
+      "enclosing_symbol_id": "src/lib/notify.ts::sendHook",
+      "start_line": 10,
+      "start_col": 14
+    }
+  ],
+  "docker_compose_services": [],
+  "github_workflows": [],
+  "k8s_manifests": [],
+  "dockerfiles": [],
+  "dependencies": [
+    {
+      "id": "next@15.2.0",
+      "name": "next",
+      "version": "15.2.0",
+      "ecosystem": "npm",
+      "lockfile": "package-lock.json"
+    },
+    {
+      "id": "stripe@17.0.0",
+      "name": "stripe",
+      "version": "17.0.0",
+      "ecosystem": "npm",
+      "lockfile": "package-lock.json"
+    },
+    {
+      "id": "@supabase/supabase-js@2.49.0",
+      "name": "@supabase/supabase-js",
+      "version": "2.49.0",
+      "ecosystem": "npm",
+      "lockfile": "package-lock.json"
+    }
+  ],
+  "lockfile_dependencies": [
+    {
+      "name": "@supabase/supabase-js",
+      "version": "2.49.0",
+      "ecosystem": "npm",
+      "is_direct": true
+    },
+    {
+      "name": "next",
+      "version": "15.2.0",
+      "ecosystem": "npm",
+      "is_direct": true
+    },
+    {
+      "name": "react",
+      "version": "19.0.0",
+      "ecosystem": "npm",
+      "is_direct": true
+    },
+    {
+      "name": "stripe",
+      "version": "17.0.0",
+      "ecosystem": "npm",
+      "is_direct": true
+    },
+    {
+      "name": "undici-types",
+      "version": "6.20.0",
+      "ecosystem": "npm",
+      "is_direct": false
+    }
+  ]
+}

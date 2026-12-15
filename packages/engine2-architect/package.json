@@ -1,0 +1,31 @@
+{
+  "name": "@secplan/engine2-architect",
+  "version": "4.4.0",
+  "description": "Engine 2 (v4.4) — Deterministic multi-language security architecture & ASVS 5.0.0 specification engine",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "files": [
+    "dist",
+    "data"
+  ],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "engine2-architect": "./dist/cli.js"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
+    "build": "tsc",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.2",
+    "vitest": "^3.2.0"
+  }
+}
