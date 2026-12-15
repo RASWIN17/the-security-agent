@@ -93,7 +93,7 @@ import {
 } from "./utils/determinism.js";
 import type { SkippedFile } from "./walker.js";
 
-export const STRUCTURAL_MAP_SCHEMA_VERSION = "1.1.0" as const;
+export const STRUCTURAL_MAP_SCHEMA_VERSION = "1.2.0" as const;
 
 export const FORBIDDEN_PROSE_REGEX =
   /\b(should|insecure|recommended|missing|fix|vulnerable)\b/i;
@@ -650,7 +650,7 @@ export function renderCodebaseReport(map: StructuralMap): string {
 
 /**
  * Runs the complete deterministic Engine 1 pipeline, compiles `.secplan/structural-map.json`
- * (`schema_version: "1.1.0"`) and `.secplan/codebase-report.md`, validates prose with
+ * (`schema_version: "1.2.0"`) and `.secplan/codebase-report.md`, validates prose with
  * `lintReportProse`, and writes outputs atomically via `assertSafeWritePath`.
  */
 export async function compileCodebaseMap(

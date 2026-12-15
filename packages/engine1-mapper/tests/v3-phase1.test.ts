@@ -108,7 +108,7 @@ describe("v3.1 Phase 1: Vendored 10-Language WASM Grammars & Zero Native Addons"
 });
 
 describe("v3.1 Phase 1: Engine 2 Contract Fields (directives, packages, is_direct, signals, skipped_files)", () => {
-  it("emits schema_version 1.1.0, directives, Next.js + Vite + Express monorepo packages[], is_direct deps, JS/TS route params preserved, outbound HTTP, multipart/realtime signals, and unsupported_language skipped_files", async () => {
+  it("emits schema_version 1.2.0, directives, Next.js + Vite + Express monorepo packages[], is_direct deps, JS/TS route params preserved, outbound HTTP, multipart/realtime signals, and unsupported_language skipped_files", async () => {
     const ws = makeTempDir("engine1-v3-p1-");
 
     // Root monorepo package.json + package-lock.json
@@ -263,8 +263,8 @@ describe("v3.1 Phase 1: Engine 2 Contract Fields (directives, packages, is_direc
 
     const { map } = await compileCodebaseMap(ws, { codeParser: sharedParser });
 
-    // 1. Schema version 1.1.0
-    expect(map.schema_version).toBe("1.1.0");
+    // 1. Schema version 1.2.0
+    expect(map.schema_version).toBe("1.2.0");
 
     // 2. Directives on files[]
     const fileByPath = new Map(map.files.map((f) => [f.path, f]));
