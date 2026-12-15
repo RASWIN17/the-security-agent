@@ -34,3 +34,21 @@ Dialect classes:
 | `F12-01` | `F12_CRYPTO_PII` | `L1` | `dialect-agnostic` | PII or encrypted/ciphertext tables/columns (`postgres`, `sqlite`) | Approved authenticated encryption applies equally to encrypted columns stored in Postgres or SQLite. |
 | `F12-02` | `F12_CRYPTO_PII` | `L2` | `dialect-agnostic` | PII or encrypted/ciphertext tables/columns (`postgres`, `sqlite`) | Encryption-at-rest and CSPRNG token requirements govern sensitive columns across both dialects. |
 | `F12-03` | `F12_CRYPTO_PII` | `L3` | `dialect-agnostic` | PII or encrypted/ciphertext tables/columns (`postgres`, `sqlite`) | Hardware/KMS key management and key separation govern encrypted tables across both dialects. |
+
+---
+
+## Route Authentication Class Binding Matrix (`E2-06` / `E2-07`)
+
+This matrix documents how each `RouteAuthClass` binds to route-scoped requirements:
+
+| Auth Class | Assigned How | `U1` (Access Control) | `U2` (Input Validation) | `U3-04` (Browser CSRF) | `F1-01..05` (Auth/Token Controls) | `F1-06` / `F9` (Tenant/Session Boundaries) | `F7` (API Rate Limit & Inventory) | `F7-05` (Cron Auth) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `session_protected_required` | Default-deny or `guard_kind="session"` (including mixed session+bearer) | Bound | Bound | Bound (if not `GET`/`HEAD`/`OPTIONS`) | Bound | Bound | Bound | Bound if path matches cron/job |
+| `api_key_bearer` | Positive `guard_details` `guard_kind="api_key_bearer"` without `session` | Bound | Bound | **Excluded** (bearer-only, no ambient browser cookie) | Bound (token verification/expiration) | Bound (caller/tenant API key isolation) | Bound | Bound if path matches cron/job |
+| `cron_secret_bearer` | Positive `guard_details` `guard_kind="secret_bearer"` without `session` | Bound | Bound | **Excluded** (bearer secret, server-to-server) | **Excluded** (not user session/OAuth flow) | **Excluded** (non-tenant scheduled task) | Bound | **Bound** (`B-09`) |
+| `public_catalog` | Explicit `engine2.route_overrides` config ONLY (never inferred) | **Excluded** | Bound (parameters/filters) | **Excluded** | **Excluded** | **Excluded** | Bound (public read inventory/rate limiting) | Excluded |
+| `public_auth_endpoint` | Exact allowlisted login/signup/OAuth/recovery paths | Excluded | Bound | Bound (if not `GET`/`HEAD`/`OPTIONS`) | Bound (plus `F1-07` on recovery/callback) | Excluded | Bound | Excluded |
+| `public_unauthenticated` | Explicit health/status/public well-known allowlist | Excluded | Bound | Excluded | Excluded | Excluded | Bound | Excluded |
+| `public_webhook_signature_required` | Provider webhook paths (`POST`/`ANY`) | Excluded | Bound | Excluded (`F10` HMAC verification) | Excluded | Excluded | Bound | Excluded |
+| `graphql_endpoint` | `/graphql`, `/gql` | Bound | Bound | Excluded | Excluded | Excluded | Bound (`F7-03`/`F7-04`) | Excluded |
+

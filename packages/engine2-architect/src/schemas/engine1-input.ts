@@ -130,6 +130,17 @@ export const Engine1EntryPointSchema = z.object({
   start_line: z.number().optional(),
   middlewares: z.array(z.string()).default([]),
   guards: z.array(z.string()).default([]),
+  guard_details: z
+    .array(
+      z.object({
+        name: z.string(),
+        guard_source: z.enum(["builtin", "config", "inferred"]).optional(),
+        guard_kind: z
+          .enum(["session", "api_key_bearer", "secret_bearer", "unknown"])
+          .optional(),
+      }),
+    )
+    .default([]),
   validators: z.array(z.string()).default([]),
   body_mode: z.string().default("none"),
   db_reads: z.array(z.string()).default([]),

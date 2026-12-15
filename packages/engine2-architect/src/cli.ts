@@ -13,6 +13,7 @@ import {
   loadEngine1StructuralMap,
 } from "./schemas/engine1-input.js";
 import { compileSecurityArchitecture } from "./binder/target-binder.js";
+import { ConfigLoadError, loadEngine2Config } from "./config.js";
 import { renderArchitectureMarkdown } from "./render/markdown.js";
 import {
   SafePathError,
@@ -34,15 +35,17 @@ export interface ParsedCliArgs {
   repo: string;
   domain?: DomainId;
   level?: AssuranceLevel;
+  config?: string;
 }
 
 const USAGE_HINT =
-  "Usage: engine2-architect --repo <path> [--domain <domain>] [--level <L1|L2|L3>]";
+  "Usage: engine2-architect --repo <path> [--domain <domain>] [--level <L1|L2|L3>] [--config <path>]";
 
 export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   let repo: string | undefined;
   let rawDomain: string | undefined;
   let rawLevel: string | undefined;
+  let config: string | undefined;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
@@ -70,6 +73,14 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       rawLevel = val;
     } else if (arg.startsWith("--level=")) {
       rawLevel = arg.slice("--level=".length);
+    } else if (arg === "--config") {
+      const val = argv[++i];
+      if (!val || val.startsWith("--")) {
+        throw new CliUsageError(`Missing value for --config. ${USAGE_HINT}`);
+      }
+      config = val;
+    } else if (arg.startsWith("--config=")) {
+      config = arg.slice("--config=".length);
     } else {
       throw new CliUsageError(`Unknown argument "${arg}". ${USAGE_HINT}`);
     }
@@ -101,7 +112,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     level = parsedLevel.data;
   }
 
-  return { repo, domain, level };
+  return { repo, domain, level, config };
 }
 
 function writeAtomicUtf8Lf(
@@ -123,6 +134,7 @@ function writeAtomicUtf8Lf(
 function formatSingleLineError(err: unknown): string {
   if (
     err instanceof CliUsageError ||
+    err instanceof ConfigLoadError ||
     err instanceof Engine1InputError ||
     err instanceof SafePathError
   ) {
@@ -163,9 +175,11 @@ export function runCli(
       "structural-map.json",
     );
     const loaded = loadEngine1StructuralMap(inputPath);
+    const loadedConfig = args.config ? loadEngine2Config(args.config) : undefined;
     const architecture = compileSecurityArchitecture(loaded, {
       domainOverride: args.domain,
       levelOverride: args.level,
+      routeOverrides: loadedConfig?.route_overrides,
     });
 
     const jsonText = `${JSON.stringify(architecture, null, 2)}\n`;

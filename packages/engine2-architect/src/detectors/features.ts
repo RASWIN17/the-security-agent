@@ -16,6 +16,7 @@ import {
   type FileScope,
 } from "../classifiers/file-scope.js";
 import { classifyAllRoutes } from "../classifiers/route-auth.js";
+import type { RouteOverridesMap } from "../config.js";
 import { findMatchingDirectPackages } from "../data/ecosystem-packages.js";
 import {
   canonicalizeIdentifier,
@@ -454,12 +455,19 @@ export function collectEngine1BlindSpotWarnings(
   return collectEngine1BlindSpotWarningsAndSummary(map).warnings;
 }
 
+export interface DetectFeaturesOptions {
+  routeOverrides?: RouteOverridesMap;
+}
+
 /**
- * Classifies all files (4-class scope), classifies all routes (5-class auth),
+ * Classifies all files (4-class scope), classifies all routes (auth classes + overrides),
  * detects active universal (`U1–U3`) and feature (`F1–F15`) categories with
  * exact factual exclusion reasons, and surfaces all 4 Engine 1 static blind spots.
  */
-export function detectFeatures(map: Engine1StructuralMap): FeatureDetectionResult {
+export function detectFeatures(
+  map: Engine1StructuralMap,
+  options: DetectFeaturesOptions = {},
+): FeatureDetectionResult {
   // 1. Classify every file into one of 4 scopes
   const fileScopes = new Map<string, FileScope>();
   const runtimeServerFiles: string[] = [];
@@ -527,7 +535,10 @@ export function detectFeatures(map: Engine1StructuralMap): FeatureDetectionResul
   });
 
   // 2. Classify all entry points (routes)
-  const routeAuthClassifications = classifyAllRoutes(map.entry_points);
+  const routeAuthClassifications = classifyAllRoutes(
+    map.entry_points,
+    options.routeOverrides,
+  );
 
   // 3. Collect unified table + column records from sql_tables[] and prisma_models[],
   //    keyed by (dialect, name) so dual-DB Postgres and SQLite tables stay distinct.

@@ -168,11 +168,15 @@ export function renderArchitectureMarkdown(output: ArchitectureOutput): string {
     lines.push("_No HTTP routes detected in `structural-map.json`._");
     lines.push("");
   } else {
-    lines.push("| Route ID | Method | Raw Path | Normalized Path | Auth Class |");
-    lines.push("| --- | --- | --- | --- | --- |");
+    lines.push("| Route ID | Method | Raw Path | Normalized Path | Auth Class | Source |");
+    lines.push("| --- | --- | --- | --- | --- | --- |");
     for (const r of output.route_auth_classifications) {
+      const sourceText =
+        r.class_source === "override"
+          ? `\`override\`${r.override_reason ? ` (${escapeMarkdown(r.override_reason)})` : ""}`
+          : "default";
       lines.push(
-        `| ${escapeMarkdown(r.route_id)} | ${escapeMarkdown(r.method)} | ${escapeMarkdown(r.raw_path)} | ${escapeMarkdown(r.normalized_path)} | \`${r.auth_class}\` |`,
+        `| ${escapeMarkdown(r.route_id)} | ${escapeMarkdown(r.method)} | ${escapeMarkdown(r.raw_path)} | ${escapeMarkdown(r.normalized_path)} | \`${r.auth_class}\` | ${sourceText} |`,
       );
     }
     lines.push("");

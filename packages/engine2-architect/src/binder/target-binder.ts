@@ -17,6 +17,7 @@ import type {
   LoadedEngine1Map,
 } from "../schemas/engine1-input.js";
 import { loadAsvsCatalog } from "../data/asvs-loader.js";
+import type { RouteOverridesMap } from "../config.js";
 import {
   REQUIREMENT_CATALOG,
   type CatalogRequirement,
@@ -476,12 +477,18 @@ function bindTargetsForRequirement(
 
   const allRouteIds = routes.map((r) => r.route_id);
   const protectedRouteIds = routes
-    .filter((r) => r.auth_class === "session_protected_required")
+    .filter(
+      (r) =>
+        r.auth_class === "session_protected_required" ||
+        r.auth_class === "api_key_bearer",
+    )
     .map((r) => r.route_id);
   const protectedOrGraphqlRouteIds = routes
     .filter(
       (r) =>
         r.auth_class === "session_protected_required" ||
+        r.auth_class === "api_key_bearer" ||
+        r.auth_class === "cron_secret_bearer" ||
         r.auth_class === "graphql_endpoint",
     )
     .map((r) => r.route_id);
@@ -489,9 +496,11 @@ function bindTargetsForRequirement(
     .filter(
       (r) =>
         r.auth_class === "public_auth_endpoint" ||
-        r.auth_class === "session_protected_required",
+        r.auth_class === "session_protected_required" ||
+        r.auth_class === "api_key_bearer",
     )
     .map((r) => r.route_id);
+  // Browser-CSRF applies strictly to cookie/session endpoints, excluding bearer-only & safe HTTP methods
   const csrfRouteIds = routes
     .filter(
       (r) =>
@@ -917,6 +926,10 @@ export function selectAndBindRequirements(
   return sortRequirements(emitted);
 }
 
+export interface CompileArchitectureOptions extends ClassifyDomainOptions {
+  routeOverrides?: RouteOverridesMap;
+}
+
 /**
  * End-to-end deterministic Engine 2 architecture compiler combining Phases 1–4
  * into a fully sorted, Zod-validated `ArchitectureOutput` with exact
@@ -924,10 +937,12 @@ export function selectAndBindRequirements(
  */
 export function compileSecurityArchitecture(
   loaded: LoadedEngine1Map,
-  options: ClassifyDomainOptions = {},
+  options: CompileArchitectureOptions = {},
 ): ArchitectureOutput {
   const asvs = loadAsvsCatalog();
-  const features = detectFeatures(loaded.map);
+  const features = detectFeatures(loaded.map, {
+    routeOverrides: options.routeOverrides,
+  });
   const domainOut = classifyDomain(loaded.map, features, options);
 
   const allWarnings = sortUnmappedSurfaceWarnings([

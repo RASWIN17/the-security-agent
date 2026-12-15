@@ -173,6 +173,7 @@ export {
   collectEngine1BlindSpotWarnings,
   collectEngine1BlindSpotWarningsAndSummary,
   detectFeatures,
+  type DetectFeaturesOptions,
   type SqlTableDialect,
   type TableColumnRecord,
   type TableRecord,
@@ -208,7 +209,17 @@ export {
 export {
   selectAndBindRequirements,
   compileSecurityArchitecture,
+  type CompileArchitectureOptions,
 } from "./binder/target-binder.js";
+
+export {
+  ConfigLoadError,
+  loadEngine2Config,
+  RouteOverrideEntrySchema,
+  type RouteOverrideEntry,
+  type RouteOverridesMap,
+  type LoadedEngine2Config,
+} from "./config.js";
 
 export { renderArchitectureMarkdown } from "./render/markdown.js";
 

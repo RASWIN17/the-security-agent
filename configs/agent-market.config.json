@@ -9,5 +9,13 @@
       { "name": "authenticateApiKey", "kind": "api_key_bearer" },
       { "name": "isValidCronBearer", "kind": "secret_bearer" }
     ]
+  },
+  "engine2": {
+    "route_overrides": {
+      "GET /api/developer/agents": {
+        "class": "public_catalog",
+        "reason": "Public unauthenticated catalog listing published developer agents."
+      }
+    }
   }
 }

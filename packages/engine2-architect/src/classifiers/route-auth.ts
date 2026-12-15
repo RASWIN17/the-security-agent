@@ -1,3 +1,4 @@
+import type { RouteOverrideEntry, RouteOverridesMap } from "../config.js";
 import type {
   RouteAuthClass,
   RouteAuthClassification,
@@ -296,24 +297,82 @@ export function classifyRouteAuth(
   return { normalized_path: norm, auth_class: "session_protected_required" };
 }
 
+function resolveRouteOverride(
+  routeOverrides: RouteOverridesMap | undefined,
+  routeId: string,
+  methodUpper: string,
+  rawPath: string,
+): RouteOverrideEntry | undefined {
+  if (!routeOverrides) return undefined;
+  if (routeOverrides[routeId]) return routeOverrides[routeId];
+  const cleanRaw = rawPath.trim() || "/";
+  const exactMethodPath = `${methodUpper} ${cleanRaw}`;
+  if (routeOverrides[exactMethodPath]) return routeOverrides[exactMethodPath];
+  const noTrailing = cleanRaw.length > 1 ? cleanRaw.replace(/\/+$/, "") : cleanRaw;
+  return routeOverrides[`${methodUpper} ${noTrailing}`];
+}
+
+function classifyGuardOverride(
+  baseClass: RouteAuthClass,
+  guardDetails?: ReadonlyArray<{ guard_kind?: string }>,
+): RouteAuthClass {
+  if (baseClass !== "session_protected_required") {
+    return baseClass;
+  }
+  if (!guardDetails || guardDetails.length === 0) {
+    return baseClass;
+  }
+  const kinds = new Set(
+    guardDetails.map((g) => g.guard_kind).filter((k): k is string => Boolean(k)),
+  );
+  // Mixed session/cookie + bearer routes must retain session protection (and CSRF U3-04 binding)
+  if (kinds.has("session")) {
+    return "session_protected_required";
+  }
+  if (kinds.has("api_key_bearer")) {
+    return "api_key_bearer";
+  }
+  if (kinds.has("secret_bearer")) {
+    return "cron_secret_bearer";
+  }
+  return baseClass;
+}
+
 /**
- * Classifies all `entry_points[]` from an Engine 1 structural map, sanitizing
- * untrusted repo-derived strings and sorting deterministically by `route_id`.
+ * Classifies all `entry_points[]` from an Engine 1 structural map, applying
+ * explicit `route_overrides` first (emitting `class_source: "override"`), then
+ * positive `guard_details` bearer classification (`api_key_bearer` /
+ * `cron_secret_bearer`), sanitizing strings and sorting by `route_id`.
  */
 export function classifyAllRoutes(
   entryPoints: Engine1StructuralMap["entry_points"],
+  routeOverrides?: RouteOverridesMap,
 ): RouteAuthClassification[] {
   const results: RouteAuthClassification[] = entryPoints.map((ep) => {
     const method = stripControlChars(ep.method).trim().toUpperCase();
     const rawPath = stripControlChars(ep.path);
     const routeId = stripControlChars(ep.route_id);
-    const { normalized_path, auth_class } = classifyRouteAuth(method, rawPath);
+    const override = resolveRouteOverride(routeOverrides, routeId, method, rawPath);
+    if (override) {
+      return {
+        route_id: routeId,
+        method,
+        raw_path: rawPath,
+        normalized_path: normalizeRoutePath(rawPath),
+        auth_class: override.class,
+        class_source: "override",
+        override_reason: stripControlChars(override.reason),
+      };
+    }
+
+    const base = classifyRouteAuth(method, rawPath);
+    const refinedClass = classifyGuardOverride(base.auth_class, ep.guard_details);
     return {
       route_id: routeId,
       method,
       raw_path: rawPath,
-      normalized_path,
-      auth_class,
+      normalized_path: base.normalized_path,
+      auth_class: refinedClass,
     };
   });
 

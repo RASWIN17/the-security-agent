@@ -87,7 +87,10 @@ export const RouteAuthClassSchema = z.enum([
   "public_unauthenticated",
   "public_auth_endpoint",
   "public_webhook_signature_required",
+  "public_catalog",
   "session_protected_required",
+  "api_key_bearer",
+  "cron_secret_bearer",
   "graphql_endpoint",
 ]);
 export type RouteAuthClass = z.infer<typeof RouteAuthClassSchema>;
@@ -98,6 +101,8 @@ export const RouteAuthClassificationSchema = z.object({
   raw_path: z.string().min(1),
   normalized_path: z.string().min(1),
   auth_class: RouteAuthClassSchema,
+  class_source: z.enum(["override"]).optional(),
+  override_reason: z.string().min(1).optional(),
 });
 export type RouteAuthClassification = z.infer<
   typeof RouteAuthClassificationSchema
