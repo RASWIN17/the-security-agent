@@ -15,6 +15,19 @@ export {
 } from "./jail.js";
 
 export {
+  DEFAULT_ROLLBACK_MIGRATION_REGEX,
+  isRollbackMigrationPath,
+  loadEngine1Config,
+  type ExcludeReason,
+  type ExcludedEntry,
+  type NonRuntimeGlobMode,
+  type NonRuntimeGlobRule,
+  type AuthGuardKind,
+  type AuthGuardConfigEntry,
+  type Engine1Config,
+} from "./config.js";
+
+export {
   MAX_FILE_SIZE_BYTES,
   BINARY_PROBE_BYTES,
   MAX_AVG_LINE_LENGTH,

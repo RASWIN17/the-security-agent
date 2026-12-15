@@ -1,6 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { Node } from "web-tree-sitter";
+import {
+  isRollbackMigrationPath,
+  type Engine1Config,
+  type ExcludedEntry,
+} from "../config.js";
 import type { WorkspaceJail } from "../jail.js";
 import {
   parsePostgresSql,
@@ -116,6 +121,7 @@ export interface DataExtractionResult {
   sql_tables: SqlTable[];
   sql_policies: SqlPolicy[];
   external_sdk_calls: ExternalSdkCall[];
+  excluded: ExcludedEntry[];
 }
 
 const PRISMA_READ_METHODS = new Set([
@@ -843,19 +849,94 @@ function extractColumnDef(colDef: Record<string, unknown>): SqlColumn | null {
   };
 }
 
+function compareMigrationPaths(aPath: string, bPath: string): number {
+  const aDir = path.posix.dirname(aPath);
+  const bDir = path.posix.dirname(bPath);
+  const dirCmp = utf8Compare(aDir, bDir);
+  if (dirCmp !== 0) return dirCmp;
+
+  const aBase = path.posix.basename(aPath);
+  const bBase = path.posix.basename(bPath);
+  const seqRe = /^(\d{4,14})_(?:(\d+)_)?/;
+  const aMatch = seqRe.exec(aBase);
+  const bMatch = seqRe.exec(bBase);
+  if (aMatch && bMatch) {
+    const prefixCmp = utf8Compare(aMatch[1]!, bMatch[1]!);
+    if (prefixCmp !== 0) return prefixCmp;
+    const aSub = aMatch[2] !== undefined ? Number(aMatch[2]) : 0;
+    const bSub = bMatch[2] !== undefined ? Number(bMatch[2]) : 0;
+    if (aSub !== bSub) return aSub - bSub;
+  }
+  return utf8Compare(aPath, bPath);
+}
+
+function findSqlTableKey(
+  tablesByKey: Map<string, SqlTable>,
+  schemaName: string | null,
+  tableName: string,
+): string | null {
+  const directKey = schemaName ? `${schemaName}.${tableName}` : tableName;
+  if (tablesByKey.has(directKey)) return directKey;
+  if (schemaName && tablesByKey.has(tableName)) return tableName;
+  if (!schemaName) {
+    const publicKey = `public.${tableName}`;
+    if (tablesByKey.has(publicKey)) return publicKey;
+  }
+  const targetLower = tableName.toLowerCase();
+  const schemaLower = schemaName?.toLowerCase() ?? null;
+  for (const [k, t] of tablesByKey.entries()) {
+    if (
+      t.name.toLowerCase() === targetLower &&
+      (schemaLower === null || (t.schema?.toLowerCase() ?? null) === schemaLower)
+    ) {
+      return k;
+    }
+  }
+  return null;
+}
+
+function extractDropListNames(
+  listWrapper: { List?: { items?: Array<{ String?: { sval?: string } }> } },
+): string[] {
+  const items = listWrapper.List?.items;
+  if (!Array.isArray(items)) return [];
+  return items
+    .map((it) => it.String?.sval)
+    .filter((s): s is string => typeof s === "string" && s.length > 0);
+}
+
 /**
  * Parses `.sql` migration files using `libpg-query` WASM to extract tables,
  * columns, `ENABLE ROW LEVEL SECURITY`, `FORCE ROW LEVEL SECURITY`, and `CREATE POLICY`.
+ * Excludes rollback/down/undo migrations and replays forward migrations in order
+ * (honoring `DROP COLUMN`, `RENAME COLUMN`, `RENAME TABLE`, `DROP TABLE`, and `DROP POLICY`).
  */
 export async function parseSqlMigrations(
   sqlFiles: ReadonlyArray<{ path: string; content: string }>,
-): Promise<{ tables: SqlTable[]; policies: SqlPolicy[] }> {
+  options: { excludePatterns?: readonly string[] } = {},
+): Promise<{
+  tables: SqlTable[];
+  policies: SqlPolicy[];
+  excluded: ExcludedEntry[];
+}> {
   const tablesByKey = new Map<string, SqlTable>();
-  const policies: SqlPolicy[] = [];
+  const droppedColumnsByKey = new Map<string, Set<string>>();
+  const policiesByKey = new Map<string, SqlPolicy>();
+  const excluded: ExcludedEntry[] = [];
 
-  const sortedFiles = [...sqlFiles].sort((a, b) => utf8Compare(a.path, b.path));
+  const forwardFiles: Array<{ path: string; content: string }> = [];
+  for (const file of sqlFiles) {
+    if (isRollbackMigrationPath(file.path, options.excludePatterns)) {
+      excluded.push({ path: file.path, reason: "rollback_migration" });
+      continue;
+    }
+    forwardFiles.push(file);
+  }
 
-  for (const file of sortedFiles) {
+  forwardFiles.sort((a, b) => compareMigrationPaths(a.path, b.path));
+  excluded.sort((a, b) => utf8Compare(a.path ?? "", b.path ?? ""));
+
+  for (const file of forwardFiles) {
     let parsed;
     try {
       parsed = await parsePostgresSql(file.content);
@@ -875,7 +956,8 @@ export async function parseSqlMigrations(
         const tableName = cs.relation?.relname;
         if (!tableName) continue;
         const schemaName = cs.relation?.schemaname ?? null;
-        const key = schemaName ? `${schemaName}.${tableName}` : tableName;
+        const existingKey = findSqlTableKey(tablesByKey, schemaName, tableName);
+        const key = existingKey ?? (schemaName ? `${schemaName}.${tableName}` : tableName);
 
         const columns: SqlColumn[] = [];
         for (const elt of cs.tableElts ?? []) {
@@ -887,8 +969,11 @@ export async function parseSqlMigrations(
 
         const existing = tablesByKey.get(key);
         if (existing) {
+          existing.file_path = file.path;
+          const dropped = droppedColumnsByKey.get(key);
           for (const col of columns) {
-            if (!existing.columns.some((c) => c.name === col.name)) {
+            if (dropped?.has(col.name.toLowerCase())) continue;
+            if (!existing.columns.some((c) => c.name.toLowerCase() === col.name.toLowerCase())) {
               existing.columns.push(col);
             }
           }
@@ -908,6 +993,7 @@ export async function parseSqlMigrations(
           cmds?: Array<{
             AlterTableCmd?: {
               subtype?: string;
+              name?: string;
               def?: { ColumnDef?: Record<string, unknown> };
             };
           }>;
@@ -915,12 +1001,10 @@ export async function parseSqlMigrations(
         const tableName = ats.relation?.relname;
         if (!tableName) continue;
         const schemaName = ats.relation?.schemaname ?? null;
-        const key = schemaName ? `${schemaName}.${tableName}` : tableName;
+        const existingKey = findSqlTableKey(tablesByKey, schemaName, tableName);
+        const key = existingKey ?? (schemaName ? `${schemaName}.${tableName}` : tableName);
 
         let table = tablesByKey.get(key);
-        if (!table && schemaName) {
-          table = tablesByKey.get(tableName);
-        }
         if (!table) {
           table = {
             name: tableName,
@@ -944,9 +1028,99 @@ export async function parseSqlMigrations(
             table.rls_forced = true;
           } else if (cmd.subtype === "AT_AddColumn" && cmd.def?.ColumnDef) {
             const col = extractColumnDef(cmd.def.ColumnDef);
-            if (col && !table.columns.some((c) => c.name === col.name)) {
-              table.columns.push(col);
+            if (col) {
+              droppedColumnsByKey.get(key)?.delete(col.name.toLowerCase());
+              if (!table.columns.some((c) => c.name.toLowerCase() === col.name.toLowerCase())) {
+                table.columns.push(col);
+              }
             }
+          } else if (cmd.subtype === "AT_DropColumn" && typeof cmd.name === "string") {
+            const dropLower = cmd.name.toLowerCase();
+            table.columns = table.columns.filter(
+              (c) => c.name.toLowerCase() !== dropLower,
+            );
+            let dropped = droppedColumnsByKey.get(key);
+            if (!dropped) {
+              dropped = new Set();
+              droppedColumnsByKey.set(key, dropped);
+            }
+            dropped.add(dropLower);
+          }
+        }
+      } else if ("RenameStmt" in stmt && stmt["RenameStmt"]) {
+        const rs = stmt["RenameStmt"] as {
+          renameType?: string;
+          relation?: { schemaname?: string; relname?: string };
+          subname?: string;
+          newname?: string;
+        };
+        const tableName = rs.relation?.relname;
+        const newName = rs.newname;
+        if (!tableName || !newName) continue;
+        const schemaName = rs.relation?.schemaname ?? null;
+        const existingKey = findSqlTableKey(tablesByKey, schemaName, tableName);
+        if (!existingKey) continue;
+        const table = tablesByKey.get(existingKey)!;
+
+        if (rs.renameType === "OBJECT_COLUMN" && rs.subname) {
+          const oldLower = rs.subname.toLowerCase();
+          for (const col of table.columns) {
+            if (col.name.toLowerCase() === oldLower) {
+              col.name = newName;
+            }
+          }
+        } else if (rs.renameType === "OBJECT_TABLE") {
+          const oldNameLower = table.name.toLowerCase();
+          tablesByKey.delete(existingKey);
+          const newKey = table.schema ? `${table.schema}.${newName}` : newName;
+          table.name = newName;
+          tablesByKey.set(newKey, table);
+
+          const dropped = droppedColumnsByKey.get(existingKey);
+          if (dropped) {
+            droppedColumnsByKey.delete(existingKey);
+            droppedColumnsByKey.set(newKey, dropped);
+          }
+
+          // Re-key policies belonging to the renamed table
+          for (const [pKey, pol] of [...policiesByKey.entries()]) {
+            if (pol.table.toLowerCase() === oldNameLower) {
+              policiesByKey.delete(pKey);
+              const updated: SqlPolicy = { ...pol, table: newName };
+              policiesByKey.set(`${newName.toLowerCase()}\0${pol.name}`, updated);
+            }
+          }
+        }
+      } else if ("DropStmt" in stmt && stmt["DropStmt"]) {
+        const ds = stmt["DropStmt"] as {
+          removeType?: string;
+          objects?: Array<{ List?: { items?: Array<{ String?: { sval?: string } }> } }>;
+        };
+        if (ds.removeType === "OBJECT_TABLE") {
+          for (const obj of ds.objects ?? []) {
+            const parts = extractDropListNames(obj);
+            if (parts.length === 0) continue;
+            const tableName = parts[parts.length - 1]!;
+            const schemaName = parts.length >= 2 ? parts[parts.length - 2]! : null;
+            const existingKey = findSqlTableKey(tablesByKey, schemaName, tableName);
+            if (existingKey) {
+              tablesByKey.delete(existingKey);
+              droppedColumnsByKey.delete(existingKey);
+            }
+            const tLower = tableName.toLowerCase();
+            for (const [pKey, pol] of [...policiesByKey.entries()]) {
+              if (pol.table.toLowerCase() === tLower) {
+                policiesByKey.delete(pKey);
+              }
+            }
+          }
+        } else if (ds.removeType === "OBJECT_POLICY") {
+          for (const obj of ds.objects ?? []) {
+            const parts = extractDropListNames(obj);
+            if (parts.length < 2) continue;
+            const policyName = parts[parts.length - 1]!;
+            const tableName = parts[parts.length - 2]!;
+            policiesByKey.delete(`${tableName.toLowerCase()}\0${policyName}`);
           }
         }
       } else if ("CreatePolicyStmt" in stmt && stmt["CreatePolicyStmt"]) {
@@ -976,7 +1150,8 @@ export async function parseSqlMigrations(
           }
         }
 
-        policies.push({
+        const pKey = `${tableName.toLowerCase()}\0${policyName}`;
+        policiesByKey.set(pKey, {
           name: policyName,
           table: tableName,
           schema: cps.table?.schemaname ?? null,
@@ -996,14 +1171,14 @@ export async function parseSqlMigrations(
       utf8Compare(a.schema ?? "", b.schema ?? "") ||
       utf8Compare(a.name, b.name),
   );
-  policies.sort(
+  const policies = [...policiesByKey.values()].sort(
     (a, b) =>
       utf8Compare(a.table, b.table) ||
       utf8Compare(a.name, b.name) ||
       utf8Compare(a.file_path, b.file_path),
   );
 
-  return { tables, policies };
+  return { tables, policies, excluded };
 }
 
 function classifySdkPackage(
@@ -1111,6 +1286,7 @@ export async function extractDataAccessAndSchemas(
   entryPoints: readonly RouteEntryPoint[],
   jail: WorkspaceJail,
   codeParser: CodeParser,
+  options: { config?: Engine1Config } = {},
 ): Promise<DataExtractionResult> {
   const directOps: DirectDbOperation[] = [];
   const externalSdkCalls: ExternalSdkCall[] = [];
@@ -1971,10 +2147,10 @@ export async function extractDataAccessAndSchemas(
       utf8Compare(a.file_path, b.file_path) || utf8Compare(a.name, b.name),
   );
 
-  // Parse `.sql` migrations via `libpg-query` WASM
+  // Parse `.sql` migrations via `libpg-query` WASM (case-insensitive extension, excluding rollback/down/undo)
   const sqlFileInputs: Array<{ path: string; content: string }> = [];
   for (const f of graph.files) {
-    if (f.path.endsWith(".sql")) {
+    if (/\.sql$/i.test(f.path)) {
       const safeAbs = jail.assertExistingInsideJail(f.path);
       sqlFileInputs.push({
         path: f.path,
@@ -1982,8 +2158,13 @@ export async function extractDataAccessAndSchemas(
       });
     }
   }
-  const { tables: sqlTables, policies: sqlPolicies } =
-    await parseSqlMigrations(sqlFileInputs);
+  const {
+    tables: sqlTables,
+    policies: sqlPolicies,
+    excluded: excludedMigrations,
+  } = await parseSqlMigrations(sqlFileInputs, {
+    excludePatterns: options.config?.migrations?.exclude_patterns,
+  });
 
   // Deduplicate and sort external SDK calls
   const dedupSdk = new Map<string, ExternalSdkCall>();
@@ -2008,6 +2189,7 @@ export async function extractDataAccessAndSchemas(
     sql_tables: sqlTables,
     sql_policies: sqlPolicies,
     external_sdk_calls: sortedSdkCalls,
+    excluded: excludedMigrations,
   };
 }
 

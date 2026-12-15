@@ -4,24 +4,41 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { annotateCodebase, type AnnotateOptions } from "./annotator.js";
 import { compileCodebaseMap } from "./compiler.js";
+import { loadEngine1Config } from "./config.js";
 import { createWorkspaceJail } from "./jail.js";
 
 export interface ParsedCliArgs {
   targetDir: string | null;
   withLlm: boolean;
+  configPath: string | null;
   help: boolean;
 }
 
 export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   let targetDir: string | null = null;
   let withLlm = false;
+  let configPath: string | null = null;
   let help = false;
 
-  for (const arg of argv) {
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]!;
     if (arg === "--help" || arg === "-h") {
       help = true;
     } else if (arg === "--with-llm") {
       withLlm = true;
+    } else if (arg === "--config") {
+      const next = argv[i + 1];
+      if (!next || next.startsWith("-")) {
+        throw new Error("Missing value for --config");
+      }
+      configPath = next;
+      i += 1;
+    } else if (arg.startsWith("--config=")) {
+      const val = arg.slice("--config=".length);
+      if (!val) {
+        throw new Error("Missing value for --config");
+      }
+      configPath = val;
     } else if (arg.startsWith("-")) {
       throw new Error(`Unknown option: ${arg}`);
     } else if (targetDir === null) {
@@ -31,7 +48,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     }
   }
 
-  return { targetDir, withLlm, help };
+  return { targetDir, withLlm, configPath, help };
 }
 
 export async function runCli(
@@ -51,23 +68,26 @@ export async function runCli(
   try {
     const parsed = parseCliArgs(argv);
     if (parsed.help) {
-      io.stdout("Usage: secplan-map <targetDir> [--with-llm]");
+      io.stdout("Usage: secplan-map <targetDir> [--with-llm] [--config <path>]");
       return 0;
     }
     if (!parsed.targetDir) {
       io.stderr(
-        "Error: target directory is required.\nUsage: secplan-map <targetDir> [--with-llm]",
+        "Error: target directory is required.\nUsage: secplan-map <targetDir> [--with-llm] [--config <path>]",
       );
       return 1;
     }
 
     const absTarget = path.resolve(parsed.targetDir);
     const jail = createWorkspaceJail(absTarget);
+    const config = parsed.configPath
+      ? loadEngine1Config(parsed.configPath)
+      : undefined;
 
     // Phase 1-5 deterministic pipeline runs unconditionally and writes structural-map.json first.
     io.stderr(`[secplan-map] Starting deterministic map: ${absTarget}`);
     const mapStartMs = Date.now();
-    const result = await compileCodebaseMap(jail);
+    const result = await compileCodebaseMap(jail, { config });
     const elapsedSec = ((Date.now() - mapStartMs) / 1000).toFixed(2);
     io.stderr(
       `[secplan-map] Deterministic map complete: files=${result.map.files.length} routes=${result.map.entry_points.length} skipped=${result.map.skipped_files.length} elapsed=${elapsedSec}s structural_hash=${result.map.structural_hash}`,

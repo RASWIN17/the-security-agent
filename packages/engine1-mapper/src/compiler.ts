@@ -5,6 +5,7 @@ import type {
   ImportAliasRow,
   UnresolvedImportRow,
 } from "./cache.js";
+import type { Engine1Config, ExcludedEntry } from "./config.js";
 import {
   extractDataAccessAndSchemas,
   type DirectDbOperation,
@@ -112,6 +113,7 @@ export interface StructuralMapBody {
   packages: PackageRecord[];
   files: StructuralMapFileRecord[];
   skipped_files: SkippedFile[];
+  excluded?: ExcludedEntry[];
   symbols: StructuralMapSymbolRecord[];
   file_edges: FileEdgeRow[];
   unresolved_imports: UnresolvedImportRow[];
@@ -144,6 +146,7 @@ export interface CompileCodebaseOptions {
   engineFingerprint?: string;
   queriesDir?: string;
   writeOutputs?: boolean;
+  config?: Engine1Config;
 }
 
 export interface CompileCodebaseResult {
@@ -631,6 +634,7 @@ export async function compileCodebaseMap(
       routes.entry_points,
       jail,
       codeParser,
+      { config: options.config },
     );
     const envAndConfigs = await extractEnvAndConfigs(graph, jail, codeParser);
 
@@ -1032,12 +1036,20 @@ export async function compileCodebaseMap(
         utf8Compare(a.version, b.version),
     );
 
+    const excluded: ExcludedEntry[] = [...data.excluded].sort(
+      (a, b) =>
+        utf8Compare(a.reason, b.reason) ||
+        utf8Compare(a.path ?? "", b.path ?? "") ||
+        utf8Compare(a.dir ?? "", b.dir ?? ""),
+    );
+
     const body: StructuralMapBody = {
       schema_version: STRUCTURAL_MAP_SCHEMA_VERSION,
       resolver_config_hash: graph.resolver_config_hash,
       packages,
       files,
       skipped_files: graph.skipped_files,
+      excluded,
       symbols,
       file_edges: graph.file_edges,
       unresolved_imports: graph.unresolved_imports,
@@ -1069,6 +1081,7 @@ export async function compileCodebaseMap(
       packages: body.packages,
       files: body.files,
       skipped_files: body.skipped_files,
+      excluded: body.excluded,
       symbols: body.symbols,
       file_edges: body.file_edges,
       unresolved_imports: body.unresolved_imports,
