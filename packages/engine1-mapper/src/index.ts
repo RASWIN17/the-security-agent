@@ -155,6 +155,16 @@ export {
 } from "./resolver.js";
 
 export {
+  extractJsRealtimeAndRouteConfig,
+  extractRouteConfigFromTree,
+  sortRealtimeSignals,
+  type RealtimeKind,
+  type RouteRealtimeSignal,
+  type RouteConfigRecord,
+  type FileRealtimeAnalysis,
+} from "./extractors/realtime.js";
+
+export {
   extractRoutesAndGuards,
   type HttpBodyMode,
   type FrameworkKind,

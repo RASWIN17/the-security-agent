@@ -5,6 +5,7 @@ import {
   parsePackageLockDetailed,
   parsePnpmLockYaml,
 } from "../extractors/env-and-configs.js";
+import { extractJsRealtimeAndRouteConfig } from "../extractors/realtime.js";
 import { sortUtf8, utf8Compare } from "../utils/determinism.js";
 import {
   emptyAdapterFileResult,
@@ -27,17 +28,6 @@ const MULTIPART_PACKAGES = new Set([
   "@fastify/multipart",
   "multiparty",
   "express-fileupload",
-]);
-
-const REALTIME_PACKAGES = new Set([
-  "ws",
-  "socket.io",
-  "socket.io-client",
-  "uWebSockets.js",
-  "express-ws",
-  "@fastify/websocket",
-  "eventsource",
-  "sse.js",
 ]);
 
 function unquoteJsString(node: Node): string | null {
@@ -116,7 +106,6 @@ export function detectJsMultipartAndRealtime(rootNode: Node): {
   hasRealtime: boolean;
 } {
   let hasMultipart = false;
-  let hasRealtime = false;
 
   const cursor = rootNode.walk();
   try {
@@ -127,9 +116,8 @@ export function detectJsMultipartAndRealtime(rootNode: Node): {
       if (node.type === "import_statement") {
         const src = node.childForFieldName("source");
         const spec = src ? unquoteJsString(src) : null;
-        if (spec) {
-          if (MULTIPART_PACKAGES.has(spec)) hasMultipart = true;
-          if (REALTIME_PACKAGES.has(spec)) hasRealtime = true;
+        if (spec && MULTIPART_PACKAGES.has(spec)) {
+          hasMultipart = true;
         }
       } else if (node.type === "call_expression") {
         const fn = node.childForFieldName("function");
@@ -138,9 +126,8 @@ export function detectJsMultipartAndRealtime(rootNode: Node): {
           if (fn.text === "require" && args) {
             const first = args.namedChildren.find((c): c is Node => c !== null);
             const spec = first ? unquoteJsString(first) : null;
-            if (spec) {
-              if (MULTIPART_PACKAGES.has(spec)) hasMultipart = true;
-              if (REALTIME_PACKAGES.has(spec)) hasRealtime = true;
+            if (spec && MULTIPART_PACKAGES.has(spec)) {
+              hasMultipart = true;
             }
           } else if (MULTIPART_PACKAGES.has(fn.text)) {
             hasMultipart = true;
@@ -149,38 +136,22 @@ export function detectJsMultipartAndRealtime(rootNode: Node): {
           const prop = fn.childForFieldName("property")?.text;
           if (prop === "formData") {
             hasMultipart = true;
-          } else if (prop === "ws") {
-            // express-ws `app.ws(...)`
-            hasRealtime = true;
           }
         }
       } else if (node.type === "new_expression") {
         const ctor = node.childForFieldName("constructor")?.text ?? "";
         const leaf = ctor.split(".").pop() ?? ctor;
-        if (
-          leaf === "WebSocket" ||
-          leaf === "WebSocketServer" ||
-          leaf === "EventSource" ||
-          leaf === "Server" && rootNode.text.includes("socket.io")
-        ) {
-          hasRealtime = true;
-        } else if (leaf === "FormData" || leaf === "Busboy" || leaf === "IncomingForm") {
+        if (leaf === "FormData" || leaf === "Busboy" || leaf === "IncomingForm") {
           hasMultipart = true;
         }
       } else if (node.type === "string" || node.type === "template_string") {
         const strVal = unquoteJsString(node);
-        if (strVal !== null) {
-          const lower = strVal.toLowerCase();
-          if (lower.includes("multipart/form-data")) {
-            hasMultipart = true;
-          }
-          if (lower.includes("text/event-stream")) {
-            hasRealtime = true;
-          }
+        if (strVal !== null && strVal.toLowerCase().includes("multipart/form-data")) {
+          hasMultipart = true;
         }
       }
 
-      if (hasMultipart && hasRealtime) {
+      if (hasMultipart) {
         break;
       }
 
@@ -196,6 +167,7 @@ export function detectJsMultipartAndRealtime(rootNode: Node): {
     cursor.delete();
   }
 
+  const hasRealtime = extractJsRealtimeAndRouteConfig(rootNode, "").hasFileRealtime;
   return { hasMultipart, hasRealtime };
 }
 

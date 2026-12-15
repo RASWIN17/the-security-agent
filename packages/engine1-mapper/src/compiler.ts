@@ -30,6 +30,12 @@ import {
   type LockfileDependency,
 } from "./extractors/env-and-configs.js";
 import {
+  extractJsRealtimeAndRouteConfig,
+  sortRealtimeSignals,
+  type RouteConfigRecord,
+  type RouteRealtimeSignal,
+} from "./extractors/realtime.js";
+import {
   extractRoutesAndGuards,
   type NextMiddlewareRecord,
   type RouteEntryPoint,
@@ -115,6 +121,9 @@ export interface StructuralMapEntryPoint extends RouteEntryPoint {
   traced_symbols: string[];
   has_multipart: boolean;
   has_realtime: boolean;
+  realtime?: RouteRealtimeSignal[];
+  proxy_buffering_disabled?: boolean;
+  route_config?: RouteConfigRecord;
 }
 
 export interface StructuralMapBody {
@@ -710,6 +719,13 @@ export async function compileCodebaseMap(
       string,
       { directives: DirectiveKind[]; hasMultipart: boolean; hasRealtime: boolean }
     >();
+    const parsedSymbolsByPath = new Map(
+      graph.parsed_files.map((pf) => [pf.path, pf.symbols]),
+    );
+    const realtimeSignalsBySymbol = new Map<string, RouteRealtimeSignal[]>();
+    const proxyBufferingDisabledSymbols = new Set<string>();
+    const moduleRealtimeSignalsByFile = new Map<string, RouteRealtimeSignal[]>();
+    const routeConfigByFile = new Map<string, RouteConfigRecord>();
 
     const extraSymbolsById = new Map<string, StructuralMapSymbolRecord>();
     const authoritativeLanguages = new Set<SupportedLanguage>();
@@ -750,19 +766,44 @@ export async function compileCodebaseMap(
         }
       }
 
+      const isJsTs =
+        lang === "typescript" || lang === "tsx" || lang === "javascript";
+      let jsRtHasRealtime: boolean | null = null;
+
       const adapterRes = await codeParser.withParsedAst(
         source,
         lang,
-        (parsed) =>
-          adapter.parseFile(parsed.tree, parsed.normalizedSource, f.path, {
+        (parsed) => {
+          if (isJsTs) {
+            const rt = extractJsRealtimeAndRouteConfig(
+              parsed.tree.rootNode,
+              f.path,
+              parsedSymbolsByPath.get(f.path) ?? [],
+            );
+            jsRtHasRealtime = rt.hasFileRealtime;
+            for (const [symId, sigs] of rt.signalsBySymbol.entries()) {
+              realtimeSignalsBySymbol.set(symId, sigs);
+            }
+            for (const symId of rt.proxyBufferingDisabledSymbols) {
+              proxyBufferingDisabledSymbols.add(symId);
+            }
+            if (rt.moduleRuntimeSignals.length > 0) {
+              moduleRealtimeSignalsByFile.set(f.path, rt.moduleRuntimeSignals);
+            }
+            if (rt.routeConfig) {
+              routeConfigByFile.set(f.path, rt.routeConfig);
+            }
+          }
+          return adapter.parseFile(parsed.tree, parsed.normalizedSource, f.path, {
             language: lang,
-          }),
+          });
+        },
       );
 
       fileMetaByPath.set(f.path, {
         directives: sortUtf8([...new Set(adapterRes.directives)]) as DirectiveKind[],
         hasMultipart: adapterRes.hasMultipart,
-        hasRealtime: adapterRes.hasRealtime,
+        hasRealtime: jsRtHasRealtime ?? adapterRes.hasRealtime,
       });
 
       if (adapter.authoritativeExtractor) {
@@ -952,9 +993,55 @@ export async function compileCodebaseMap(
           ep.body_mode === "multipart" ||
           (fileMeta?.hasMultipart ?? false) ||
           (targetFileMeta?.hasMultipart ?? false);
-        const hasRealtime =
-          (fileMeta?.hasRealtime ?? false) ||
-          (targetFileMeta?.hasRealtime ?? false);
+
+        const isJsTsRoute =
+          lang === "typescript" || lang === "tsx" || lang === "javascript";
+
+        let routeRealtimeSignals: RouteRealtimeSignal[] = [];
+        let proxyBufferingDisabled = false;
+        let routeConfig: RouteConfigRecord | undefined;
+
+        if (isJsTsRoute) {
+          const rtDedup = new Map<string, RouteRealtimeSignal>();
+          for (const symId of traced) {
+            for (const sig of realtimeSignalsBySymbol.get(symId) ?? []) {
+              const k = `${sig.file}\0${sig.line}\0${sig.kind}\0${sig.content_type ?? ""}`;
+              if (!rtDedup.has(k)) rtDedup.set(k, sig);
+            }
+            if (proxyBufferingDisabledSymbols.has(symId)) {
+              proxyBufferingDisabled = true;
+            }
+          }
+          for (const modFile of [
+            ep.file_path,
+            ...(ep.reexport_of ? [ep.reexport_of.file] : []),
+          ]) {
+            for (const sig of moduleRealtimeSignalsByFile.get(modFile) ?? []) {
+              const k = `${sig.file}\0${sig.line}\0${sig.kind}\0${sig.content_type ?? ""}`;
+              if (!rtDedup.has(k)) rtDedup.set(k, sig);
+            }
+            if (proxyBufferingDisabledSymbols.has(`${modFile}::<module>`)) {
+              proxyBufferingDisabled = true;
+            }
+          }
+          routeRealtimeSignals = sortRealtimeSignals([...rtDedup.values()]);
+
+          const ownCfg = routeConfigByFile.get(ep.file_path);
+          const targetCfg = ep.reexport_of
+            ? routeConfigByFile.get(ep.reexport_of.file)
+            : undefined;
+          if (ownCfg || targetCfg) {
+            routeConfig = {
+              ...(targetCfg ?? {}),
+              ...(ownCfg ?? {}),
+            };
+          }
+        }
+
+        const hasRealtime = isJsTsRoute
+          ? routeRealtimeSignals.length > 0
+          : (fileMeta?.hasRealtime ?? false) ||
+            (targetFileMeta?.hasRealtime ?? false);
 
         return {
           ...ep,
@@ -976,6 +1063,11 @@ export async function compileCodebaseMap(
           traced_symbols: traced,
           has_multipart: hasMultipart,
           has_realtime: hasRealtime,
+          ...(routeRealtimeSignals.length > 0
+            ? { realtime: routeRealtimeSignals }
+            : {}),
+          ...(proxyBufferingDisabled ? { proxy_buffering_disabled: true } : {}),
+          ...(routeConfig ? { route_config: routeConfig } : {}),
         };
       },
     );
