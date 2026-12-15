@@ -96,6 +96,24 @@ export const Engine1FileSchema = z.object({
   directives: z.array(z.string()),
   has_multipart: z.boolean().default(false),
   has_realtime: z.boolean().default(false),
+  realtime: z
+    .array(
+      z.object({
+        kind: z.string(),
+        content_type: z.string().optional(),
+        file: z.string().optional(),
+        line: z.number().optional(),
+      }),
+    )
+    .default([]),
+  proxy_buffering_disabled: z.boolean().optional(),
+  route_config: z
+    .object({
+      max_duration_s: z.number().optional(),
+      runtime: z.string().optional(),
+      dynamic: z.string().optional(),
+    })
+    .optional(),
 });
 
 export const Engine1LockfileDependencySchema = z.object({
@@ -122,6 +140,24 @@ export const Engine1EntryPointSchema = z.object({
   traced_symbols: z.array(z.string()).default([]),
   has_multipart: z.boolean().default(false),
   has_realtime: z.boolean().default(false),
+  realtime: z
+    .array(
+      z.object({
+        kind: z.string(),
+        content_type: z.string().optional(),
+        file: z.string().optional(),
+        line: z.number().optional(),
+      }),
+    )
+    .default([]),
+  proxy_buffering_disabled: z.boolean().optional(),
+  route_config: z
+    .object({
+      max_duration_s: z.number().optional(),
+      runtime: z.string().optional(),
+      dynamic: z.string().optional(),
+    })
+    .optional(),
 });
 
 export const Engine1SqlColumnSchema = z.object({

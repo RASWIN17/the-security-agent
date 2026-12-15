@@ -1263,16 +1263,16 @@ export const REQUIREMENT_CATALOG: readonly CatalogRequirement[] = [
     default_target_scope: "bound_targets",
     condition: "always_when_category_active",
     standards: makeStandards({
-      asvs5: ["V4.4.2", "V4.4.3", "V4.4.4"],
+      asvs5: ["V2.4.1", "V4.4.2", "V4.4.3", "V4.4.4"],
       owasp_2025: ["A01:2025", "A07:2025"],
-      owasp_api: ["API2:2023", "API8:2023"],
+      owasp_api: ["API2:2023", "API4:2023", "API8:2023"],
       owasp_asi_2026: [],
-      cwe: ["CWE-346", "CWE-1385"],
+      cwe: ["CWE-346", "CWE-400", "CWE-1385"],
     }),
     statement:
-      "Real-time WebSocket and SSE handshakes MUST validate the Origin header against an explicit allowlist and MUST authenticate connections using verified session or dedicated short-lived channel tokens.",
+      "Real-time streaming and WebSocket endpoints MUST authenticate connections prior to stream initialization, validate Origin headers against an allowlist on browser-initiated streams, enforce per-user rate limits and concurrency caps, enforce bounded stream timeout and client abort handling, and apply slow-consumer backpressure controls.",
     verification_intent:
-      "Verify WebSocket/SSE upgrade handlers enforce Origin allowlists to prevent CSWSH and authenticate connections prior to subscribing to event streams.",
+      "Verify WebSocket, SSE, NDJSON, and ReadableStream handlers authenticate callers prior to opening the stream, enforce Origin allowlists where applicable, apply per-user rate limits and concurrency caps, propagate timeout/abort signals cleanly, handle consumer backpressure, and audit transport metadata (kind, max_duration_s, proxy_buffering_disabled).",
   },
 
   // =========================================================================

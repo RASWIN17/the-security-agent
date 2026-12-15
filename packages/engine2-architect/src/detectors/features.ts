@@ -743,7 +743,9 @@ export function detectFeatures(map: Engine1StructuralMap): FeatureDetectionResul
   );
 
   // F14_REALTIME_STREAMING
-  const f14RealtimeEntry = map.entry_points.some((ep) => ep.has_realtime);
+  const f14RealtimeEntry = map.entry_points.some(
+    (ep) => ep.has_realtime || (ep.realtime?.length ?? 0) > 0,
+  );
   const f14RealtimeFile = map.files.some((f) => {
     if (!f.has_realtime) return false;
     const scope = getScopeForPath(f.path);

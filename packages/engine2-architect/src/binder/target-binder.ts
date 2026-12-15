@@ -4,6 +4,7 @@ import {
   type ArchitectureOutput,
   type AssuranceLevel,
   type CategoryId,
+  type RealtimeStreamTarget,
   type Requirement,
   type RequirementTargets,
   type RouteAuthClassification,
@@ -39,6 +40,7 @@ import {
   singularizeWord,
 } from "../utils/canonicalize.js";
 import {
+  byteCompare,
   computeArchitectureHash,
   computeCatalogFingerprint,
   sortRequirements,
@@ -176,13 +178,27 @@ function emptyTargets(): RequirementTargets {
 }
 
 function finalizeTargets(raw: RequirementTargets): RequirementTargets {
-  return {
+  const out: RequirementTargets = {
     route_ids: sortUniqueStrings(raw.route_ids.map(stripControlChars).filter(Boolean)),
     sql_tables: sortUniqueStrings(raw.sql_tables.map(stripControlChars).filter(Boolean)),
     env_vars: sortUniqueStrings(raw.env_vars.map(stripControlChars).filter(Boolean)),
     sdk_calls: sortUniqueStrings(raw.sdk_calls.map(stripControlChars).filter(Boolean)),
     files: sortUniqueStrings(raw.files.map(stripControlChars).filter(Boolean)),
   };
+  if (raw.realtime_streams && raw.realtime_streams.length > 0) {
+    out.realtime_streams = [...raw.realtime_streams]
+      .map((s) => ({
+        route_id: stripControlChars(s.route_id),
+        kinds: sortUniqueStrings(s.kinds.map(stripControlChars).filter(Boolean)),
+        ...(s.max_duration_s !== undefined ? { max_duration_s: s.max_duration_s } : {}),
+        ...(s.proxy_buffering_disabled !== undefined
+          ? { proxy_buffering_disabled: s.proxy_buffering_disabled }
+          : {}),
+      }))
+      .filter((s) => s.route_id.length > 0)
+      .sort((a, b) => byteCompare(a.route_id, b.route_id));
+  }
+  return out;
 }
 
 function countTargets(t: RequirementTargets): number {
@@ -598,23 +614,42 @@ function bindTargetsForRequirement(
     }
 
     case "F14_REALTIME_STREAMING": {
-      const realtimeRoutes = routes
-        .filter((r) => {
-          const ep = entryPointById.get(r.route_id);
-          if (ep && ep.has_realtime) return true;
-          return routePathHasAnySegment(
-            r.normalized_path,
-            REALTIME_ROUTE_SEGMENTS,
-            false,
-          );
-        })
-        .map((r) => r.route_id);
+      const matchedRealtime = routes.filter((r) => {
+        const ep = entryPointById.get(r.route_id);
+        if (ep && (ep.has_realtime || (ep.realtime?.length ?? 0) > 0)) return true;
+        return routePathHasAnySegment(
+          r.normalized_path,
+          REALTIME_ROUTE_SEGMENTS,
+          false,
+        );
+      });
+      const realtimeRoutes = matchedRealtime.map((r) => r.route_id);
+      const realtimeStreams: RealtimeStreamTarget[] = [];
+      for (const r of matchedRealtime) {
+        const ep = entryPointById.get(r.route_id);
+        if (!ep) continue;
+        const kinds =
+          ep.realtime && ep.realtime.length > 0
+            ? sortUniqueStrings(
+                ep.realtime.map((item) => stripControlChars(item.kind)).filter(Boolean),
+              )
+            : ep.has_realtime
+              ? ["realtime"]
+              : ["route_pattern"];
+        realtimeStreams.push({
+          route_id: r.route_id,
+          kinds: kinds.length > 0 ? kinds : ["realtime"],
+          max_duration_s: ep.route_config?.max_duration_s ?? null,
+          proxy_buffering_disabled: Boolean(ep.proxy_buffering_disabled),
+        });
+      }
       return finalizeTargets({
         route_ids: realtimeRoutes,
         sql_tables: [],
         env_vars: [],
         sdk_calls: [],
         files: [],
+        realtime_streams: realtimeStreams,
       });
     }
 
@@ -660,6 +695,21 @@ export function selectAndBindRequirements(
         ? "repo_wide"
         : catReq.default_target_scope;
 
+    let verificationIntent = catReq.verification_intent;
+    if (
+      catReq.category === "F14_REALTIME_STREAMING" &&
+      targets.realtime_streams &&
+      targets.realtime_streams.length > 0
+    ) {
+      const streamNotes = targets.realtime_streams
+        .map(
+          (s) =>
+            `${stripControlChars(s.route_id)} (kind=${s.kinds.join("|")}, max_duration_s=${s.max_duration_s ?? "unset"}, proxy_buffering_disabled=${String(Boolean(s.proxy_buffering_disabled))})`,
+        )
+        .join("; ");
+      verificationIntent = `${catReq.verification_intent} Stream evidence: ${streamNotes}.`;
+    }
+
     emitted.push({
       id: catReq.id,
       category: catReq.category,
@@ -674,7 +724,7 @@ export function selectAndBindRequirements(
         cwe: sortStrings(catReq.standards.cwe),
       },
       statement: catReq.statement,
-      verification_intent: catReq.verification_intent,
+      verification_intent: verificationIntent,
       targets,
     });
   }

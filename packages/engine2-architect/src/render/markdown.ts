@@ -39,7 +39,7 @@ function renderRequirementBlock(req: Requirement): string[] {
   lines.push(`#### ${req.id} — ${req.category} (${req.asvs_level} · ${req.target_scope})`);
   lines.push("");
   lines.push(`- **Statement:** ${req.statement}`);
-  lines.push(`- **Verification Intent:** ${req.verification_intent}`);
+  lines.push(`- **Verification Intent:** ${escapeMarkdown(req.verification_intent)}`);
   lines.push(`- **Standards:** ${formatStandardsInline(req)}`);
 
   if (req.target_scope === "repo_wide") {
@@ -70,6 +70,15 @@ function renderRequirementBlock(req: Requirement): string[] {
       lines.push(
         `  - **Files:** ${req.targets.files.map((v) => escapeMarkdown(v)).join(", ")}`,
       );
+    }
+    if (req.targets.realtime_streams && req.targets.realtime_streams.length > 0) {
+      const rendered = req.targets.realtime_streams
+        .map(
+          (s) =>
+            `${escapeMarkdown(s.route_id)} (kind=${s.kinds.map((k) => escapeMarkdown(k)).join("|")}, max_duration_s=${s.max_duration_s ?? "unset"}, proxy_buffering_disabled=${String(Boolean(s.proxy_buffering_disabled))})`,
+        )
+        .join("; ");
+      lines.push(`  - **Realtime Streams:** ${rendered}`);
     }
   }
   lines.push("");
