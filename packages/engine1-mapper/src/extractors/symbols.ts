@@ -81,6 +81,46 @@ export interface ExtractedCallSite {
   start_col: number;
 }
 
+export interface ExtractedTargetRef {
+  kind: "call" | "var_ref";
+  callee?: string;
+  receiver?: string | null;
+  property?: string | null;
+  is_new?: boolean;
+  var_name?: string;
+  prop_path?: string[];
+}
+
+export interface ExtractedReturnedCall {
+  callee: string;
+  receiver: string | null;
+  property: string | null;
+  is_new?: boolean;
+}
+
+export interface ExtractedReturnedProp {
+  prop_name: string;
+  refs: ExtractedTargetRef[];
+}
+
+export interface ExtractedObjectPropSpec {
+  prop_name: string;
+  refs: ExtractedTargetRef[];
+}
+
+export interface ExtractedObjectSpreadSpec {
+  var_name: string;
+  prop_path?: string[];
+}
+
+export interface ExtractedClassFieldBinding {
+  class_symbol_id: string;
+  field_name: string;
+  param_index?: number;
+  param_prop_path?: string[];
+  direct_refs?: ExtractedTargetRef[];
+}
+
 export interface ExtractedFactoryMethod {
   method_name: string;
   symbol_id: string;
@@ -94,15 +134,25 @@ export interface ExtractedFactoryInfo {
   factory_symbol_id: string;
   methods: ExtractedFactoryMethod[];
   returned_classes?: string[];
+  returned_calls?: ExtractedReturnedCall[];
+  returned_props?: ExtractedReturnedProp[];
 }
 
 export interface ExtractedFactoryBinding {
-  kind: "var" | "destructured" | "chained_call" | "arg_pass";
+  kind:
+    | "var"
+    | "destructured"
+    | "chained_call"
+    | "arg_pass"
+    | "var_alias"
+    | "obj_var";
   enclosing_symbol_id: string;
   var_name?: string;
   local_name?: string;
   prop_name?: string;
   method_name?: string;
+  source_var?: string;
+  source_prop_path?: string[];
   factory_callee?: string;
   factory_receiver?: string | null;
   factory_property?: string | null;
@@ -110,8 +160,12 @@ export interface ExtractedFactoryBinding {
   target_callee?: string;
   target_receiver?: string | null;
   target_property?: string | null;
+  target_is_new?: boolean;
   arg_index?: number;
   arg_var_name?: string;
+  arg_prop_path?: string[];
+  obj_props?: ExtractedObjectPropSpec[];
+  obj_spreads?: ExtractedObjectSpreadSpec[];
   call_expression?: string;
   start_line: number;
   start_col: number;
@@ -135,6 +189,7 @@ export interface FileParseResult {
   factories?: ExtractedFactoryInfo[];
   factory_bindings?: ExtractedFactoryBinding[];
   function_params?: ExtractedFunctionParams[];
+  class_fields?: ExtractedClassFieldBinding[];
 }
 
 const COMMENT_NODE_TYPES = new Set([
@@ -515,34 +570,38 @@ function extractCalleeParts(
   language: SupportedLanguage,
   normalizedSource: string,
 ): { callee: string; receiver: string | null; property: string | null } {
-  if (calleeNode.type === "identifier" || calleeNode.type === "super") {
-    return { callee: calleeNode.text, receiver: null, property: null };
+  const unwrappedCallee =
+    language === "typescript" || language === "tsx" || language === "javascript"
+      ? (unwrapJsTsExpr(calleeNode) ?? calleeNode)
+      : calleeNode;
+  if (unwrappedCallee.type === "identifier" || unwrappedCallee.type === "super") {
+    return { callee: unwrappedCallee.text, receiver: null, property: null };
   }
 
   if (
     (language === "typescript" || language === "tsx" || language === "javascript") &&
-    calleeNode.type === "member_expression"
+    unwrappedCallee.type === "member_expression"
   ) {
-    const obj = calleeNode.childForFieldName("object");
-    const prop = calleeNode.childForFieldName("property");
+    const obj = unwrappedCallee.childForFieldName("object");
+    const prop = unwrappedCallee.childForFieldName("property");
     const propText = prop ? prop.text : "";
     const receiverText = obj ? summarizeReceiver(obj, normalizedSource) : null;
     const callee = receiverText ? `${receiverText}.${propText}` : propText;
     return { callee, receiver: receiverText, property: propText || null };
   }
 
-  if (language === "python" && calleeNode.type === "attribute") {
-    const obj = calleeNode.childForFieldName("object");
-    const attr = calleeNode.childForFieldName("attribute");
+  if (language === "python" && unwrappedCallee.type === "attribute") {
+    const obj = unwrappedCallee.childForFieldName("object");
+    const attr = unwrappedCallee.childForFieldName("attribute");
     const propText = attr ? attr.text : "";
     const receiverText = obj ? summarizeReceiver(obj, normalizedSource) : null;
     const callee = receiverText ? `${receiverText}.${propText}` : propText;
     return { callee, receiver: receiverText, property: propText || null };
   }
 
-  if (language === "go" && calleeNode.type === "selector_expression") {
-    const operand = calleeNode.childForFieldName("operand");
-    const field = calleeNode.childForFieldName("field");
+  if (language === "go" && unwrappedCallee.type === "selector_expression") {
+    const operand = unwrappedCallee.childForFieldName("operand");
+    const field = unwrappedCallee.childForFieldName("field");
     const propText = field ? field.text : "";
     const receiverText = operand ? summarizeReceiver(operand, normalizedSource) : null;
     const callee = receiverText ? `${receiverText}.${propText}` : propText;
@@ -550,34 +609,35 @@ function extractCalleeParts(
   }
 
   // Fallback for complex expressions (e.g., IIFE or indexed callee) — sanitize strings/comments.
-  const sanitized = buildAstSkeleton(calleeNode, normalizedSource);
+  const sanitized = buildAstSkeleton(unwrappedCallee, normalizedSource);
   return { callee: sanitized, receiver: null, property: null };
 }
 
 function summarizeReceiver(node: Node, normalizedSource: string): string {
+  const unwrapped = unwrapJsTsExpr(node) ?? node;
   if (
-    node.type === "identifier" ||
-    node.type === "this" ||
-    node.type === "super"
+    unwrapped.type === "identifier" ||
+    unwrapped.type === "this" ||
+    unwrapped.type === "super"
   ) {
-    return node.text;
+    return unwrapped.text;
   }
   if (
-    node.type === "member_expression" ||
-    node.type === "attribute" ||
-    node.type === "selector_expression"
+    unwrapped.type === "member_expression" ||
+    unwrapped.type === "attribute" ||
+    unwrapped.type === "selector_expression"
   ) {
     const left =
-      node.childForFieldName("object") ?? node.childForFieldName("operand");
+      unwrapped.childForFieldName("object") ?? unwrapped.childForFieldName("operand");
     const right =
-      node.childForFieldName("property") ??
-      node.childForFieldName("attribute") ??
-      node.childForFieldName("field");
+      unwrapped.childForFieldName("property") ??
+      unwrapped.childForFieldName("attribute") ??
+      unwrapped.childForFieldName("field");
     if (left && right) {
       return `${summarizeReceiver(left, normalizedSource)}.${right.text}`;
     }
   }
-  return buildAstSkeleton(node, normalizedSource);
+  return buildAstSkeleton(unwrapped, normalizedSource);
 }
 
 function extractJsTsImportsFromStatement(stmtNode: Node): ExtractedImport[] {
@@ -930,6 +990,8 @@ interface PendingFactorySpec {
     start_col: number;
   }>;
   returnedClasses: string[];
+  returnedCalls: ExtractedReturnedCall[];
+  returnedProps: ExtractedReturnedProp[];
 }
 
 const JS_TS_FUNCTION_NODE_TYPES = new Set([
@@ -1044,12 +1106,87 @@ function extractObjectPropertyKeyName(keyNode: Node | null): string | null {
   return null;
 }
 
+function unwrapPromiseExpr(node: Node): Node {
+  let cur: Node = unwrapJsTsExpr(node) ?? node;
+  for (let depth = 0; depth < 6; depth++) {
+    cur = unwrapJsTsExpr(cur) ?? cur;
+    if (cur.type !== "call_expression") break;
+    const fn = unwrapJsTsExpr(cur.childForFieldName("function"));
+    if (fn?.type === "member_expression") {
+      const prop = fn.childForFieldName("property")?.text;
+      const obj = unwrapJsTsExpr(fn.childForFieldName("object"));
+      if ((prop === "catch" || prop === "finally") && obj) {
+        cur = obj;
+        continue;
+      }
+      if (obj?.type === "identifier" && obj.text === "Promise" && prop === "resolve") {
+        const args =
+          cur.childForFieldName("arguments")?.namedChildren.filter((c): c is Node => c !== null) ??
+          [];
+        if (args[0]) {
+          cur = args[0];
+          continue;
+        }
+      }
+    }
+    break;
+  }
+  return unwrapJsTsExpr(cur) ?? cur;
+}
+
+function unwrapPromiseCall(callNode: Node): Node {
+  const unwrapped = unwrapPromiseExpr(callNode);
+  return unwrapped.type === "call_expression" ? unwrapped : callNode;
+}
+
+function extractMemberPath(
+  node: Node | null,
+): { var_name: string; prop_path: string[] } | null {
+  const unwrapped = unwrapJsTsExpr(node);
+  if (!unwrapped) return null;
+  if (unwrapped.type === "identifier" || unwrapped.type === "this") {
+    return { var_name: unwrapped.text, prop_path: [] };
+  }
+  if (unwrapped.type === "member_expression") {
+    const obj = unwrapped.childForFieldName("object");
+    const prop = unwrapped.childForFieldName("property")?.text;
+    if (!obj || !prop) return null;
+    const left = extractMemberPath(obj);
+    if (!left) return null;
+    return { var_name: left.var_name, prop_path: [...left.prop_path, prop] };
+  }
+  return null;
+}
+
+function extractPromiseAllElements(node: Node | null): Node[] | null {
+  const unwrapped = unwrapJsTsExpr(node);
+  if (!unwrapped) return null;
+  if (unwrapped.type === "array") {
+    return unwrapped.namedChildren.filter((c): c is Node => c !== null);
+  }
+  if (unwrapped.type === "call_expression") {
+    const base = unwrapPromiseCall(unwrapped);
+    const fn = unwrapJsTsExpr(base.childForFieldName("function"));
+    if (fn?.type === "member_expression") {
+      const obj = unwrapJsTsExpr(fn.childForFieldName("object"));
+      const prop = fn.childForFieldName("property")?.text;
+      if (obj?.type === "identifier" && obj.text === "Promise" && (prop === "all" || prop === "allSettled")) {
+        const args = base.childForFieldName("arguments")?.namedChildren.filter((c): c is Node => c !== null) ?? [];
+        const first = args[0] ? unwrapJsTsExpr(args[0]) : null;
+        if (first?.type === "array") {
+          return first.namedChildren.filter((c): c is Node => c !== null);
+        }
+      }
+    }
+  }
+  return null;
+}
+
 function collectCandidateCallsFromRhs(rhs: Node | null): Array<{ node: Node; isNew: boolean }> {
   const out: Array<{ node: Node; isNew: boolean }> = [];
   const visit = (n: Node | null, depth: number): void => {
     if (!n || depth > 8) return;
-    const unwrapped = unwrapJsTsExpr(n);
-    if (!unwrapped) return;
+    const unwrapped = unwrapPromiseExpr(n);
     if (unwrapped.type === "call_expression") {
       out.push({ node: unwrapped, isNew: false });
       return;
@@ -1075,6 +1212,123 @@ function collectCandidateCallsFromRhs(rhs: Node | null): Array<{ node: Node; isN
   return out;
 }
 
+function collectTargetRefsFromExpr(
+  rhs: Node | null,
+  language: SupportedLanguage,
+  normalizedSource: string,
+): ExtractedTargetRef[] {
+  const out: ExtractedTargetRef[] = [];
+  const visit = (n: Node | null, depth: number): void => {
+    if (!n || depth > 8) return;
+    const unwrapped = unwrapPromiseExpr(n);
+    if (unwrapped.type === "call_expression") {
+      const calleeNode = unwrapped.childForFieldName("function");
+      if (calleeNode && calleeNode.type !== "import") {
+        const parts = extractCalleeParts(calleeNode, language, normalizedSource);
+        if (parts.callee) {
+          out.push({
+            kind: "call",
+            callee: parts.callee,
+            receiver: parts.receiver,
+            property: parts.property,
+            is_new: false,
+          });
+        }
+      }
+      return;
+    }
+    if (unwrapped.type === "new_expression") {
+      const ctorNode = unwrapped.childForFieldName("constructor");
+      if (ctorNode && ctorNode.type !== "import") {
+        const parts = extractCalleeParts(ctorNode, language, normalizedSource);
+        if (parts.callee) {
+          out.push({
+            kind: "call",
+            callee: parts.callee,
+            receiver: parts.receiver,
+            property: parts.property,
+            is_new: true,
+          });
+        }
+      }
+      return;
+    }
+    if (unwrapped.type === "identifier" || unwrapped.type === "member_expression") {
+      if (unwrapped.type === "identifier" && (unwrapped.text === "undefined" || unwrapped.text === "null")) {
+        return;
+      }
+      const mp = extractMemberPath(unwrapped);
+      if (mp) {
+        out.push({
+          kind: "var_ref",
+          var_name: mp.var_name,
+          ...(mp.prop_path.length > 0 ? { prop_path: mp.prop_path } : {}),
+        });
+      }
+      return;
+    }
+    if (unwrapped.type === "binary_expression") {
+      const op = unwrapped.childForFieldName("operator")?.text;
+      if (op === "??" || op === "||") {
+        visit(unwrapped.childForFieldName("left"), depth + 1);
+        visit(unwrapped.childForFieldName("right"), depth + 1);
+      }
+      return;
+    }
+    if (unwrapped.type === "ternary_expression") {
+      visit(unwrapped.childForFieldName("consequence"), depth + 1);
+      visit(unwrapped.childForFieldName("alternative"), depth + 1);
+    }
+  };
+  visit(rhs, 0);
+  return out;
+}
+
+function extractObjectLiteralSpec(
+  objNode: Node,
+  language: SupportedLanguage,
+  normalizedSource: string,
+): { props: ExtractedObjectPropSpec[]; spreads: ExtractedObjectSpreadSpec[] } {
+  const props: ExtractedObjectPropSpec[] = [];
+  const spreads: ExtractedObjectSpreadSpec[] = [];
+  for (const child of objNode.namedChildren) {
+    if (!child) continue;
+    if (child.type === "shorthand_property_identifier") {
+      props.push({
+        prop_name: child.text,
+        refs: [{ kind: "var_ref", var_name: child.text }],
+      });
+    } else if (child.type === "pair") {
+      const propName = extractObjectPropertyKeyName(child.childForFieldName("key"));
+      const valNode = child.childForFieldName("value");
+      if (!propName || !valNode) continue;
+      const unwrappedVal = unwrapJsTsExpr(valNode);
+      if (
+        unwrappedVal &&
+        (unwrappedVal.type === "arrow_function" ||
+          unwrappedVal.type === "function_expression" ||
+          unwrappedVal.type === "generator_function")
+      ) {
+        continue;
+      }
+      const refs = collectTargetRefsFromExpr(valNode, language, normalizedSource);
+      if (refs.length > 0) {
+        props.push({ prop_name: propName, refs });
+      }
+    } else if (child.type === "spread_element") {
+      const arg = child.namedChildren.find((c): c is Node => c !== null) ?? null;
+      const mp = extractMemberPath(arg);
+      if (mp) {
+        spreads.push({
+          var_name: mp.var_name,
+          ...(mp.prop_path.length > 0 ? { prop_path: mp.prop_path } : {}),
+        });
+      }
+    }
+  }
+  return { props, spreads };
+}
+
 function extractJsTsParamNames(fnNode: Node): string[] {
   const paramsNode = fnNode.childForFieldName("parameters") ?? fnNode.childForFieldName("parameter");
   if (!paramsNode) return [];
@@ -1082,6 +1336,7 @@ function extractJsTsParamNames(fnNode: Node): string[] {
     return [paramsNode.text];
   }
   const names: string[] = [];
+  let idx = 0;
   for (const param of paramsNode.namedChildren) {
     if (!param) continue;
     if (param.type === "identifier") {
@@ -1093,15 +1348,26 @@ function extractJsTsParamNames(fnNode: Node): string[] {
       const pat = param.childForFieldName("pattern");
       if (pat?.type === "identifier") {
         names.push(pat.text);
+      } else if (pat?.type === "object_pattern") {
+        names.push(`__param_${idx}`);
       } else {
         names.push("");
       }
     } else if (param.type === "assignment_pattern") {
       const left = param.childForFieldName("left");
-      names.push(left?.type === "identifier" ? left.text : "");
+      if (left?.type === "identifier") {
+        names.push(left.text);
+      } else if (left?.type === "object_pattern") {
+        names.push(`__param_${idx}`);
+      } else {
+        names.push("");
+      }
+    } else if (param.type === "object_pattern") {
+      names.push(`__param_${idx}`);
     } else {
       names.push("");
     }
+    idx++;
   }
   return names;
 }
@@ -1480,10 +1746,28 @@ export function extractFileSymbolsFromTree(
       const localInits = collectLocalVarInitializersInFn(actualFnNode);
       const returnedObjects: Node[] = [];
       const returnedClasses = new Set<string>();
+      const returnedCalls: ExtractedReturnedCall[] = [];
+      const seenRetCallKeys = new Set<string>();
+
+      const pushRetCall = (callExpr: Node): void => {
+        const base = unwrapPromiseCall(callExpr);
+        const fnN = base.childForFieldName("function");
+        if (!fnN || fnN.type === "import") return;
+        const parts = extractCalleeParts(fnN, language, normalizedSource);
+        if (!parts.callee) return;
+        const key = `${parts.callee}\0${parts.receiver ?? ""}\0${parts.property ?? ""}`;
+        if (seenRetCallKeys.has(key)) return;
+        seenRetCallKeys.add(key);
+        returnedCalls.push({
+          callee: parts.callee,
+          receiver: parts.receiver,
+          property: parts.property,
+        });
+      };
 
       const inspectRet = (expr: Node | null, seenVars: Set<string>): void => {
-        const unwrapped = unwrapJsTsExpr(expr);
-        if (!unwrapped) return;
+        if (!expr) return;
+        const unwrapped = unwrapPromiseExpr(expr);
         if (unwrapped.type === "object") {
           returnedObjects.push(unwrapped);
         } else if (unwrapped.type === "new_expression") {
@@ -1491,6 +1775,8 @@ export function extractFileSymbolsFromTree(
           if (ctor?.type === "identifier") {
             returnedClasses.add(ctor.text);
           }
+        } else if (unwrapped.type === "call_expression") {
+          pushRetCall(unwrapped);
         } else if (unwrapped.type === "identifier" && !seenVars.has(unwrapped.text)) {
           seenVars.add(unwrapped.text);
           for (const initExpr of localInits.get(unwrapped.text) ?? []) {
@@ -1499,6 +1785,12 @@ export function extractFileSymbolsFromTree(
         } else if (unwrapped.type === "ternary_expression") {
           inspectRet(unwrapped.childForFieldName("consequence"), seenVars);
           inspectRet(unwrapped.childForFieldName("alternative"), seenVars);
+        } else if (unwrapped.type === "binary_expression") {
+          const op = unwrapped.childForFieldName("operator")?.text;
+          if (op === "??" || op === "||") {
+            inspectRet(unwrapped.childForFieldName("left"), seenVars);
+            inspectRet(unwrapped.childForFieldName("right"), seenVars);
+          }
         }
       };
 
@@ -1506,12 +1798,13 @@ export function extractFileSymbolsFromTree(
         inspectRet(re, new Set());
       }
 
-      if (returnedObjects.length === 0 && returnedClasses.size === 0) {
+      if (returnedObjects.length === 0 && returnedClasses.size === 0 && returnedCalls.length === 0) {
         continue;
       }
 
       const factoryMethods: PendingFactorySpec["methods"] = [];
       const seenMethodNames = new Set<string>();
+      const returnedPropsMap = new Map<string, ExtractedTargetRef[]>();
 
       for (const objNode of returnedObjects) {
         for (const prop of objNode.namedChildren) {
@@ -1596,10 +1889,45 @@ export function extractFileSymbolsFromTree(
                 start_line: prop.startPosition.row + 1,
                 start_col: prop.startPosition.column,
               });
+            } else {
+              const propSpecRefs = collectTargetRefsFromExpr(valNode, language, normalizedSource);
+              if (propSpecRefs.length > 0) {
+                const prev = returnedPropsMap.get(methodName) ?? [];
+                prev.push(...propSpecRefs);
+                returnedPropsMap.set(methodName, prev);
+              }
             }
           } else if (prop.type === "shorthand_property_identifier") {
             const methodName = prop.text;
             if (!methodName || seenMethodNames.has(methodName)) continue;
+            // Distinguish inline local functions (`shorthandWrite`) vs non-function values/calls (`cacheStore`)
+            const initExprs = localInits.get(methodName) ?? [];
+            const pointsToFunctionSym =
+              initExprs.length > 0 &&
+              initExprs.some((ie) => {
+                const u = unwrapJsTsExpr(ie);
+                return (
+                  u &&
+                  (JS_TS_FUNCTION_NODE_TYPES.has(u.type))
+                );
+              });
+            const hasFnChild = [...pendingSymbolsByNodeId.values()].some(
+              (ps) =>
+                ps.kind === "function" &&
+                ps.qualifiedName === `${fnSym.qualifiedName}.${methodName}`,
+            );
+            if (!hasFnChild && !pointsToFunctionSym && initExprs.length > 0) {
+              const refs: ExtractedTargetRef[] = [];
+              for (const ie of initExprs) {
+                refs.push(...collectTargetRefsFromExpr(ie, language, normalizedSource));
+              }
+              if (refs.length > 0) {
+                const prev = returnedPropsMap.get(methodName) ?? [];
+                prev.push(...refs);
+                returnedPropsMap.set(methodName, prev);
+                continue;
+              }
+            }
             seenMethodNames.add(methodName);
             const methodQual = `${fnSym.qualifiedName}#${methodName}`;
             if (!pendingSymbolsByNodeId.has(prop.id)) {
@@ -1625,12 +1953,23 @@ export function extractFileSymbolsFromTree(
         }
       }
 
-      if (factoryMethods.length > 0 || returnedClasses.size > 0) {
+      const returnedProps: ExtractedReturnedProp[] = [...returnedPropsMap.entries()]
+        .map(([prop_name, refs]) => ({ prop_name, refs }))
+        .sort((a, b) => utf8Compare(a.prop_name, b.prop_name));
+
+      if (
+        factoryMethods.length > 0 ||
+        returnedClasses.size > 0 ||
+        returnedCalls.length > 0 ||
+        returnedProps.length > 0
+      ) {
         pendingFactorySpecs.push({
           factoryNode: fnSym.node,
           factoryQualifiedName: fnSym.qualifiedName,
           methods: factoryMethods,
           returnedClasses: [...returnedClasses].sort(utf8Compare),
+          returnedCalls,
+          returnedProps,
         });
       }
     }
@@ -2053,6 +2392,7 @@ export function extractFileSymbolsFromTree(
   const factories: ExtractedFactoryInfo[] = [];
   const factoryBindings: ExtractedFactoryBinding[] = [];
   const functionParams: ExtractedFunctionParams[] = [];
+  const classFields: ExtractedClassFieldBinding[] = [];
 
   if (isJsTs) {
     const findEnclosing = (n: Node): string => {
@@ -2085,12 +2425,23 @@ export function extractFileSymbolsFromTree(
           start_col: m.start_col,
         });
       }
-      if (methods.length > 0 || spec.returnedClasses.length > 0) {
+      if (
+        methods.length > 0 ||
+        spec.returnedClasses.length > 0 ||
+        spec.returnedCalls.length > 0 ||
+        spec.returnedProps.length > 0
+      ) {
         factories.push({
           factory_symbol_id: factorySymId,
           methods: methods.sort((a, b) => utf8Compare(a.method_name, b.method_name)),
           ...(spec.returnedClasses.length > 0
             ? { returned_classes: spec.returnedClasses }
+            : {}),
+          ...(spec.returnedCalls.length > 0
+            ? { returned_calls: spec.returnedCalls }
+            : {}),
+          ...(spec.returnedProps.length > 0
+            ? { returned_props: spec.returnedProps }
             : {}),
         });
       }
@@ -2099,7 +2450,72 @@ export function extractFileSymbolsFromTree(
       utf8Compare(a.factory_symbol_id, b.factory_symbol_id),
     );
 
-    // Parameter names per function/method symbol (for `over_approx` argument passing)
+    const emitDestructuredParamAliases = (
+      fnNode: Node,
+      enclosingSymId: string,
+    ): void => {
+      const paramsNode =
+        fnNode.childForFieldName("parameters") ?? fnNode.childForFieldName("parameter");
+      if (!paramsNode) return;
+      let pIdx = 0;
+      for (const param of paramsNode.namedChildren) {
+        if (!param) continue;
+        let objPat: Node | null = null;
+        if (param.type === "object_pattern") {
+          objPat = param;
+        } else if (
+          param.type === "required_parameter" ||
+          param.type === "optional_parameter"
+        ) {
+          const pat = param.childForFieldName("pattern");
+          if (pat?.type === "object_pattern") objPat = pat;
+        } else if (param.type === "assignment_pattern") {
+          const left = param.childForFieldName("left");
+          if (left?.type === "object_pattern") objPat = left;
+        }
+        if (objPat) {
+          const synParam = `__param_${pIdx}`;
+          for (const pat of objPat.namedChildren) {
+            if (!pat) continue;
+            if (pat.type === "shorthand_property_identifier_pattern") {
+              factoryBindings.push({
+                kind: "var_alias",
+                enclosing_symbol_id: enclosingSymId,
+                var_name: pat.text,
+                source_var: synParam,
+                source_prop_path: [pat.text],
+                start_line: pat.startPosition.row + 1,
+                start_col: pat.startPosition.column,
+              });
+            } else if (pat.type === "pair_pattern") {
+              const propName = extractObjectPropertyKeyName(pat.childForFieldName("key"));
+              const valN = pat.childForFieldName("value");
+              const localName =
+                valN?.type === "identifier"
+                  ? valN.text
+                  : valN?.type === "assignment_pattern" &&
+                      valN.childForFieldName("left")?.type === "identifier"
+                    ? valN.childForFieldName("left")!.text
+                    : null;
+              if (propName && localName) {
+                factoryBindings.push({
+                  kind: "var_alias",
+                  enclosing_symbol_id: enclosingSymId,
+                  var_name: localName,
+                  source_var: synParam,
+                  source_prop_path: [propName],
+                  start_line: pat.startPosition.row + 1,
+                  start_col: pat.startPosition.column,
+                });
+              }
+            }
+          }
+        }
+        pIdx++;
+      }
+    };
+
+    // Parameter names per function/method symbol & class constructor fields
     for (const sym of orderedPending) {
       if (sym.kind !== "function" && sym.kind !== "method") continue;
       const symId = nodeIdToSymbolId.get(sym.node.id);
@@ -2115,10 +2531,130 @@ export function extractFileSymbolsFromTree(
       if (params.some((p) => p.length > 0)) {
         functionParams.push({ symbol_id: symId, params });
       }
+      emitDestructuredParamAliases(fnNode, symId);
+    }
+
+    // Class constructor parameter & `this.<field>` bindings
+    for (const clsNode of tree.rootNode.descendantsOfType([
+      "class_declaration",
+      "abstract_class_declaration",
+      "class",
+    ])) {
+      if (!clsNode) continue;
+      const classSymId = nodeIdToSymbolId.get(clsNode.id);
+      if (!classSymId) continue;
+      const seenFieldBindKeys = new Set<string>();
+      const pushClassField = (binding: ExtractedClassFieldBinding): void => {
+        const key = `${binding.field_name}\0${binding.param_index ?? ""}\0${(binding.param_prop_path ?? []).join(".")}\0${JSON.stringify(binding.direct_refs ?? [])}`;
+        if (seenFieldBindKeys.has(key)) return;
+        seenFieldBindKeys.add(key);
+        classFields.push(binding);
+      };
+
+      const body = clsNode.childForFieldName("body");
+      if (!body) continue;
+      for (const member of body.namedChildren) {
+        if (!member) continue;
+        if (
+          member.type === "public_field_definition" ||
+          member.type === "field_definition"
+        ) {
+          const fname = member.childForFieldName("name")?.text;
+          const fval = member.childForFieldName("value");
+          if (fname && fval) {
+            const refs = collectTargetRefsFromExpr(fval, language, normalizedSource);
+            if (refs.length > 0) {
+              pushClassField({
+                class_symbol_id: classSymId,
+                field_name: fname,
+                direct_refs: refs,
+              });
+            }
+          }
+        } else if (
+          member.type === "method_definition" &&
+          member.childForFieldName("name")?.text === "constructor"
+        ) {
+          const ctorParams = extractJsTsParamNames(member);
+          if (ctorParams.some((p) => p.length > 0)) {
+            functionParams.push({ symbol_id: classSymId, params: ctorParams });
+          }
+          const paramsNode = member.childForFieldName("parameters");
+          if (paramsNode) {
+            let pIdx = 0;
+            for (const p of paramsNode.namedChildren) {
+              if (!p) continue;
+              if (p.type === "required_parameter" || p.type === "optional_parameter") {
+                const hasAccessMod = p.children.some(
+                  (c) =>
+                    c &&
+                    (c.type === "accessibility_modifier" ||
+                      c.type === "readonly" ||
+                      c.text === "readonly" ||
+                      c.text === "private" ||
+                      c.text === "public" ||
+                      c.text === "protected"),
+                );
+                const pat = p.childForFieldName("pattern");
+                if (hasAccessMod && pat?.type === "identifier") {
+                  pushClassField({
+                    class_symbol_id: classSymId,
+                    field_name: pat.text,
+                    param_index: pIdx,
+                  });
+                }
+              }
+              pIdx++;
+            }
+          }
+          const ctorBody = member.childForFieldName("body");
+          if (ctorBody) {
+            for (const assign of ctorBody.descendantsOfType("assignment_expression")) {
+              if (!assign) continue;
+              const left = assign.childForFieldName("left");
+              const right = assign.childForFieldName("right");
+              if (
+                left?.type === "member_expression" &&
+                left.childForFieldName("object")?.text === "this" &&
+                right
+              ) {
+                const fieldName = left.childForFieldName("property")?.text;
+                if (!fieldName) continue;
+                const refs = collectTargetRefsFromExpr(right, language, normalizedSource);
+                const directRefs: ExtractedTargetRef[] = [];
+                for (const r of refs) {
+                  if (r.kind === "var_ref" && r.var_name) {
+                    const pIdx = ctorParams.indexOf(r.var_name);
+                    if (pIdx >= 0) {
+                      pushClassField({
+                        class_symbol_id: classSymId,
+                        field_name: fieldName,
+                        param_index: pIdx,
+                        ...(r.prop_path && r.prop_path.length > 0
+                          ? { param_prop_path: r.prop_path }
+                          : {}),
+                      });
+                      continue;
+                    }
+                  }
+                  directRefs.push(r);
+                }
+                if (directRefs.length > 0) {
+                  pushClassField({
+                    class_symbol_id: classSymId,
+                    field_name: fieldName,
+                    direct_refs: directRefs,
+                  });
+                }
+              }
+            }
+          }
+        }
+      }
     }
     functionParams.sort((a, b) => utf8Compare(a.symbol_id, b.symbol_id));
 
-    // Helper to record var/destructured bindings from RHS candidate calls
+    // Helper to record var/destructured/alias/obj bindings from RHS candidate expressions
     const recordLhsFromRhs = (
       lhsNode: Node,
       rhsNode: Node,
@@ -2126,8 +2662,33 @@ export function extractFileSymbolsFromTree(
       stmtLine: number,
       stmtCol: number,
     ): void => {
+      if (lhsNode.type === "array_pattern") {
+        const elems = extractPromiseAllElements(rhsNode);
+        if (elems) {
+          let patIdx = 0;
+          for (const child of lhsNode.children) {
+            if (!child) continue;
+            if (child.type === ",") {
+              patIdx++;
+              continue;
+            }
+            if (child.type === "identifier" && patIdx < elems.length) {
+              recordLhsFromRhs(
+                child,
+                elems[patIdx]!,
+                enclosingId,
+                child.startPosition.row + 1,
+                child.startPosition.column,
+              );
+            }
+          }
+        }
+        return;
+      }
+
       const cands = collectCandidateCallsFromRhs(rhsNode);
-      if (cands.length === 0) return;
+      const rhsRefs = collectTargetRefsFromExpr(rhsNode, language, normalizedSource);
+      const unwrappedRhs = unwrapJsTsExpr(rhsNode);
 
       for (const cand of cands) {
         const calleeNode = cand.isNew
@@ -2196,6 +2757,78 @@ export function extractFileSymbolsFromTree(
           }
         }
       }
+
+      if (lhsNode.type === "identifier") {
+        for (const ref of rhsRefs) {
+          if (ref.kind === "var_ref" && ref.var_name) {
+            const props = ref.prop_path ?? [];
+            if (ref.var_name === lhsNode.text && props.length === 0) continue;
+            factoryBindings.push({
+              kind: "var_alias",
+              enclosing_symbol_id: enclosingId,
+              var_name: lhsNode.text,
+              source_var: ref.var_name,
+              ...(props.length > 0 ? { source_prop_path: props } : {}),
+              start_line: stmtLine,
+              start_col: stmtCol,
+            });
+          }
+        }
+        if (unwrappedRhs?.type === "object") {
+          const spec = extractObjectLiteralSpec(unwrappedRhs, language, normalizedSource);
+          if (spec.props.length > 0 || spec.spreads.length > 0) {
+            factoryBindings.push({
+              kind: "obj_var",
+              enclosing_symbol_id: enclosingId,
+              var_name: lhsNode.text,
+              ...(spec.props.length > 0 ? { obj_props: spec.props } : {}),
+              ...(spec.spreads.length > 0 ? { obj_spreads: spec.spreads } : {}),
+              start_line: stmtLine,
+              start_col: stmtCol,
+            });
+          }
+        }
+      } else if (lhsNode.type === "object_pattern") {
+        for (const ref of rhsRefs) {
+          if (ref.kind !== "var_ref" || !ref.var_name) continue;
+          const basePath = ref.prop_path ?? [];
+          for (const pat of lhsNode.namedChildren) {
+            if (!pat) continue;
+            if (pat.type === "shorthand_property_identifier_pattern") {
+              factoryBindings.push({
+                kind: "var_alias",
+                enclosing_symbol_id: enclosingId,
+                var_name: pat.text,
+                source_var: ref.var_name,
+                source_prop_path: [...basePath, pat.text],
+                start_line: pat.startPosition.row + 1,
+                start_col: pat.startPosition.column,
+              });
+            } else if (pat.type === "pair_pattern") {
+              const propName = extractObjectPropertyKeyName(pat.childForFieldName("key"));
+              const valN = pat.childForFieldName("value");
+              const localName =
+                valN?.type === "identifier"
+                  ? valN.text
+                  : valN?.type === "assignment_pattern" &&
+                      valN.childForFieldName("left")?.type === "identifier"
+                    ? valN.childForFieldName("left")!.text
+                    : null;
+              if (propName && localName) {
+                factoryBindings.push({
+                  kind: "var_alias",
+                  enclosing_symbol_id: enclosingId,
+                  var_name: localName,
+                  source_var: ref.var_name,
+                  source_prop_path: [...basePath, propName],
+                  start_line: pat.startPosition.row + 1,
+                  start_col: pat.startPosition.column,
+                });
+              }
+            }
+          }
+        }
+      }
     };
 
     for (const vd of tree.rootNode.descendantsOfType("variable_declarator")) {
@@ -2226,21 +2859,29 @@ export function extractFileSymbolsFromTree(
       );
     }
 
-    // Chained calls `F().m()` / `(await F()).m()` and argument passes `run(F())` / `run(a)`
-    for (const call of tree.rootNode.descendantsOfType("call_expression")) {
+    // Chained calls `F().m()` / `(await F()).m()` and argument passes `run(F())` / `run(a)` / `new Foo({ ... })`
+    for (const call of tree.rootNode.descendantsOfType([
+      "call_expression",
+      "new_expression",
+    ])) {
       if (!call || specialCallIds.has(call.id)) continue;
-      const fn = call.childForFieldName("function");
+      const isNewExpr = call.type === "new_expression";
+      const fn = isNewExpr
+        ? call.childForFieldName("constructor")
+        : call.childForFieldName("function");
       if (!fn || fn.type === "import") continue;
       const enclosingId = findEnclosing(call);
 
-      if (fn.type === "member_expression") {
-        const obj = unwrapJsTsExpr(fn.childForFieldName("object"));
+      if (!isNewExpr && fn.type === "member_expression") {
+        const rawObj = unwrapJsTsExpr(fn.childForFieldName("object"));
+        const obj = rawObj ? unwrapPromiseExpr(rawObj) : null;
         const prop = fn.childForFieldName("property");
         if (obj && (obj.type === "call_expression" || obj.type === "new_expression") && prop) {
+          const baseObj = obj;
           const innerFn =
-            obj.type === "new_expression"
-              ? obj.childForFieldName("constructor")
-              : obj.childForFieldName("function");
+            baseObj.type === "new_expression"
+              ? baseObj.childForFieldName("constructor")
+              : baseObj.childForFieldName("function");
           if (innerFn && innerFn.type !== "import") {
             const parts = extractCalleeParts(innerFn, language, normalizedSource);
             if (parts.callee) {
@@ -2251,7 +2892,7 @@ export function extractFileSymbolsFromTree(
                 factory_callee: parts.callee,
                 factory_receiver: parts.receiver,
                 factory_property: parts.property,
-                ...(obj.type === "new_expression" ? { factory_is_new: true } : {}),
+                ...(baseObj.type === "new_expression" ? { factory_is_new: true } : {}),
                 call_expression: `${parts.callee}().${prop.text}`,
                 start_line: call.startPosition.row + 1,
                 start_col: call.startPosition.column,
@@ -2267,13 +2908,15 @@ export function extractFileSymbolsFromTree(
         if (targetParts.callee) {
           const argList = argsNode.namedChildren.filter((c): c is Node => c !== null);
           for (let argIdx = 0; argIdx < argList.length; argIdx++) {
-            const arg = unwrapJsTsExpr(argList[argIdx]!);
+            const rawArg = unwrapJsTsExpr(argList[argIdx]!);
+            const arg = rawArg ? unwrapPromiseExpr(rawArg) : null;
             if (!arg) continue;
             if (arg.type === "call_expression" || arg.type === "new_expression") {
+              const baseArg = arg;
               const innerFn =
-                arg.type === "new_expression"
-                  ? arg.childForFieldName("constructor")
-                  : arg.childForFieldName("function");
+                baseArg.type === "new_expression"
+                  ? baseArg.childForFieldName("constructor")
+                  : baseArg.childForFieldName("function");
               if (innerFn && innerFn.type !== "import") {
                 const fParts = extractCalleeParts(innerFn, language, normalizedSource);
                 if (fParts.callee) {
@@ -2283,11 +2926,12 @@ export function extractFileSymbolsFromTree(
                     target_callee: targetParts.callee,
                     target_receiver: targetParts.receiver,
                     target_property: targetParts.property,
+                    ...(isNewExpr ? { target_is_new: true } : {}),
                     arg_index: argIdx,
                     factory_callee: fParts.callee,
                     factory_receiver: fParts.receiver,
                     factory_property: fParts.property,
-                    ...(arg.type === "new_expression" ? { factory_is_new: true } : {}),
+                    ...(baseArg.type === "new_expression" ? { factory_is_new: true } : {}),
                     start_line: call.startPosition.row + 1,
                     start_col: call.startPosition.column,
                   });
@@ -2300,11 +2944,46 @@ export function extractFileSymbolsFromTree(
                 target_callee: targetParts.callee,
                 target_receiver: targetParts.receiver,
                 target_property: targetParts.property,
+                ...(isNewExpr ? { target_is_new: true } : {}),
                 arg_index: argIdx,
                 arg_var_name: arg.text,
                 start_line: call.startPosition.row + 1,
                 start_col: call.startPosition.column,
               });
+            } else if (arg.type === "member_expression") {
+              const mp = extractMemberPath(arg);
+              if (mp) {
+                factoryBindings.push({
+                  kind: "arg_pass",
+                  enclosing_symbol_id: enclosingId,
+                  target_callee: targetParts.callee,
+                  target_receiver: targetParts.receiver,
+                  target_property: targetParts.property,
+                  ...(isNewExpr ? { target_is_new: true } : {}),
+                  arg_index: argIdx,
+                  arg_var_name: mp.var_name,
+                  ...(mp.prop_path.length > 0 ? { arg_prop_path: mp.prop_path } : {}),
+                  start_line: call.startPosition.row + 1,
+                  start_col: call.startPosition.column,
+                });
+              }
+            } else if (arg.type === "object") {
+              const spec = extractObjectLiteralSpec(arg, language, normalizedSource);
+              if (spec.props.length > 0 || spec.spreads.length > 0) {
+                factoryBindings.push({
+                  kind: "arg_pass",
+                  enclosing_symbol_id: enclosingId,
+                  target_callee: targetParts.callee,
+                  target_receiver: targetParts.receiver,
+                  target_property: targetParts.property,
+                  ...(isNewExpr ? { target_is_new: true } : {}),
+                  arg_index: argIdx,
+                  ...(spec.props.length > 0 ? { obj_props: spec.props } : {}),
+                  ...(spec.spreads.length > 0 ? { obj_spreads: spec.spreads } : {}),
+                  start_line: call.startPosition.row + 1,
+                  start_col: call.startPosition.column,
+                });
+              }
             }
           }
         }
@@ -2361,6 +3040,7 @@ export function extractFileSymbolsFromTree(
     ...(factories.length > 0 ? { factories } : {}),
     ...(factoryBindings.length > 0 ? { factory_bindings: factoryBindings } : {}),
     ...(functionParams.length > 0 ? { function_params: functionParams } : {}),
+    ...(classFields.length > 0 ? { class_fields: classFields } : {}),
   };
 }
 

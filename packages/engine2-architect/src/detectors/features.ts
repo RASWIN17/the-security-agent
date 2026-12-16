@@ -254,11 +254,11 @@ function matchesCandidateModulePath(dstPath: string, candidateNoExt: string): bo
   );
 }
 
-function isDynamicImportResolved(
+function classifyDynamicImportResolution(
   edge: Engine1StructuralMap["opaque_edges"][number],
   edgesBySrc: ReadonlyMap<string, readonly string[]>,
   unresolvedKeys: ReadonlySet<string>,
-): boolean {
+): "explicit" | "external" | false {
   const spec = edge.specifier ? stripControlChars(edge.specifier).trim() : "";
   if (!spec) {
     // Non-literal specifier (e.g. import(varName)) stays severity:"warn"
@@ -271,7 +271,7 @@ function isDynamicImportResolved(
   }
 
   if (edge.resolved_target && stripControlChars(edge.resolved_target).trim().length > 0) {
-    return true;
+    return "explicit";
   }
 
   const isLocalSpecifier =
@@ -283,7 +283,7 @@ function isDynamicImportResolved(
 
   if (!isLocalSpecifier) {
     // Static-string bare package / builtin import resolved as external by Engine 1
-    return true;
+    return "external";
   }
 
   const dsts = edgesBySrc.get(normSrc) ?? [];
@@ -306,7 +306,7 @@ function isDynamicImportResolved(
 
   for (const cand of candidates) {
     for (const dst of dsts) {
-      if (matchesCandidateModulePath(dst, cand)) return true;
+      if (matchesCandidateModulePath(dst, cand)) return "explicit";
     }
   }
   return false;
@@ -381,14 +381,16 @@ export function collectEngine1BlindSpotWarningsAndSummary(
     const kind = stripControlChars(edge.kind) || "dynamic_import";
     const expr = stripControlChars(edge.raw_expression) || "unknown";
     const linePart = edge.start_line !== undefined ? ` (line ${edge.start_line})` : "";
-    const resolved = isDynamicImportResolved(edge, edgesBySrc, unresolvedKeys);
-    if (resolved) {
+    const resolvedKind = classifyDynamicImportResolution(edge, edgesBySrc, unresolvedKeys);
+    if (resolvedKind) {
+      const msg =
+        resolvedKind === "external"
+          ? `External lazy import (${kind}) \`${expr}\`${linePart}; no internal repository target expected.`
+          : `Dynamic edge (${kind}) \`${expr}\`${linePart} resolved statically.`;
       warnings.push({
         code: "OPAQUE_DYNAMIC_EDGE",
         source: src,
-        message: stripControlChars(
-          `Dynamic edge (${kind}) \`${expr}\`${linePart} resolved statically.`,
-        ),
+        message: stripControlChars(msg),
         severity: "info",
         reason: "lazy_import_resolved",
       });

@@ -112,9 +112,8 @@ const AI_SDK_REGEX =
   /(?:openai|anthropic|gemini|google[-_]?gen|langchain|langgraph|mcp|modelcontextprotocol|crewai|autogen|groq|cohere|mistral|deepseek|openrouter|\bai\b)/i;
 const AI_ENV_REGEX =
   /^(?:OPENAI|ANTHROPIC|GEMINI|GOOGLE_GENERATIVE_AI|GOOGLE_AI|GROQ|OPENROUTER|DEEPSEEK|MISTRAL|COHERE)_[A-Z0-9_]+$/i;
-const AI_ROUTE_SEGMENTS = new Set([
+const AI_STRONG_ROUTE_SEGMENTS = new Set([
   "ai",
-  "agent",
   "chat",
   "llm",
   "mcp",
@@ -125,6 +124,42 @@ const AI_ROUTE_SEGMENTS = new Set([
   "copilot",
   "rag",
   "embed",
+  "inference",
+  "infer",
+]);
+const AGENT_CRUD_LEAF_SEGMENTS = new Set([
+  "history",
+  "activity",
+  "recent-activity",
+  "audit",
+  "log",
+  "logs",
+  "feedback",
+  "location",
+  "settings",
+  "config",
+  "preferences",
+  "profile",
+  "connection",
+  "email-connection",
+  "status",
+  "health",
+  "metrics",
+  "keys",
+  "key",
+]);
+
+const JWT_PKG_REGEX =
+  /^(?:jsonwebtoken|jose|pyjwt|python-jose|authlib|firebase\/php-jwt|tymon\/jwt-auth|lcobucci\/jwt|github\.com\/golang-jwt\/jwt|io\.jsonwebtoken:|system\.identitymodel\.tokens\.jwt|jwt)$/i;
+const JWT_GUARD_OR_PATH_REGEX = /(?:jwt|jose|oidc|bearer[_-]?jwt)/i;
+const CREDENTIAL_OAUTH_MFA_PATH_REGEX =
+  /(?:^|\/)(?:oauth|oidc|saml|sso|mfa|totp|2fa|webauthn|passkey|password|change-password|reset-password|forgot-password|login|signin|sign-in|signup|sign-up|register|callback)(?:\/|$)/i;
+const CREDENTIAL_OAUTH_MFA_GUARD_REGEX =
+  /(?:oauth|oidc|saml|sso|mfa|totp|2fa|webauthn|passkey|password)/i;
+const F104_PASSIVE_SESSION_SDK_METHODS = new Set([
+  "getUser",
+  "getSession",
+  "refreshSession",
 ]);
 
 const MULTITENANCY_TERMS = new Set([
@@ -155,6 +190,22 @@ const PII_TERMS = new Set([
   "home_address",
 ]);
 const CRYPTO_ENV_REGEX = /KEY|SECRET|KMS|ENCRYPT/i;
+const PUBLIC_CLIENT_ENV_PREFIX_REGEX =
+  /^(?:NEXT_PUBLIC|VITE|REACT_APP|NUXT_PUBLIC|EXPO_PUBLIC|PUBLIC)_/i;
+const PUBLIC_KEY_SUFFIX_REGEX = /_(?:ANON|PUBLIC|PUBLISHABLE)_KEY$/i;
+const NON_CRYPTO_API_KEY_ENV_REGEX = /_API_KEY$/i;
+const NON_PASSWORD_HASH_COLUMN_REGEX =
+  /(?:^|_)(?:key|token|secret|api_key)_(?:hash|digest)$/i;
+const PII_CONTACT_COLUMN_REGEX =
+  /^(?:phone(?:_e164|_number)?|mobile(?:_number)?|email(?:_address)?)$/i;
+
+function isCryptoEnvVar(name: string): boolean {
+  if (!CRYPTO_ENV_REGEX.test(name)) return false;
+  if (PUBLIC_CLIENT_ENV_PREFIX_REGEX.test(name)) return false;
+  if (PUBLIC_KEY_SUFFIX_REGEX.test(name)) return false;
+  if (NON_CRYPTO_API_KEY_ENV_REGEX.test(name)) return false;
+  return true;
+}
 
 const REALTIME_ROUTE_SEGMENTS = new Set(["stream", "events", "ws", "socket"]);
 
@@ -498,6 +549,7 @@ function bindTargetsForRequirement(
         r.auth_class === "graphql_endpoint",
     )
     .map((r) => r.route_id);
+  const allEnvNames = features.runtime_env_vars.map((e) => e.name);
   const authOrProtectedRouteIds = routes
     .filter(
       (r) =>
@@ -507,6 +559,62 @@ function bindTargetsForRequirement(
         r.auth_class === "api_key_bearer",
     )
     .map((r) => r.route_id);
+  const sessionAndAuthRouteIds = routes
+    .filter(
+      (r) =>
+        r.auth_class === "public_auth_endpoint" ||
+        r.auth_class === "session_termination" ||
+        r.auth_class === "session_protected_required",
+    )
+    .map((r) => r.route_id);
+  const hasJwtInfra =
+    map.lockfile_dependencies.some((d) => JWT_PKG_REGEX.test(d.name)) ||
+    allEnvNames.some((n) => /(?:^|_)JWT(?:_|$)/i.test(n));
+  const jwtRouteIds = routes
+    .filter((r) => {
+      if (
+        r.auth_class === "public_auth_endpoint" ||
+        r.auth_class === "session_termination" ||
+        r.auth_class === "session_protected_required"
+      ) {
+        return true;
+      }
+      if (r.auth_class === "api_key_bearer") {
+        const ep = entryPointById.get(r.route_id);
+        const hasRouteJwtSignal =
+          JWT_GUARD_OR_PATH_REGEX.test(r.normalized_path) ||
+          JWT_GUARD_OR_PATH_REGEX.test(r.raw_path) ||
+          (ep?.guards ?? []).some((g) => JWT_GUARD_OR_PATH_REGEX.test(g));
+        return hasRouteJwtSignal || (sessionAndAuthRouteIds.length === 0 && hasJwtInfra);
+      }
+      return false;
+    })
+    .map((r) => r.route_id);
+  const matchedCredentialOauthMfaIds = routes
+    .filter((r) => {
+      if (r.auth_class === "session_termination") return false;
+      const ep = entryPointById.get(r.route_id);
+      if (r.auth_class === "public_auth_endpoint") return true;
+      if (
+        (ep?.auth_sdk_calls ?? []).some(
+          (c) => !F104_PASSIVE_SESSION_SDK_METHODS.has(c.method),
+        )
+      ) {
+        return true;
+      }
+      if (
+        CREDENTIAL_OAUTH_MFA_PATH_REGEX.test(r.normalized_path) ||
+        CREDENTIAL_OAUTH_MFA_PATH_REGEX.test(r.raw_path)
+      ) {
+        return true;
+      }
+      return (ep?.guards ?? []).some((g) => CREDENTIAL_OAUTH_MFA_GUARD_REGEX.test(g));
+    })
+    .map((r) => r.route_id);
+  const f1CredentialOauthMfaRouteIds =
+    matchedCredentialOauthMfaIds.length > 0
+      ? matchedCredentialOauthMfaIds
+      : sessionAndAuthRouteIds;
   // Browser-CSRF applies strictly to cookie/session endpoints (including session termination), excluding bearer-only & safe HTTP methods
   const csrfRouteIds = routes
     .filter(
@@ -545,7 +653,6 @@ function bindTargetsForRequirement(
     .map((r) => r.route_id);
 
   const allTablesBound = bindTablesList(features.tables);
-  const allEnvNames = features.runtime_env_vars.map((e) => e.name);
 
   // Precompute server outbound SDK calls
   const serverSdkCalls = map.external_sdk_calls.filter(
@@ -618,8 +725,16 @@ function bindTargetsForRequirement(
         features.tables.filter(isAuthSecurityTable),
       );
       const authEnvs = allEnvNames.filter((n) => AUTH_ENV_REGEX.test(n));
+      const f1RouteIds =
+        req.id === "F1-03"
+          ? sessionAndAuthRouteIds
+          : req.id === "F1-02"
+            ? jwtRouteIds
+            : req.id === "F1-04"
+              ? f1CredentialOauthMfaRouteIds
+              : authOrProtectedRouteIds;
       return finalizeTargets({
-        route_ids: authOrProtectedRouteIds,
+        route_ids: f1RouteIds,
         ...authTables,
         env_vars: authEnvs,
         sdk_calls: [],
@@ -704,11 +819,50 @@ function bindTargetsForRequirement(
           AI_SDK_REGEX.test(c.sdk_package) ||
           AI_SDK_REGEX.test(c.call_expression),
       );
+      const aiFiles = new Set(
+        aiCalls.map((c) => normalizeRepoFilePath(stripControlChars(c.file_path))),
+      );
+      const aiSymbols = new Set(
+        aiCalls
+          .map((c) => stripControlChars(c.enclosing_symbol_id ?? ""))
+          .filter(Boolean),
+      );
       const aiEnvs = allEnvNames.filter((n) => AI_ENV_REGEX.test(n));
       const aiRoutes = routes
-        .filter((r) =>
-          routePathHasAnySegment(r.normalized_path, AI_ROUTE_SEGMENTS, true),
-        )
+        .filter((r) => {
+          const ep = entryPointById.get(r.route_id);
+          if (ep) {
+            const hitsTracedAi =
+              ep.traced_symbols.some((s) => aiSymbols.has(stripControlChars(s))) ||
+              [
+                normalizeRepoFilePath(stripControlChars(ep.file_path)),
+                ...ep.traced_symbols.map((s) => {
+                  const sep = s.indexOf("::");
+                  return sep >= 0 ? normalizeRepoFilePath(stripControlChars(s.slice(0, sep))) : "";
+                }),
+              ].some((fp) => fp.length > 0 && aiFiles.has(fp));
+            if (hitsTracedAi) return true;
+          }
+          if (routePathHasAnySegment(r.normalized_path, AI_STRONG_ROUTE_SEGMENTS, true)) {
+            return true;
+          }
+          if (!routePathHasAnySegment(r.normalized_path, new Set(["agent"]), true)) {
+            return false;
+          }
+          if ((ep?.os_command_calls?.length ?? 0) > 0) return true;
+          const segs = r.normalized_path
+            .split("/")
+            .filter((s) => s.length > 0 && !(s.startsWith("{") && s.endsWith("}")));
+          const leaf = (segs[segs.length - 1] ?? "").toLowerCase();
+          if (AGENT_CRUD_LEAF_SEGMENTS.has(leaf)) return false;
+          if (
+            r.method.trim().toUpperCase() === "GET" &&
+            (leaf === "agent" || leaf === "agents" || leaf === "run" || leaf === "runs")
+          ) {
+            return false;
+          }
+          return true;
+        })
         .map((r) => r.route_id);
       return finalizeTargets({
         route_ids: aiRoutes,
@@ -790,19 +944,24 @@ function bindTargetsForRequirement(
       });
 
     case "F12_CRYPTO_PII": {
+      const includePiiContactCols = req.id !== "F12-01";
       const piiOrEncryptedTables = bindTablesList(
         features.tables.filter(
           (t) =>
             identifierHasAnyTerm(t.name, PII_TERMS) ||
             t.columns.some(
-              (c) => identifierHasAnyTerm(c, PII_TERMS) || isEncryptedColumnName(c),
+              (c) =>
+                identifierHasAnyTerm(c, PII_TERMS) ||
+                isEncryptedColumnName(c) ||
+                NON_PASSWORD_HASH_COLUMN_REGEX.test(c) ||
+                (includePiiContactCols && PII_CONTACT_COLUMN_REGEX.test(c)),
             ) ||
             (t.column_records ?? []).some(
               (cr) => cr.sensitive_hint === "pii" || cr.sensitive_hint === "encryption_key",
             ),
         ),
       );
-      const cryptoEnvs = allEnvNames.filter((n) => CRYPTO_ENV_REGEX.test(n));
+      const cryptoEnvs = allEnvNames.filter(isCryptoEnvVar);
       return finalizeTargets({
         route_ids: [],
         ...piiOrEncryptedTables,

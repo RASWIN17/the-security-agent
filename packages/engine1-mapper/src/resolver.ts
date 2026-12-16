@@ -12,8 +12,10 @@ import type { Engine1Config, ExcludedEntry } from "./config.js";
 import {
   extractFileSymbols,
   type ExtractedCallSite,
+  type ExtractedFactoryBinding,
   type ExtractedFactoryInfo,
   type ExtractedImport,
+  type ExtractedTargetRef,
   type FileParseResult,
 } from "./extractors/symbols.js";
 import {
@@ -831,12 +833,83 @@ function resolveGoPackageExport(
   return null;
 }
 
+const TEST_OR_FIXTURE_FILE_RE =
+  /(?:^|\/)(?:tests?|__tests__|__mocks__|fixtures)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/i;
+
+function getScopeChain(enclosingSymId: string): string[] {
+  const chain = [enclosingSymId];
+  const sep = enclosingSymId.indexOf("::");
+  if (sep < 0) return chain;
+  const filePart = enclosingSymId.slice(0, sep);
+  let qual = enclosingSymId.slice(sep + 2);
+  while (qual.includes("#") || qual.includes(".")) {
+    const idx = Math.max(qual.lastIndexOf("#"), qual.lastIndexOf("."));
+    qual = qual.slice(0, idx);
+    if (qual.length > 0) {
+      chain.push(`${filePart}::${qual}`);
+    }
+  }
+  const modScope = `${filePart}::<module>`;
+  if (!chain.includes(modScope)) {
+    chain.push(modScope);
+  }
+  return chain;
+}
+
+function mergeTargetSet(dst: Set<string>, src: Iterable<string>): boolean {
+  let changed = false;
+  for (const v of src) {
+    if (!dst.has(v)) {
+      dst.add(v);
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function getOrCreateNestedSet(
+  outer: Map<string, Map<string, Set<string>>>,
+  k1: string,
+  k2: string,
+): Set<string> {
+  let inner = outer.get(k1);
+  if (!inner) {
+    inner = new Map();
+    outer.set(k1, inner);
+  }
+  let s = inner.get(k2);
+  if (!s) {
+    s = new Set();
+    inner.set(k2, s);
+  }
+  return s;
+}
+
+function getOrCreatePropMap(
+  outer: Map<string, Map<string, Map<string, Set<string>>>>,
+  k1: string,
+  k2: string,
+): Map<string, Set<string>> {
+  let mid = outer.get(k1);
+  if (!mid) {
+    mid = new Map();
+    outer.set(k1, mid);
+  }
+  let propMap = mid.get(k2);
+  if (!propMap) {
+    propMap = new Map();
+    mid.set(k2, propMap);
+  }
+  return propMap;
+}
+
 function buildCallGraph(
   parsedFiles: readonly FileParseResult[],
   parsedMap: Map<string, FileParseResult>,
   importAliases: readonly ImportAliasRow[],
   barrelResolver: BarrelExportResolver,
   resolver: WorkspaceResolver,
+  nonRuntimeOrTestFiles?: ReadonlySet<string>,
 ): CallEdge[] {
   const aliasByFile = new Map<string, Map<string, ImportAliasRow>>();
   const wildcardAliasesByFile = new Map<string, ImportAliasRow[]>();
@@ -935,21 +1008,53 @@ function buildCallGraph(
     edges.push(edge);
   }
 
+  function resolveLocalBareInScope(
+    pf: FileParseResult,
+    callee: string,
+    callerSymbolId?: string,
+  ): ResolvedExportTarget | null {
+    const localQual = symbolsByQualifiedPerFile.get(pf.path)!;
+    if (callerSymbolId) {
+      for (const sc of getScopeChain(callerSymbolId)) {
+        if (sc === `${pf.path}::<module>`) break;
+        const sep = sc.indexOf("::");
+        if (sep < 0) continue;
+        const qual = sc.slice(sep + 2);
+        const nestedSymId =
+          localQual.get(`${qual}.${callee}`) ??
+          localQual.get(`${qual}#${callee}`);
+        if (nestedSymId) {
+          return {
+            symbol_id: nestedSymId,
+            file_path: pf.path,
+            local_name: `${qual}.${callee}`,
+          };
+        }
+      }
+    }
+    const localTop = topLevelSymbolsPerFile.get(pf.path)!;
+    const localSymId = localTop.get(callee);
+    if (localSymId) {
+      return { symbol_id: localSymId, file_path: pf.path, local_name: callee };
+    }
+    return null;
+  }
+
   function resolveSymbolRefInFile(
     pf: FileParseResult,
     callee: string,
     receiver: string | null,
     property: string | null,
+    callerSymbolId?: string,
   ): ResolvedExportTarget | null {
-    const localTop = topLevelSymbolsPerFile.get(pf.path)!;
     const localQual = symbolsByQualifiedPerFile.get(pf.path)!;
     const fileAliases = aliasByFile.get(pf.path);
     const wildcardAliases = wildcardAliasesByFile.get(pf.path);
 
     if (receiver === null) {
-      const localSymId = localTop.get(callee);
-      if (localSymId) {
-        return { symbol_id: localSymId, file_path: pf.path, local_name: callee };
+      const localHit = resolveLocalBareInScope(pf, callee, callerSymbolId);
+      if (localHit) {
+        return localHit;
       }
       if (fileAliases) {
         const alias = fileAliases.get(callee);
@@ -1045,6 +1150,67 @@ function buildCallGraph(
     return out;
   }
 
+  // Propagate returned classes, returned properties, and delegated factory targets through wrapper calls
+  const factoryReturnedClasses = new Map<string, Set<string>>();
+  const forwardedFactoryIds = new Map<string, Set<string>>();
+  for (const [facId, { pf, info }] of factoriesById.entries()) {
+    const clsIds = resolveReturnedClassIds(pf, info.returned_classes);
+    if (clsIds.length > 0) {
+      factoryReturnedClasses.set(facId, new Set(clsIds));
+    }
+  }
+  for (let round = 0; round < 6; round++) {
+    let changed = false;
+    for (const [facId, { pf, info }] of factoriesById.entries()) {
+      for (const rc of info.returned_calls ?? []) {
+        const ref = resolveSymbolRefInFile(
+          pf,
+          rc.callee,
+          rc.receiver,
+          rc.property,
+          facId,
+        );
+        if (!ref || ref.symbol_id === facId) continue;
+        const dstClasses = factoryReturnedClasses.get(ref.symbol_id);
+        if (dstClasses && dstClasses.size > 0) {
+          let s = factoryReturnedClasses.get(facId);
+          if (!s) {
+            s = new Set();
+            factoryReturnedClasses.set(facId, s);
+          }
+          if (mergeTargetSet(s, dstClasses)) changed = true;
+        }
+        if (factoriesById.has(ref.symbol_id)) {
+          let fwd = forwardedFactoryIds.get(facId);
+          if (!fwd) {
+            fwd = new Set();
+            forwardedFactoryIds.set(facId, fwd);
+          }
+          if (!fwd.has(ref.symbol_id)) {
+            fwd.add(ref.symbol_id);
+            changed = true;
+          }
+          const subFwd = forwardedFactoryIds.get(ref.symbol_id);
+          if (subFwd && mergeTargetSet(fwd, subFwd)) {
+            changed = true;
+          }
+        }
+      }
+    }
+    if (!changed) break;
+  }
+
+  function expandTargetSymIds(targetSymId: string): string[] {
+    const out = [targetSymId];
+    const extra = forwardedFactoryIds.get(targetSymId);
+    if (extra) {
+      for (const id of extra) {
+        if (id !== targetSymId) out.push(id);
+      }
+    }
+    return out;
+  }
+
   function resolveMethodsOnTarget(
     targetSymId: string,
     methodName: string,
@@ -1052,29 +1218,31 @@ function buildCallGraph(
     const out: Array<{ symbol_id: string; file_path: string }> = [];
     const seen = new Set<string>();
 
-    const facEntry = factoriesById.get(targetSymId);
-    if (facEntry) {
-      for (const m of facEntry.info.methods) {
-        if (m.method_name === methodName && !seen.has(m.symbol_id)) {
-          seen.add(m.symbol_id);
-          out.push({ symbol_id: m.symbol_id, file_path: facEntry.pf.path });
+    for (const tid of expandTargetSymIds(targetSymId)) {
+      const facEntry = factoriesById.get(tid);
+      if (facEntry) {
+        for (const m of facEntry.info.methods) {
+          if (m.method_name === methodName && !seen.has(m.symbol_id)) {
+            seen.add(m.symbol_id);
+            out.push({ symbol_id: m.symbol_id, file_path: facEntry.pf.path });
+          }
+        }
+        for (const clsId of factoryReturnedClasses.get(tid) ?? []) {
+          const cm = classMethodsByClassId.get(clsId)?.get(methodName);
+          if (cm && !seen.has(cm.symbol_id)) {
+            seen.add(cm.symbol_id);
+            out.push({ symbol_id: cm.symbol_id, file_path: cm.file_path });
+          }
         }
       }
-      for (const clsId of resolveReturnedClassIds(facEntry.pf, facEntry.info.returned_classes)) {
-        const cm = classMethodsByClassId.get(clsId)?.get(methodName);
+
+      const clsMap = classMethodsByClassId.get(tid);
+      if (clsMap) {
+        const cm = clsMap.get(methodName);
         if (cm && !seen.has(cm.symbol_id)) {
           seen.add(cm.symbol_id);
           out.push({ symbol_id: cm.symbol_id, file_path: cm.file_path });
         }
-      }
-    }
-
-    const clsMap = classMethodsByClassId.get(targetSymId);
-    if (clsMap) {
-      const cm = clsMap.get(methodName);
-      if (cm && !seen.has(cm.symbol_id)) {
-        seen.add(cm.symbol_id);
-        out.push({ symbol_id: cm.symbol_id, file_path: cm.file_path });
       }
     }
     return out;
@@ -1086,16 +1254,28 @@ function buildCallGraph(
     const out: Array<{ symbol_id: string; file_path: string }> = [];
     const seen = new Set<string>();
 
-    const facEntry = factoriesById.get(targetSymId);
-    if (facEntry) {
-      for (const m of facEntry.info.methods) {
-        if (!seen.has(m.symbol_id)) {
-          seen.add(m.symbol_id);
-          out.push({ symbol_id: m.symbol_id, file_path: facEntry.pf.path });
+    for (const tid of expandTargetSymIds(targetSymId)) {
+      const facEntry = factoriesById.get(tid);
+      if (facEntry) {
+        for (const m of facEntry.info.methods) {
+          if (!seen.has(m.symbol_id)) {
+            seen.add(m.symbol_id);
+            out.push({ symbol_id: m.symbol_id, file_path: facEntry.pf.path });
+          }
+        }
+        for (const clsId of factoryReturnedClasses.get(tid) ?? []) {
+          for (const cm of classMethodsByClassId.get(clsId)?.values() ?? []) {
+            if (!seen.has(cm.symbol_id)) {
+              seen.add(cm.symbol_id);
+              out.push({ symbol_id: cm.symbol_id, file_path: cm.file_path });
+            }
+          }
         }
       }
-      for (const clsId of resolveReturnedClassIds(facEntry.pf, facEntry.info.returned_classes)) {
-        for (const cm of classMethodsByClassId.get(clsId)?.values() ?? []) {
+
+      const clsMap = classMethodsByClassId.get(tid);
+      if (clsMap) {
+        for (const cm of clsMap.values()) {
           if (!seen.has(cm.symbol_id)) {
             seen.add(cm.symbol_id);
             out.push({ symbol_id: cm.symbol_id, file_path: cm.file_path });
@@ -1103,59 +1283,337 @@ function buildCallGraph(
         }
       }
     }
-
-    const clsMap = classMethodsByClassId.get(targetSymId);
-    if (clsMap) {
-      for (const cm of clsMap.values()) {
-        if (!seen.has(cm.symbol_id)) {
-          seen.add(cm.symbol_id);
-          out.push({ symbol_id: cm.symbol_id, file_path: cm.file_path });
-        }
-      }
-    }
     return out;
   }
 
-  // E1-03: Link shorthand / local-identifier factory methods `Factory#m -> localFn`
-  for (const { pf, info } of factoriesById.values()) {
-    const localQual = symbolsByQualifiedPerFile.get(pf.path)!;
-    for (const m of info.methods) {
-      if (!m.target_local_name) continue;
-      let target: ResolvedExportTarget | null = null;
-      if (m.target_parent_qual) {
-        const nestedId = localQual.get(`${m.target_parent_qual}.${m.target_local_name}`);
-        if (nestedId) {
-          target = {
-            symbol_id: nestedId,
-            file_path: pf.path,
-            local_name: `${m.target_parent_qual}.${m.target_local_name}`,
-          };
-        }
-      }
-      if (!target) {
-        target = resolveSymbolRefInFile(pf, m.target_local_name, null, null);
-      }
-      if (target && target.symbol_id !== m.symbol_id) {
-        addEdge({
-          caller_symbol_id: m.symbol_id,
-          callee_symbol_id: target.symbol_id,
-          src_path: pf.path,
-          dst_path: target.file_path,
-          call_expression: m.target_local_name,
-          start_line: m.start_line,
-          start_col: m.start_col,
-          resolution: "exact",
-        });
-      }
-    }
-  }
+  const isRuntimeParseFile = (filePath: string): boolean =>
+    nonRuntimeOrTestFiles
+      ? !nonRuntimeOrTestFiles.has(filePath)
+      : !TEST_OR_FIXTURE_FILE_RE.test(filePath);
 
-  // E1-03: Build scoped variable -> factory/class maps & destructured factory method maps
+  // E1-03 / Points-To: Build scoped variable, object-property, parameter-property,
+  // and runtime class-field target maps
   const varTargetsByScope = new Map<string, Map<string, Set<string>>>();
+  const varPropTargetsByScope = new Map<
+    string,
+    Map<string, Map<string, Set<string>>>
+  >();
+  const paramPropTargetsByScope = new Map<
+    string,
+    Map<string, Map<string, Set<string>>>
+  >();
+  const positionalClassParamTargets = new Map<
+    string,
+    Map<number, Set<string>>
+  >();
+  const classFieldTargets = new Map<string, Map<string, Set<string>>>();
   const destructuredByScope = new Map<
     string,
     Map<string, Array<{ targetSymId: string; propName: string }>>
   >();
+
+  // Helper lookups along lexical scope chain (+ imported module-level singletons / objects)
+  const resolveImportedModuleVars = (
+    srcFile: string,
+    varName: string,
+  ): Array<{ filePath: string; localName: string }> => {
+    const alias = aliasByFile.get(srcFile)?.get(varName);
+    if (!alias || alias.imported_name === "*") return [];
+
+    const out: Array<{ filePath: string; localName: string }> = [];
+    const seen = new Set<string>();
+    const visit = (filePath: string, exportName: string, depth: number): void => {
+      if (depth > 4) return;
+      const key = `${filePath}\0${exportName}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+
+      const pfDst = parsedMap.get(filePath);
+      if (!pfDst) return;
+
+      let matchedLocal = false;
+      for (const exp of pfDst.exports) {
+        if (exp.exported_name !== exportName) continue;
+        if (exp.source && exp.kind === "reexport_named") {
+          const targetFile = resolver.resolveImport(filePath, pfDst.language, {
+            specifier: exp.source,
+            is_dynamic: false,
+            kind: "reexport_named",
+            imported_name: exp.local_name ?? exportName,
+            local_name: exportName,
+            is_type_only: false,
+            start_line: exp.start_line,
+            start_col: exp.start_col,
+          });
+          if (targetFile.status === "resolved") {
+            visit(targetFile.aliasTarget, exp.local_name ?? exportName, depth + 1);
+          }
+          matchedLocal = true;
+        } else if (!exp.source && exp.local_name) {
+          out.push({ filePath, localName: exp.local_name });
+          matchedLocal = true;
+        }
+      }
+
+      if (!matchedLocal) {
+        out.push({ filePath, localName: exportName });
+        for (const exp of pfDst.exports) {
+          if (exp.kind !== "export_all" || !exp.source) continue;
+          const targetFile = resolver.resolveImport(filePath, pfDst.language, {
+            specifier: exp.source,
+            is_dynamic: false,
+            kind: "export_all",
+            imported_name: "*",
+            local_name: null,
+            is_type_only: false,
+            start_line: exp.start_line,
+            start_col: exp.start_col,
+          });
+          if (targetFile.status === "resolved") {
+            visit(targetFile.aliasTarget, exportName, depth + 1);
+          }
+        }
+      }
+    };
+
+    visit(alias.dst_path, alias.imported_name, 0);
+    return out;
+  };
+
+  const lookupScopedVarTargets = (enclosingSymId: string, varName: string): string[] => {
+    const out = new Set<string>();
+    for (const sc of getScopeChain(enclosingSymId)) {
+      const hits = varTargetsByScope.get(sc)?.get(varName);
+      if (hits && hits.size > 0) {
+        for (const h of hits) out.add(h);
+        break;
+      }
+    }
+    if (out.size === 0) {
+      const sep = enclosingSymId.indexOf("::");
+      const srcFile = sep >= 0 ? enclosingSymId.slice(0, sep) : enclosingSymId;
+      for (const imp of resolveImportedModuleVars(srcFile, varName)) {
+        const hits = varTargetsByScope.get(`${imp.filePath}::<module>`)?.get(imp.localName);
+        if (hits && hits.size > 0) {
+          for (const h of hits) out.add(h);
+        }
+      }
+    }
+    return [...out];
+  };
+
+  const lookupScopedDestructured = (
+    enclosingSymId: string,
+    localName: string,
+  ): Array<{ targetSymId: string; propName: string }> => {
+    for (const sc of getScopeChain(enclosingSymId)) {
+      const hits = destructuredByScope.get(sc)?.get(localName);
+      if (hits && hits.length > 0) return hits;
+    }
+    return [];
+  };
+
+  const resolveEnclosingClassSymId = (
+    pf: FileParseResult,
+    enclosingSymId: string,
+  ): string | null => {
+    const localQual = symbolsByQualifiedPerFile.get(pf.path);
+    if (!localQual) return null;
+    for (const sc of getScopeChain(enclosingSymId)) {
+      const sep = sc.indexOf("::");
+      if (sep < 0) continue;
+      const qual = sc.slice(sep + 2);
+      const candId = localQual.get(qual) ?? localQual.get(qual.split(".")[0] ?? "");
+      if (candId && classMethodsByClassId.has(candId)) {
+        return candId;
+      }
+    }
+    return null;
+  };
+
+  const lookupScopedObjPropMap = (
+    pf: FileParseResult,
+    enclosingSymId: string,
+    varName: string,
+  ): Map<string, Set<string>> | null => {
+    for (const sc of getScopeChain(enclosingSymId)) {
+      const vp = varPropTargetsByScope.get(sc)?.get(varName);
+      if (vp && vp.size > 0) return vp;
+      const pp = paramPropTargetsByScope.get(sc)?.get(varName);
+      if (pp && pp.size > 0) return pp;
+    }
+    const sep = enclosingSymId.indexOf("::");
+    const srcFile = sep >= 0 ? enclosingSymId.slice(0, sep) : enclosingSymId;
+    for (const imp of resolveImportedModuleVars(srcFile, varName)) {
+      const vp = varPropTargetsByScope.get(`${imp.filePath}::<module>`)?.get(imp.localName);
+      if (vp && vp.size > 0) return vp;
+    }
+    // Check if destructured / factory var itself points to a factory returning props (`returned_props`)
+    const vt = lookupScopedVarTargets(enclosingSymId, varName);
+    if (vt.length > 0) {
+      const merged = new Map<string, Set<string>>();
+      for (const tid of vt) {
+        for (const subId of expandTargetSymIds(tid)) {
+          const rProps = resolvedFactoryPropsById.get(subId);
+          if (!rProps) continue;
+          for (const [pn, targets] of rProps.entries()) {
+            let s = merged.get(pn);
+            if (!s) {
+              s = new Set();
+              merged.set(pn, s);
+            }
+            mergeTargetSet(s, targets);
+          }
+        }
+      }
+      if (merged.size > 0) return merged;
+    }
+    void pf;
+    return null;
+  };
+
+  const lookupScopedMemberPath = (
+    pf: FileParseResult,
+    enclosingSymId: string,
+    rootVar: string,
+    propPath: readonly string[],
+  ): { targets: Set<string>; subProps: Map<string, Set<string>> } => {
+    const targets = new Set<string>();
+    const subProps = new Map<string, Set<string>>();
+    if (propPath.length === 0) {
+      mergeTargetSet(targets, lookupScopedVarTargets(enclosingSymId, rootVar));
+      const directMap = lookupScopedObjPropMap(pf, enclosingSymId, rootVar);
+      if (directMap) {
+        for (const [k, v] of directMap.entries()) {
+          let s = subProps.get(k);
+          if (!s) {
+            s = new Set();
+            subProps.set(k, s);
+          }
+          mergeTargetSet(s, v);
+        }
+      }
+      return { targets, subProps };
+    }
+    if (rootVar === "this" && propPath.length === 1) {
+      const clsId = resolveEnclosingClassSymId(pf, enclosingSymId);
+      if (clsId) {
+        const cf = classFieldTargets.get(clsId)?.get(propPath[0]!);
+        if (cf) mergeTargetSet(targets, cf);
+      }
+      return { targets, subProps };
+    }
+    const joined = propPath.join(".");
+    const propMap = lookupScopedObjPropMap(pf, enclosingSymId, rootVar);
+    if (propMap) {
+      const exact = propMap.get(joined);
+      if (exact) mergeTargetSet(targets, exact);
+      const prefix = `${joined}.`;
+      for (const [k, v] of propMap.entries()) {
+        if (k.startsWith(prefix)) {
+          const tail = k.slice(prefix.length);
+          let s = subProps.get(tail);
+          if (!s) {
+            s = new Set();
+            subProps.set(tail, s);
+          }
+          mergeTargetSet(s, v);
+        }
+      }
+    }
+    return { targets, subProps };
+  };
+
+  // Pre-resolve direct `returned_props` on factories (propagating through returned_calls too)
+  const resolvedFactoryPropsById = new Map<string, Map<string, Set<string>>>();
+  const resolveTargetRef = (
+    pf: FileParseResult,
+    enclosingSymId: string,
+    ref: ExtractedTargetRef,
+  ): { targets: Set<string>; subProps: Map<string, Set<string>> } => {
+    const targets = new Set<string>();
+    const subProps = new Map<string, Set<string>>();
+    if (ref.kind === "call" && ref.callee) {
+      const resolved = resolveSymbolRefInFile(
+        pf,
+        ref.callee,
+        ref.receiver ?? null,
+        ref.property ?? null,
+        enclosingSymId,
+      );
+      if (
+        resolved &&
+        (factoriesById.has(resolved.symbol_id) ||
+          classMethodsByClassId.has(resolved.symbol_id))
+      ) {
+        targets.add(resolved.symbol_id);
+        for (const subId of expandTargetSymIds(resolved.symbol_id)) {
+          const rProps = resolvedFactoryPropsById.get(subId);
+          if (rProps) {
+            for (const [k, v] of rProps.entries()) {
+              let s = subProps.get(k);
+              if (!s) {
+                s = new Set();
+                subProps.set(k, s);
+              }
+              mergeTargetSet(s, v);
+            }
+          }
+        }
+      }
+    } else if (ref.kind === "var_ref" && ref.var_name) {
+      const res = lookupScopedMemberPath(
+        pf,
+        enclosingSymId,
+        ref.var_name,
+        ref.prop_path ?? [],
+      );
+      mergeTargetSet(targets, res.targets);
+      for (const [k, v] of res.subProps.entries()) {
+        let s = subProps.get(k);
+        if (!s) {
+          s = new Set();
+          subProps.set(k, s);
+        }
+        mergeTargetSet(s, v);
+      }
+    }
+    return { targets, subProps };
+  };
+
+  // Pass 0: seed factory returned_props (static direct calls inside factory) + direct bindings
+  for (const [facId, { pf, info }] of factoriesById.entries()) {
+    for (const rp of info.returned_props ?? []) {
+      const propSet = getOrCreateNestedSet(resolvedFactoryPropsById, facId, rp.prop_name);
+      for (const ref of rp.refs) {
+        if (ref.kind === "call" && ref.callee) {
+          const resolved = resolveSymbolRefInFile(
+            pf,
+            ref.callee,
+            ref.receiver ?? null,
+            ref.property ?? null,
+            facId,
+          );
+          if (
+            resolved &&
+            (factoriesById.has(resolved.symbol_id) ||
+              classMethodsByClassId.has(resolved.symbol_id))
+          ) {
+            propSet.add(resolved.symbol_id);
+          }
+        }
+      }
+    }
+  }
+  for (const [facId, extraSet] of forwardedFactoryIds.entries()) {
+    for (const dstId of extraSet) {
+      const dstProps = resolvedFactoryPropsById.get(dstId);
+      if (!dstProps) continue;
+      for (const [pn, targets] of dstProps.entries()) {
+        mergeTargetSet(getOrCreateNestedSet(resolvedFactoryPropsById, facId, pn), targets);
+      }
+    }
+  }
 
   for (const pf of parsedFiles) {
     for (const b of pf.factory_bindings ?? []) {
@@ -1165,23 +1623,18 @@ function buildCallGraph(
           b.factory_callee,
           b.factory_receiver ?? null,
           b.factory_property ?? null,
+          b.enclosing_symbol_id,
         );
         if (
           resolved &&
           (factoriesById.has(resolved.symbol_id) ||
             classMethodsByClassId.has(resolved.symbol_id))
         ) {
-          let scopeMap = varTargetsByScope.get(b.enclosing_symbol_id);
-          if (!scopeMap) {
-            scopeMap = new Map();
-            varTargetsByScope.set(b.enclosing_symbol_id, scopeMap);
-          }
-          let set = scopeMap.get(b.var_name);
-          if (!set) {
-            set = new Set();
-            scopeMap.set(b.var_name, set);
-          }
-          set.add(resolved.symbol_id);
+          getOrCreateNestedSet(
+            varTargetsByScope,
+            b.enclosing_symbol_id,
+            b.var_name,
+          ).add(resolved.symbol_id);
         }
       } else if (
         b.kind === "destructured" &&
@@ -1194,6 +1647,7 @@ function buildCallGraph(
           b.factory_callee,
           b.factory_receiver ?? null,
           b.factory_property ?? null,
+          b.enclosing_symbol_id,
         );
         if (
           resolved &&
@@ -1222,6 +1676,7 @@ function buildCallGraph(
           b.factory_callee,
           b.factory_receiver ?? null,
           b.factory_property ?? null,
+          b.enclosing_symbol_id,
         );
         if (resolved) {
           for (const hit of resolveMethodsOnTarget(resolved.symbol_id, b.method_name)) {
@@ -1241,52 +1696,259 @@ function buildCallGraph(
     }
   }
 
-  function getScopeChain(enclosingSymId: string): string[] {
-    const chain = [enclosingSymId];
-    const sep = enclosingSymId.indexOf("::");
-    if (sep < 0) return chain;
-    const filePart = enclosingSymId.slice(0, sep);
-    let qual = enclosingSymId.slice(sep + 2);
-    while (qual.includes("#") || qual.includes(".")) {
-      const idx = Math.max(qual.lastIndexOf("#"), qual.lastIndexOf("."));
-      qual = qual.slice(0, idx);
-      if (qual.length > 0) {
-        chain.push(`${filePart}::${qual}`);
-      }
-    }
-    const modScope = `${filePart}::<module>`;
-    if (!chain.includes(modScope)) {
-      chain.push(modScope);
-    }
-    return chain;
-  }
-
-  function lookupScopedVarTargets(enclosingSymId: string, varName: string): string[] {
-    const out = new Set<string>();
-    for (const sc of getScopeChain(enclosingSymId)) {
-      const hits = varTargetsByScope.get(sc)?.get(varName);
-      if (hits && hits.size > 0) {
-        for (const h of hits) out.add(h);
-        break; // nearest lexical scope wins
-      }
-    }
-    return [...out];
-  }
-
-  function lookupScopedDestructured(
+  // Bounded fixpoint propagation for `var_alias`, `obj_var`, object-bag `arg_pass`, and runtime `class_fields`
+  const applyObjSpecToPropMap = (
+    pf: FileParseResult,
     enclosingSymId: string,
-    localName: string,
-  ): Array<{ targetSymId: string; propName: string }> {
-    for (const sc of getScopeChain(enclosingSymId)) {
-      const hits = destructuredByScope.get(sc)?.get(localName);
-      if (hits && hits.length > 0) return hits;
+    targetPropMap: Map<string, Set<string>>,
+    binding: Pick<ExtractedFactoryBinding, "obj_props" | "obj_spreads">,
+  ): boolean => {
+    let changed = false;
+    for (const sp of binding.obj_spreads ?? []) {
+      const spRes = lookupScopedMemberPath(
+        pf,
+        enclosingSymId,
+        sp.var_name,
+        sp.prop_path ?? [],
+      );
+      for (const [k, v] of spRes.subProps.entries()) {
+        let s = targetPropMap.get(k);
+        if (!s) {
+          s = new Set();
+          targetPropMap.set(k, s);
+        }
+        if (mergeTargetSet(s, v)) changed = true;
+      }
     }
-    return [];
+    for (const propSpec of binding.obj_props ?? []) {
+      for (const ref of propSpec.refs) {
+        const res = resolveTargetRef(pf, enclosingSymId, ref);
+        if (res.targets.size > 0) {
+          let s = targetPropMap.get(propSpec.prop_name);
+          if (!s) {
+            s = new Set();
+            targetPropMap.set(propSpec.prop_name, s);
+          }
+          if (mergeTargetSet(s, res.targets)) changed = true;
+        }
+        for (const [subK, subV] of res.subProps.entries()) {
+          const fullKey = `${propSpec.prop_name}.${subK}`;
+          let s = targetPropMap.get(fullKey);
+          if (!s) {
+            s = new Set();
+            targetPropMap.set(fullKey, s);
+          }
+          if (mergeTargetSet(s, subV)) changed = true;
+        }
+      }
+    }
+    return changed;
+  };
+
+  for (let round = 0; round < 6; round++) {
+    let changed = false;
+
+    for (const pf of parsedFiles) {
+      const runtimeCaller = isRuntimeParseFile(pf.path);
+
+      // Class field defaults (`direct_refs` and constructor assignments from params)
+      for (const cf of pf.class_fields ?? []) {
+        if (cf.direct_refs && cf.direct_refs.length > 0) {
+          for (const ref of cf.direct_refs) {
+            const res = resolveTargetRef(pf, cf.class_symbol_id, ref);
+            if (
+              res.targets.size > 0 &&
+              mergeTargetSet(
+                getOrCreateNestedSet(classFieldTargets, cf.class_symbol_id, cf.field_name),
+                res.targets,
+              )
+            ) {
+              changed = true;
+            }
+          }
+        }
+        if (cf.param_index !== undefined) {
+          const clsParams = functionParamsById.get(cf.class_symbol_id);
+          const paramName = clsParams?.[cf.param_index];
+          if (cf.param_prop_path && cf.param_prop_path.length > 0 && paramName) {
+            const pMap = paramPropTargetsByScope.get(cf.class_symbol_id)?.get(paramName);
+            const pTargets = pMap?.get(cf.param_prop_path.join("."));
+            if (
+              pTargets &&
+              pTargets.size > 0 &&
+              mergeTargetSet(
+                getOrCreateNestedSet(classFieldTargets, cf.class_symbol_id, cf.field_name),
+                pTargets,
+              )
+            ) {
+              changed = true;
+            }
+          } else if (!cf.param_prop_path || cf.param_prop_path.length === 0) {
+            const posSet = positionalClassParamTargets
+              .get(cf.class_symbol_id)
+              ?.get(cf.param_index);
+            if (
+              posSet &&
+              posSet.size > 0 &&
+              mergeTargetSet(
+                getOrCreateNestedSet(classFieldTargets, cf.class_symbol_id, cf.field_name),
+                posSet,
+              )
+            ) {
+              changed = true;
+            }
+          }
+        }
+      }
+
+      for (const b of pf.factory_bindings ?? []) {
+        if (b.kind === "var_alias" && b.var_name && b.source_var) {
+          const srcRes = lookupScopedMemberPath(
+            pf,
+            b.enclosing_symbol_id,
+            b.source_var,
+            b.source_prop_path ?? [],
+          );
+          if (
+            srcRes.targets.size > 0 &&
+            mergeTargetSet(
+              getOrCreateNestedSet(varTargetsByScope, b.enclosing_symbol_id, b.var_name),
+              srcRes.targets,
+            )
+          ) {
+            changed = true;
+          }
+          if (srcRes.subProps.size > 0) {
+            const vpMap = getOrCreatePropMap(
+              varPropTargetsByScope,
+              b.enclosing_symbol_id,
+              b.var_name,
+            );
+            for (const [k, v] of srcRes.subProps.entries()) {
+              let s = vpMap.get(k);
+              if (!s) {
+                s = new Set();
+                vpMap.set(k, s);
+              }
+              if (mergeTargetSet(s, v)) changed = true;
+            }
+          }
+        } else if (b.kind === "obj_var" && b.var_name) {
+          const vpMap = getOrCreatePropMap(
+            varPropTargetsByScope,
+            b.enclosing_symbol_id,
+            b.var_name,
+          );
+          if (applyObjSpecToPropMap(pf, b.enclosing_symbol_id, vpMap, b)) {
+            changed = true;
+          }
+        } else if (
+          b.kind === "arg_pass" &&
+          b.target_callee &&
+          b.arg_index !== undefined &&
+          (b.obj_props || b.obj_spreads || b.arg_prop_path || b.target_is_new || (b.arg_var_name && lookupScopedObjPropMap(pf, b.enclosing_symbol_id, b.arg_var_name)))
+        ) {
+          const calleeFn = resolveSymbolRefInFile(
+            pf,
+            b.target_callee,
+            b.target_receiver ?? null,
+            b.target_property ?? null,
+            b.enclosing_symbol_id,
+          );
+          if (!calleeFn) continue;
+          const isClassTarget = classMethodsByClassId.has(calleeFn.symbol_id);
+          if ((b.target_is_new || isClassTarget) && !runtimeCaller) {
+            // Respect E1-04 rule: test/non-runtime class instantiations must NOT bind runtime class fields
+            continue;
+          }
+          if (b.target_is_new && isClassTarget) {
+            if (b.factory_callee) {
+              const fRes = resolveSymbolRefInFile(
+                pf,
+                b.factory_callee,
+                b.factory_receiver ?? null,
+                b.factory_property ?? null,
+                b.enclosing_symbol_id,
+              );
+              if (
+                fRes &&
+                (factoriesById.has(fRes.symbol_id) ||
+                  classMethodsByClassId.has(fRes.symbol_id))
+              ) {
+                let pm = positionalClassParamTargets.get(calleeFn.symbol_id);
+                if (!pm) {
+                  pm = new Map();
+                  positionalClassParamTargets.set(calleeFn.symbol_id, pm);
+                }
+                let ps = pm.get(b.arg_index);
+                if (!ps) {
+                  ps = new Set();
+                  pm.set(b.arg_index, ps);
+                }
+                if (!ps.has(fRes.symbol_id)) {
+                  ps.add(fRes.symbol_id);
+                  changed = true;
+                }
+              }
+            } else if (b.arg_var_name) {
+              const res = lookupScopedMemberPath(
+                pf,
+                b.enclosing_symbol_id,
+                b.arg_var_name,
+                b.arg_prop_path ?? [],
+              );
+              if (res.targets.size > 0) {
+                let pm = positionalClassParamTargets.get(calleeFn.symbol_id);
+                if (!pm) {
+                  pm = new Map();
+                  positionalClassParamTargets.set(calleeFn.symbol_id, pm);
+                }
+                let ps = pm.get(b.arg_index);
+                if (!ps) {
+                  ps = new Set();
+                  pm.set(b.arg_index, ps);
+                }
+                if (mergeTargetSet(ps, res.targets)) changed = true;
+              }
+            }
+          }
+
+          const params = functionParamsById.get(calleeFn.symbol_id);
+          const paramName = params?.[b.arg_index];
+          if (!paramName) continue;
+          const ppMap = getOrCreatePropMap(
+            paramPropTargetsByScope,
+            calleeFn.symbol_id,
+            paramName,
+          );
+          if (b.obj_props || b.obj_spreads) {
+            if (applyObjSpecToPropMap(pf, b.enclosing_symbol_id, ppMap, b)) {
+              changed = true;
+            }
+          } else if (b.arg_var_name) {
+            const res = lookupScopedMemberPath(
+              pf,
+              b.enclosing_symbol_id,
+              b.arg_var_name,
+              b.arg_prop_path ?? [],
+            );
+            for (const [k, v] of res.subProps.entries()) {
+              let s = ppMap.get(k);
+              if (!s) {
+                s = new Set();
+                ppMap.set(k, s);
+              }
+              if (mergeTargetSet(s, v)) changed = true;
+            }
+          }
+        }
+      }
+    }
+
+    if (!changed) break;
   }
 
   for (const pf of parsedFiles) {
-    const localTop = topLevelSymbolsPerFile.get(pf.path)!;
-    const localQual = symbolsByQualifiedPerFile.get(pf.path)!;
     const fileAliases = aliasByFile.get(pf.path);
     const wildcardAliases = wildcardAliasesByFile.get(pf.path);
 
@@ -1295,15 +1957,9 @@ function buildCallGraph(
       let target: ResolvedExportTarget | null = null;
 
       if (cs.receiver === null) {
-        // Bare call: `fn()` or `new Foo()`
-        const localSymId = localTop.get(cs.callee);
-        if (localSymId) {
-          target = {
-            symbol_id: localSymId,
-            file_path: pf.path,
-            local_name: cs.callee,
-          };
-        } else if (fileAliases) {
+        // Bare call: `fn()` or `new Foo()` — check lexical enclosing scopes before module top-level
+        target = resolveLocalBareInScope(pf, cs.callee, callerSymbolId);
+        if (!target && fileAliases) {
           const alias = fileAliases.get(cs.callee);
           if (alias) {
             if (pf.language === "go") {
@@ -1346,7 +2002,8 @@ function buildCallGraph(
           }
         }
       } else if (cs.property !== null) {
-        // Member call: `receiver.property(...)`
+        // Member call: `receiver.property(...)` or `a.b.property(...)` or `this.field.property(...)`
+        const localQual = symbolsByQualifiedPerFile.get(pf.path)!;
         // 1. `this.method()` / `self.method()` inside a class method
         if (
           (cs.receiver === "this" || cs.receiver === "self") &&
@@ -1504,22 +2161,85 @@ function buildCallGraph(
             });
           }
         }
-      } else if (cs.property !== null) {
-        // E1-03: Member call on variable bound to a factory / class-factory result (`a.m()`)
-        for (const targetSymId of lookupScopedVarTargets(callerSymbolId, cs.receiver)) {
-          for (const hit of resolveMethodsOnTarget(targetSymId, cs.property)) {
-            addEdge({
-              caller_symbol_id: callerSymbolId,
-              callee_symbol_id: hit.symbol_id,
-              src_path: pf.path,
-              dst_path: hit.file_path,
-              call_expression: cs.callee,
-              start_line: cs.start_line,
-              start_col: cs.start_col,
-              resolution: "exact",
-            });
+      } else if (cs.property !== null && cs.receiver) {
+        // E1-03 / Points-To: Member call on `this.<field>.m()`, `opts.<prop>.m()`, or scoped var `a.m()`
+        let resolvedMember = false;
+        if (cs.receiver.includes(".")) {
+          const parts = cs.receiver.split(".");
+          const rootVar = parts[0]!;
+          const propPath = parts.slice(1);
+          const hitSet = lookupScopedMemberPath(
+            pf,
+            callerSymbolId,
+            rootVar,
+            propPath,
+          ).targets;
+          for (const targetSymId of hitSet) {
+            for (const hit of resolveMethodsOnTarget(targetSymId, cs.property)) {
+              resolvedMember = true;
+              addEdge({
+                caller_symbol_id: callerSymbolId,
+                callee_symbol_id: hit.symbol_id,
+                src_path: pf.path,
+                dst_path: hit.file_path,
+                call_expression: cs.callee,
+                start_line: cs.start_line,
+                start_col: cs.start_col,
+                resolution: "exact",
+              });
+            }
           }
         }
+        if (!resolvedMember) {
+          for (const targetSymId of lookupScopedVarTargets(callerSymbolId, cs.receiver)) {
+            for (const hit of resolveMethodsOnTarget(targetSymId, cs.property)) {
+              addEdge({
+                caller_symbol_id: callerSymbolId,
+                callee_symbol_id: hit.symbol_id,
+                src_path: pf.path,
+                dst_path: hit.file_path,
+                call_expression: cs.callee,
+                start_line: cs.start_line,
+                start_col: cs.start_col,
+                resolution: "exact",
+              });
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Link shorthand / local-identifier factory methods `Factory#m -> localFn`
+  for (const { pf, info } of factoriesById.values()) {
+    const localQual = symbolsByQualifiedPerFile.get(pf.path)!;
+    for (const m of info.methods) {
+      if (!m.target_local_name) continue;
+      let target: ResolvedExportTarget | null = null;
+      if (m.target_parent_qual) {
+        const nestedId = localQual.get(`${m.target_parent_qual}.${m.target_local_name}`);
+        if (nestedId) {
+          target = {
+            symbol_id: nestedId,
+            file_path: pf.path,
+            local_name: `${m.target_parent_qual}.${m.target_local_name}`,
+          };
+        }
+      }
+      if (!target) {
+        target = resolveSymbolRefInFile(pf, m.target_local_name, null, null, m.symbol_id);
+      }
+      if (target && target.symbol_id !== m.symbol_id) {
+        addEdge({
+          caller_symbol_id: m.symbol_id,
+          callee_symbol_id: target.symbol_id,
+          src_path: pf.path,
+          dst_path: target.file_path,
+          call_expression: m.target_local_name,
+          start_line: m.start_line,
+          start_col: m.start_col,
+          resolution: "exact",
+        });
       }
     }
   }
@@ -1527,7 +2247,7 @@ function buildCallGraph(
   // E1-03 step 3: Passed factory argument `run(F())` / `run(a)` where `run(p)` calls `p.m()` -> `resolution: "over_approx"`
   for (const pf of parsedFiles) {
     for (const b of pf.factory_bindings ?? []) {
-      if (b.kind !== "arg_pass" || !b.target_callee || b.arg_index === undefined) continue;
+      if (b.kind !== "arg_pass" || !b.target_callee || b.arg_index === undefined || b.target_is_new) continue;
 
       const passedFactoryIds = new Set<string>();
       if (b.factory_callee) {
@@ -1536,6 +2256,7 @@ function buildCallGraph(
           b.factory_callee,
           b.factory_receiver ?? null,
           b.factory_property ?? null,
+          b.enclosing_symbol_id,
         );
         if (
           fRes &&
@@ -1545,7 +2266,12 @@ function buildCallGraph(
           passedFactoryIds.add(fRes.symbol_id);
         }
       } else if (b.arg_var_name) {
-        for (const tid of lookupScopedVarTargets(b.enclosing_symbol_id, b.arg_var_name)) {
+        for (const tid of lookupScopedMemberPath(
+          pf,
+          b.enclosing_symbol_id,
+          b.arg_var_name,
+          b.arg_prop_path ?? [],
+        ).targets) {
           passedFactoryIds.add(tid);
         }
       }
@@ -1556,6 +2282,7 @@ function buildCallGraph(
         b.target_callee,
         b.target_receiver ?? null,
         b.target_property ?? null,
+        b.enclosing_symbol_id,
       );
       if (!calleeFn) continue;
 
@@ -1841,12 +2568,18 @@ export async function buildWorkspaceGraph(
       resolver,
       importAliases,
     );
+    const nonRuntimeOrTestFiles = new Set<string>(
+      walkResult.files
+        .filter((f) => f.nonRuntime || TEST_OR_FIXTURE_FILE_RE.test(f.path))
+        .map((f) => f.path),
+    );
     const callGraph = buildCallGraph(
       parsedFiles,
       parsedMap,
       importAliases,
       barrelResolver,
       resolver,
+      nonRuntimeOrTestFiles,
     );
 
     const cachedFilesCount = parsedFiles.length - parsedFilesCount;
