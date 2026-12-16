@@ -695,6 +695,7 @@ export class JavaScriptLanguageAdapter implements LanguageAdapter {
     ".jsx",
   ] as const;
   public readonly authoritativeExtractor = false;
+  public readonly supportsVerifiedNoneGuards = true;
 
   public parseFile(
     ast: Tree | null,

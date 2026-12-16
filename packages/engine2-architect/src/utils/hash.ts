@@ -172,3 +172,24 @@ export function sortNonRuntimeEnvVars<
     }))
     .sort((a, b) => byteCompare(a.name, b.name));
 }
+
+export function sortConfigLoaders<
+  T extends {
+    ecosystem: string;
+    loader: string;
+    file_path: string;
+    start_line: number;
+    detection_source: string;
+    binding_target?: string;
+  },
+>(items: readonly T[]): T[] {
+  return [...items].sort(
+    (a, b) =>
+      byteCompare(a.ecosystem, b.ecosystem) ||
+      byteCompare(a.loader, b.loader) ||
+      byteCompare(a.file_path, b.file_path) ||
+      a.start_line - b.start_line ||
+      byteCompare(a.detection_source, b.detection_source) ||
+      byteCompare(a.binding_target ?? "", b.binding_target ?? ""),
+  );
+}

@@ -124,7 +124,7 @@ describe("v3.1 Phase 4: PHP Adapter (Laravel, Composer, Eloquent & Blade)", () =
     const run1 = await compileCodebaseMap(ws, { codeParser: sharedParser });
     const run2 = await compileCodebaseMap(ws, { codeParser: sharedParser });
 
-    expect(run1.map.schema_version).toBe("1.2.0");
+    expect(run1.map.schema_version).toBe("1.4.0");
     expect(run2.map.structural_hash).toBe(run1.map.structural_hash);
 
     // Packages
@@ -303,7 +303,7 @@ describe("v3.1 Phase 4: Ruby Adapter (Rails, Bundler, ActiveRecord & ERB)", () =
     const run1 = await compileCodebaseMap(ws, { codeParser: sharedParser });
     const run2 = await compileCodebaseMap(ws, { codeParser: sharedParser });
 
-    expect(run1.map.schema_version).toBe("1.2.0");
+    expect(run1.map.schema_version).toBe("1.4.0");
     expect(run2.map.structural_hash).toBe(run1.map.structural_hash);
 
     // Packages
@@ -522,7 +522,7 @@ describe("v3.1 Phase 4: Rust Adapter (Axum & Actix-web) & Template Indexing", ()
     const run1 = await compileCodebaseMap(ws, { codeParser: sharedParser });
     const run2 = await compileCodebaseMap(ws, { codeParser: sharedParser });
 
-    expect(run1.map.schema_version).toBe("1.2.0");
+    expect(run1.map.schema_version).toBe("1.4.0");
     expect(run2.map.structural_hash).toBe(run1.map.structural_hash);
 
     // Packages (both axum and actix_web detected)

@@ -91,6 +91,14 @@ export {
   type PackageRecord,
   type Engine2DependencyRecord,
   type AdapterEnvVarOccurrence,
+  type TypeRelationKind,
+  type ExtractedTypeRelation,
+  type ValueAliasKind,
+  type ExtractedValueAlias,
+  type AutoloadConvention,
+  type ExtractedNamespaceDecl,
+  type SymbolAuthFact,
+  type AdapterWorkspaceContext,
   type AdapterFileResult,
   type RepoFileInput,
   type AdapterManifestResult,
@@ -145,6 +153,7 @@ export {
   BarrelExportResolver,
   buildWorkspaceGraph,
   type OpaqueEdge,
+  type CallEdgeConfidence,
   type CallEdge,
   type ResolvedExportTarget,
   type BarrelExportEntry,
@@ -199,11 +208,29 @@ export {
 } from "./extractors/realtime.js";
 
 export {
+  MAX_CALL_DEPTH,
+  MAX_INHERITANCE_DEPTH,
+  MAX_ALIAS_DEPTH,
+  MAX_AMBIGUOUS_TARGETS,
+  WorkspaceSymbolIndex,
+  type SymbolFileContribution,
+  type AmbiguousDispatchSkip,
+  type ResolvedSymbolMatch,
+  type InheritanceResolution,
+  type DependencyAuthRole,
+  type BoundedTraceResult,
+  type WorkspaceSymbolIndexInput,
+} from "./symbols/workspace-symbol-index.js";
+
+export {
   extractRoutesAndGuards,
+  doesNextMiddlewareCoverRoute,
   type HttpBodyMode,
   type FrameworkKind,
   type NextMiddlewareRecord,
   type ReexportOrigin,
+  type RouteGuardStatus,
+  type UnresolvedGuardReason,
   type RouteEntryPoint,
   type RoutesExtractionResult,
 } from "./extractors/routes.js";
@@ -256,6 +283,15 @@ export {
   type LockfileDependency,
   type EnvAndConfigsResult,
 } from "./extractors/env-and-configs.js";
+
+export {
+  extractConfigLoaders,
+  extractConfigLoadersFromAst,
+  type ConfigLoaderDetectionSource,
+  type ConfigLoaderRecord,
+  type ExtractConfigLoadersAstOptions,
+  type ExtractConfigLoadersOptions,
+} from "./extractors/config-loaders.js";
 
 export {
   STRUCTURAL_MAP_SCHEMA_VERSION,

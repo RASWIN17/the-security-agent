@@ -13,7 +13,7 @@ export interface FileScopePackageLike {
 }
 
 const INFRA_BASENAME_REGEX =
-  /^(?:package\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb|requirements[^/]*\.txt|pyproject\.toml|poetry\.lock|uv\.lock|pipfile(?:\.lock)?|go\.mod|go\.sum|pom\.xml|(?:build|settings)\.gradle(?:\.kts)?|composer\.(?:json|lock)|gemfile(?:\.lock)?|packages\.lock\.json|cargo\.(?:toml|lock)|dockerfile(?:\.[^/]+)?|docker-compose[^/]*\.ya?ml|vercel\.json|netlify\.toml|fly\.toml|render\.ya?ml)$/i;
+  /^(?:package\.json|package-lock\.json|pnpm-lock\.yaml|pnpm-workspace\.ya?ml|yarn\.lock|bun\.lockb|lerna\.json|nx\.json|turbo\.json|rush\.json|biome\.jsonc?|requirements[^/]*\.txt|pyproject\.toml|poetry\.lock|uv\.lock|pipfile(?:\.lock)?|go\.mod|go\.sum|pom\.xml|(?:build|settings)\.gradle(?:\.kts)?|composer\.(?:json|lock)|gemfile(?:\.lock)?|packages\.lock\.json|cargo\.(?:toml|lock)|dockerfile(?:\.[^/]+)?|docker-compose[^/]*\.ya?ml|vercel\.json|netlify\.toml|fly\.toml|render\.ya?ml)$/i;
 
 const INFRA_EXT_REGEX = /\.(?:csproj|sln|tf)$/i;
 const INFRA_PATH_REGEX =
@@ -21,7 +21,7 @@ const INFRA_PATH_REGEX =
 
 // AI, IDE, editor & build-cache dotfolders (checked right after infra_config)
 const DOTFOLDER_NON_RUNTIME_REGEX =
-  /(?:^|\/)(?:\.agents|\.agent|\.cursor|\.claude|\.windsurf|\.codex|\.gemini|\.copilot|\.aider(?:-desk)?|\.roo|\.cline|\.kiro|\.antigravity|\.vscode|\.idea|\.devcontainer|\.husky|\.changeset|\.storybook|\.next|\.nuxt|\.svelte-kit|\.turbo|\.cache|\.parcel-cache|\.vite|\.gradle|\.mvn|\.pytest_cache|\.mypy_cache|\.ruff_cache|__pycache__)\//i;
+  /(?:^|\/)(?:\.agents|\.agent|\.ai|\.junie|\.amazonq|\.continue|\.zed|\.sourcegraph|\.replit|\.bolt|\.lovable|\.cursor|\.claude|\.windsurf|\.codex|\.gemini|\.copilot|\.aider(?:-desk)?|\.roo|\.cline|\.kiro|\.antigravity|\.vscode|\.idea|\.devcontainer|\.husky|\.changeset|\.storybook|\.next|\.nuxt|\.svelte-kit|\.turbo|\.cache|\.parcel-cache|\.vite|\.gradle|\.mvn|\.pytest_cache|\.mypy_cache|\.ruff_cache|__pycache__)\//i;
 
 // Repo dot-config & meta files (checked right after infra_config)
 const META_DOTFILE_NON_RUNTIME_REGEX =
@@ -46,7 +46,7 @@ const UNANCHORED_NON_RUNTIME_DIR_REGEX =
   /(?:^|\/)(?:tests?|__tests__|__mocks__|mocks|e2e|cypress|spec|src\/test)\//i;
 
 const ROOT_ANCHORED_NON_RUNTIME_DIR_REGEX =
-  /^(?:(?:apps|packages|services)\/[^/]+\/)?(?:fixtures|benchmarks|baselines|docs|scripts|migrations|db\/migrate|prisma\/migrations|alembic\/versions|examples|samples|demos|storybook|stories|coverage|reports|dist|build|out|target|vendor)\//i;
+  /^(?:(?:apps|packages|services)\/[^/]+\/)?(?:fixtures|benchmarks|baselines|docs|scripts|migrations|db\/migrate|db\/old_migrations|prisma\/migrations|alembic\/versions|examples|samples|demos|storybook|stories|coverage|reports|dist|build|out|target|vendor|(?:ui|frontend|web|client|backend|server)\/scripts)\//i;
 
 const REPO_ROOT_ONLY_NON_RUNTIME_DIR_REGEX = /^(?:audit|scratch)\//i;
 const ROOT_DATA_ARTIFACT_REGEX =

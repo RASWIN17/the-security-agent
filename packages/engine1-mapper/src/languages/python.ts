@@ -7,7 +7,12 @@ import type {
   SqlTable,
 } from "../extractors/data.js";
 import { parseUvLock } from "../extractors/env-and-configs.js";
-import type { HttpBodyMode, RouteEntryPoint } from "../extractors/routes.js";
+import type {
+  HttpBodyMode,
+  RouteEntryPoint,
+  RouteGuardStatus,
+  UnresolvedGuardReason,
+} from "../extractors/routes.js";
 import { buildAstSkeleton } from "../extractors/symbols.js";
 import { normalizeLF, sortUtf8, utf8Compare } from "../utils/determinism.js";
 import {
@@ -16,6 +21,7 @@ import {
   normalizeNonJsRouteParams,
   type AdapterFileResult,
   type AdapterManifestResult,
+  type AdapterWorkspaceContext,
   type AdapterWorkspaceFile,
   type Engine2DependencyRecord,
   type LanguageAdapter,
@@ -23,6 +29,25 @@ import {
   type PackageRecord,
   type RepoFileInput,
 } from "./adapter.js";
+import {
+  collectWorkspacePydanticModels,
+  DJANGO_GUARD_DECORATORS,
+  DJANGO_GUARD_MIXINS,
+  DRF_BASE_VIEW_CLASSES,
+  extractDjangoSettingsInfo,
+  extractInlineDjangoAuthGuards,
+  extractPyDependsRefsFromNode,
+  extractPySymbolAuthFacts,
+  extractPyTypeRelations,
+  extractPyValueAliases,
+  FLASK_GUARD_DECORATORS,
+  inspectPyHandlerSignatureAndBody,
+  PY_EXPLICIT_AUTH_NAME_RE,
+  PY_RESOURCE_PROVIDER_NAME_RE,
+  PyStaticStringIndex,
+  STARLETTE_BENIGN_MIDDLEWARES,
+  stripPyRegexAnchors,
+} from "./python-helpers.js";
 import { extractRawSqlTargets } from "./sql-helpers.js";
 
 const PY_HTTP_METHODS = new Set([
@@ -108,17 +133,32 @@ function unquotePyString(node: Node): string | null {
   return null;
 }
 
-function parsePyprojectDirectDeps(content: string): Set<string> {
-  const names = new Set<string>();
+function parsePyprojectDirectDeps(
+  content: string,
+): Array<{ name: string; version: string }> {
+  const specs = new Map<string, string>();
   const lines = normalizeLF(content).split("\n");
   let section = "";
   let inDepsArray = false;
 
-  const extractDepNameFromSpec = (spec: string): string | null => {
-    const cleaned = spec.trim();
-    if (!cleaned) return null;
+  const recordSpec = (rawSpec: string): void => {
+    const cleaned = rawSpec.trim();
+    if (!cleaned) return;
+    const pinned = /^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*==\s*([^\s;,]+)/.exec(
+      cleaned,
+    );
+    if (pinned && pinned[1] && pinned[2]) {
+      const name = normalizePypiName(pinned[1]);
+      if (name && name !== "python") specs.set(name, pinned[2]);
+      return;
+    }
     const m = /^([A-Za-z0-9][A-Za-z0-9._-]*)/.exec(cleaned);
-    return m && m[1] ? normalizePypiName(m[1]) : null;
+    if (m && m[1]) {
+      const name = normalizePypiName(m[1]);
+      if (name && name !== "python" && !specs.has(name)) {
+        specs.set(name, "*");
+      }
+    }
   };
 
   for (const rawLine of lines) {
@@ -146,16 +186,14 @@ function parsePyprojectDirectDeps(content: string): Set<string> {
           inDepsArray = !commentStripped.includes("]", bracketIdx);
           const inlinePart = commentStripped.slice(bracketIdx);
           for (const m of inlinePart.matchAll(/["']([^"']+)["']/g)) {
-            const dep = extractDepNameFromSpec(m[1] ?? "");
-            if (dep) names.add(dep);
+            recordSpec(m[1] ?? "");
           }
           continue;
         }
       }
       if (inDepsArray) {
         for (const m of commentStripped.matchAll(/["']([^"']+)["']/g)) {
-          const dep = extractDepNameFromSpec(m[1] ?? "");
-          if (dep) names.add(dep);
+          recordSpec(m[1] ?? "");
         }
         if (commentStripped.includes("]")) {
           inDepsArray = false;
@@ -173,15 +211,17 @@ function parsePyprojectDirectDeps(content: string): Set<string> {
       const eqIdx = commentStripped.indexOf("=");
       if (eqIdx > 0) {
         const key = commentStripped.slice(0, eqIdx).trim().replace(/^["']|["']$/g, "");
+        const val = commentStripped.slice(eqIdx + 1).trim().replace(/^["']|["']$/g, "");
         const norm = normalizePypiName(key);
-        if (norm && norm !== "python") {
-          names.add(norm);
+        if (norm && norm !== "python" && !specs.has(norm)) {
+          const pin = /^(?:==)?([0-9][A-Za-z0-9._-]*)$/.exec(val)?.[1] ?? "*";
+          specs.set(norm, pin);
         }
       }
     }
   }
 
-  return names;
+  return [...specs.entries()].map(([name, version]) => ({ name, version }));
 }
 
 function parseRequirementsTxt(
@@ -331,22 +371,31 @@ function extractPyRouteBodyMode(fnNode: Node): HttpBodyMode {
   return "none";
 }
 
+interface PyDepRef {
+  kind: "depends" | "security" | "alias";
+  ref: string;
+  isDynamic?: boolean;
+}
+
 interface PyRouterDecl {
   filePath: string;
   varName: string;
   framework: "fastapi" | "flask";
   prefix: string;
-  guards: string[];
+  depRefs: PyDepRef[];
+  hasUnparsedMiddleware: boolean;
   mounts: Array<{
     targetExpr: string;
     prefix: string | null;
-    guards: string[];
+    depRefs: PyDepRef[];
   }>;
   routes: Array<{
     method: string;
     path: string;
     handlerSymbolId: string;
-    guards: string[];
+    directGuards: string[];
+    depRefs: PyDepRef[];
+    bareTypeRefs: string[];
     validators: string[];
     bodyMode: HttpBodyMode;
     startLine: number;
@@ -459,6 +508,7 @@ export class PythonLanguageAdapter implements LanguageAdapter {
   public readonly languages = ["python"] as const;
   public readonly extensions = [".py", ".pyi"] as const;
   public readonly authoritativeExtractor = true;
+  public readonly supportsVerifiedNoneGuards = true;
 
   public parseFile(
     ast: Tree | null,
@@ -470,6 +520,14 @@ export class PythonLanguageAdapter implements LanguageAdapter {
 
     const root = ast.rootNode;
     const importsMap = parsePyImports(root);
+
+    // Emit cross-file type relations, FastAPI Annotated/scheme value aliases, and symbol auth facts
+    const pyAliases = extractPyValueAliases(root, filePath);
+    if (pyAliases.length > 0) res.value_aliases = pyAliases;
+    const pyTypeRels = extractPyTypeRelations(root, filePath);
+    if (pyTypeRels.length > 0) res.type_relations = pyTypeRels;
+    const pyAuthFacts = extractPySymbolAuthFacts(root, filePath);
+    if (pyAuthFacts.facts.length > 0) res.symbol_auth_facts = pyAuthFacts.facts;
 
     // Collect imported module roots for SDK/ORM/signal detection
     const importedModules = new Set<string>();
@@ -935,14 +993,197 @@ export class PythonLanguageAdapter implements LanguageAdapter {
 
   public extractWorkspaceRoutes(
     files: readonly AdapterWorkspaceFile[],
+    _repoFiles?: readonly RepoFileInput[],
+    context?: AdapterWorkspaceContext,
   ): RouteEntryPoint[] {
+    const symbolIndex = context?.symbolIndex;
+    const configGuardNames = new Set(
+      (context?.config?.auth_guards ?? []).map((g) => g.name),
+    );
     const allFileSet = new Set(files.map((f) => f.path));
     const importsByFile = new Map<string, PyImportMap>();
     const routersByFileVar = new Map<string, PyRouterDecl>();
     const allRouters: PyRouterDecl[] = [];
 
+    // Build unresolved local identifiers map from Engine 1 resolver diagnostics
+    const unresSpecsByFile = new Map<string, Set<string>>();
+    for (const u of context?.unresolvedImports ?? []) {
+      let set = unresSpecsByFile.get(u.src_path);
+      if (!set) {
+        set = new Set();
+        unresSpecsByFile.set(u.src_path, set);
+      }
+      set.add(u.specifier);
+    }
+
+    const parsedRoots = files.map((f) => ({
+      path: f.path,
+      rootNode: f.tree.rootNode,
+    }));
+    for (const file of files) {
+      importsByFile.set(file.path, parsePyImports(file.tree.rootNode));
+    }
+
+    const staticStrings = new PyStaticStringIndex(
+      parsedRoots,
+      importsByFile,
+      (fromFile, spec) => resolvePyModulePath(fromFile, spec, allFileSet),
+    );
+    const djangoSettings = extractDjangoSettingsInfo(parsedRoots);
+    const workspacePydanticModels = collectWorkspacePydanticModels(parsedRoots);
+
+    // Collect DB resource providers (yield Session etc.) & unresolved local import bindings per file
+    const resourceProviderIds = new Set<string>();
+    const unresolvedLocalsByFile = new Map<string, Set<string>>();
+    for (const file of files) {
+      const symAuth = extractPySymbolAuthFacts(file.tree.rootNode, file.path);
+      for (const id of symAuth.resourceProviderIds) {
+        resourceProviderIds.add(id);
+      }
+      const unresSpecs = unresSpecsByFile.get(file.path);
+      const imps = importsByFile.get(file.path);
+      if (unresSpecs && imps) {
+        const locals = new Set<string>();
+        for (const [local, binding] of imps.bindings.entries()) {
+          if (unresSpecs.has(binding.moduleSpec)) {
+            locals.add(local);
+          }
+        }
+        if (locals.size > 0) unresolvedLocalsByFile.set(file.path, locals);
+      }
+    }
+
+    const extractPyDepList = (node: Node): PyDepRef[] => {
+      const refs: PyDepRef[] = [];
+      const extracted = extractPyDependsRefsFromNode(node);
+      for (const e of extracted) {
+        refs.push({ kind: e.kind, ref: e.ref });
+      }
+      // Flag dynamic `dependencies=[...]` items such as subscript/lambda if no static Depends extracted
+      for (const call of node.descendantsOfType("call")) {
+        if (!call) continue;
+        const leaf = (call.childForFieldName("function")?.text ?? "").split(".").pop() ?? "";
+        if (leaf !== "Depends" && leaf !== "Security") continue;
+        const args = call.childForFieldName("arguments");
+        const firstArg = args ? getPyPosArgs(args)[0] : undefined;
+        if (firstArg && (firstArg.type === "subscript" || firstArg.type === "lambda")) {
+          refs.push({ kind: "depends", ref: firstArg.text, isDynamic: true });
+        }
+      }
+      return refs;
+    };
+
+    const resolveDepRefsAndBareAliases = (
+      fromFile: string,
+      depRefs: readonly PyDepRef[],
+      bareTypeRefs: readonly string[],
+    ): { guards: string[]; unresolvedReason?: UnresolvedGuardReason } => {
+      const guards = new Set<string>();
+      let unresolvedReason: UnresolvedGuardReason | undefined;
+
+      const setUnresolved = (reason: UnresolvedGuardReason): void => {
+        if (!unresolvedReason) unresolvedReason = reason;
+      };
+
+      const isKnownResourceTarget = (file: string, ref: string): boolean => {
+        const leaf = ref.split(".").pop() ?? ref;
+        if (PY_RESOURCE_PROVIDER_NAME_RE.test(leaf)) return true;
+        if (symbolIndex) {
+          const hit = symbolIndex.resolveSymbolReference(file, ref);
+          if (hit.matches.some((m) => resourceProviderIds.has(m.symbol_id))) {
+            return true;
+          }
+        }
+        return false;
+      };
+
+      for (const dep of depRefs) {
+        if (dep.isDynamic) {
+          setUnresolved("dynamic_wrapper_or_middleware");
+          continue;
+        }
+        const baseId = dep.ref.split(/[.([]/)[0]?.trim() ?? dep.ref;
+        if (
+          unresolvedLocalsByFile.get(fromFile)?.has(baseId) ||
+          symbolIndex?.isUnresolvedLocalImport(fromFile, dep.ref)
+        ) {
+          setUnresolved("unresolved_import");
+          continue;
+        }
+
+        if (dep.kind === "security") {
+          guards.add(`Security(${dep.ref})`);
+          continue;
+        }
+
+        if (symbolIndex) {
+          const role = symbolIndex.classifyDependencyAuthRole(fromFile, dep.ref);
+          if (role.role === "auth_guard") {
+            guards.add(`Depends(${dep.ref})`);
+            continue;
+          }
+          if (role.role === "unresolved_dynamic") {
+            setUnresolved(role.reason);
+            continue;
+          }
+          // `non_auth_resource`: allow explicit auth-named helper functions unless they yield DB/cache resources
+          const leaf = dep.ref.split(".").pop() ?? dep.ref;
+          if (
+            !isKnownResourceTarget(fromFile, dep.ref) &&
+            (PY_EXPLICIT_AUTH_NAME_RE.test(leaf) ||
+              configGuardNames.has(dep.ref) ||
+              configGuardNames.has(leaf))
+          ) {
+            guards.add(`Depends(${dep.ref})`);
+          }
+        } else {
+          const leaf = dep.ref.split(".").pop() ?? dep.ref;
+          if (
+            !isKnownResourceTarget(fromFile, dep.ref) &&
+            (PY_EXPLICIT_AUTH_NAME_RE.test(leaf) || configGuardNames.has(leaf))
+          ) {
+            guards.add(`Depends(${dep.ref})`);
+          }
+        }
+      }
+
+      for (const bareType of bareTypeRefs) {
+        const baseId = bareType.split(/[.([]/)[0]?.trim() ?? bareType;
+        if (
+          unresolvedLocalsByFile.get(fromFile)?.has(baseId) ||
+          symbolIndex?.isUnresolvedLocalImport(fromFile, bareType)
+        ) {
+          setUnresolved("unresolved_import");
+          continue;
+        }
+        if (symbolIndex) {
+          const role = symbolIndex.classifyDependencyAuthRole(fromFile, bareType);
+          if (role.role === "auth_guard") {
+            for (const g of role.guards) {
+              guards.add(`Depends(${g})`);
+            }
+          } else if (role.role === "unresolved_dynamic") {
+            setUnresolved(role.reason);
+          }
+        }
+      }
+
+      return {
+        guards: sortUtf8([...guards]),
+        ...(unresolvedReason ? { unresolvedReason } : {}),
+      };
+    };
+
     // Django metadata across files
-    const djangoViewGuards = new Map<string, string[]>();
+    interface DjangoViewInfo {
+      guards: string[];
+      explicitAllowAny: boolean;
+      loginNotRequired: boolean;
+      isDrfView: boolean;
+      unresolvedReason?: UnresolvedGuardReason;
+      bodyMode: HttpBodyMode;
+    }
+    const djangoViewInfoById = new Map<string, DjangoViewInfo>();
     const djangoUrlsByFile = new Map<
       string,
       Array<{
@@ -950,48 +1191,158 @@ export class PythonLanguageAdapter implements LanguageAdapter {
         targetExpr: string;
         isInclude: boolean;
         includeModuleStr: string | null;
+        wrapperGuards: string[];
+        loginNotRequiredWrapper: boolean;
+        wrapperUnresolvedReason?: UnresolvedGuardReason;
         startLine: number;
       }>
     >();
+    const drfRoutersByFileVar = new Map<
+      string,
+      Array<{ prefix: string; viewSetExpr: string; startLine: number }>
+    >();
 
+    // Track Flask `@bp.before_request` / `@app.before_request` per router
+    const flaskBeforeReqByRouterKey = new Map<
+      string,
+      Array<{ guards: string[]; isUnparsed: boolean }>
+    >();
+
+    // Keep track of Flask/FastAPI function decorators that specify custom class decorators
     for (const file of files) {
       const root = file.tree.rootNode;
-      const imports = parsePyImports(root);
-      importsByFile.set(file.path, imports);
+      const imports = importsByFile.get(file.path)!;
+      const fileUnres = unresolvedLocalsByFile.get(file.path);
 
-      // Collect Pydantic BaseModel classes in this file
-      const pydanticModels = new Set<string>();
+      // Inspect Python classes: Django CBV / DRF ViewSet / Mixin inheritance & permission_classes
       for (const cls of root.descendantsOfType("class_definition")) {
         if (!cls) continue;
         const name = cls.childForFieldName("name")?.text;
-        const supers = cls.childForFieldName("superclasses")?.text ?? "";
-        if (name && (supers.includes("BaseModel") || supers.includes("BaseSettings"))) {
-          pydanticModels.add(name);
+        const body = cls.childForFieldName("body");
+        if (!name || !body) continue;
+
+        const clsSymbolId = `${file.path}::${name}`;
+        const directMixins = new Set<string>();
+        const supersNode = cls.childForFieldName("superclasses");
+        if (supersNode) {
+          for (const id of supersNode.descendantsOfType("identifier")) {
+            if (id) directMixins.add(id.text);
+          }
         }
-        // Django CBV permission_classes
-        if (name) {
-          const body = cls.childForFieldName("body");
-          if (body) {
-            const guards: string[] = [];
-            for (const assign of body.descendantsOfType("assignment")) {
-              if (!assign) continue;
-              if (assign.childForFieldName("left")?.text === "permission_classes") {
-                const rhs = assign.childForFieldName("right");
-                if (rhs) {
-                  for (const id of rhs.descendantsOfType("identifier")) {
-                    if (id) guards.push(`permission_classes:${id.text}`);
-                  }
-                }
-              }
-            }
-            if (guards.length > 0) {
-              djangoViewGuards.set(`${file.path}::${name}`, sortUtf8(guards));
+
+        const cbvGuards = new Set<string>();
+        let explicitAllowAny = false;
+        let isDrfView = [...directMixins].some((m) => DRF_BASE_VIEW_CLASSES.has(m));
+        let unresolvedReason: UnresolvedGuardReason | undefined;
+
+        for (const m of directMixins) {
+          if (DJANGO_GUARD_MIXINS.has(m)) cbvGuards.add(m);
+        }
+
+        // Check `@method_decorator(...)` on the class
+        if (cls.parent?.type === "decorated_definition") {
+          for (const dec of cls.parent.namedChildren) {
+            if (!dec || dec.type !== "decorator") continue;
+            const decText = dec.text;
+            for (const gd of DJANGO_GUARD_DECORATORS) {
+              if (decText.includes(gd)) cbvGuards.add(gd);
             }
           }
         }
+
+        // Own permission_classes / authentication_classes on class body
+        let hasOwnPermissionClasses = false;
+        for (const assign of body.descendantsOfType("assignment")) {
+          if (!assign) continue;
+          const lhsName = assign.childForFieldName("left")?.text;
+          if (lhsName !== "permission_classes" && lhsName !== "authentication_classes") {
+            continue;
+          }
+          if (lhsName === "permission_classes") hasOwnPermissionClasses = true;
+          isDrfView = true;
+          const rhs = assign.childForFieldName("right");
+          if (!rhs) continue;
+          for (const id of rhs.descendantsOfType("identifier")) {
+            if (!id) continue;
+            if (id.text === "AllowAny") {
+              explicitAllowAny = true;
+            } else if (fileUnres?.has(id.text)) {
+              unresolvedReason = unresolvedReason ?? "unresolved_import";
+            } else {
+              cbvGuards.add(`${lhsName}:${id.text}`);
+            }
+          }
+        }
+
+        // Walk cross-file inheritance chain via WorkspaceSymbolIndex
+        if (symbolIndex) {
+          const chain = symbolIndex.resolveInheritanceChain(clsSymbolId);
+          for (const anc of chain.ancestors) {
+            const ancName = anc.symbol_id.split("::").pop() ?? "";
+            if (DJANGO_GUARD_MIXINS.has(ancName)) cbvGuards.add(ancName);
+            if (DRF_BASE_VIEW_CLASSES.has(ancName)) isDrfView = true;
+            const ancInfo = djangoViewInfoById.get(anc.symbol_id);
+            if (ancInfo) {
+              for (const g of ancInfo.guards) {
+                if (!hasOwnPermissionClasses || !g.startsWith("permission_classes:")) {
+                  cbvGuards.add(g);
+                }
+              }
+              if (ancInfo.isDrfView) isDrfView = true;
+            }
+          }
+          if (chain.has_unresolved_ancestor) {
+            // Check whether unresolved ancestor names are actually known external library types
+            // imported via a resolved external library (not in `unresolved_imports`)
+            const trulyUnknown = chain.unresolved_refs.filter((ref) => {
+              const leaf = ref.split(".").pop() ?? ref;
+              if (DJANGO_GUARD_MIXINS.has(leaf) || DRF_BASE_VIEW_CLASSES.has(leaf)) {
+                return false;
+              }
+              const baseRef = ref.split(".")[0] ?? ref;
+              if (fileUnres?.has(baseRef)) return true;
+              const imp = imports.bindings.get(baseRef);
+              if (!imp) return true;
+              // External non-unresolved library import is third-party base, not missing local ancestor
+              const modFile = resolvePyModulePath(file.path, imp.moduleSpec, allFileSet);
+              return modFile !== null;
+            });
+            if (trulyUnknown.length > 0 && cbvGuards.size === 0) {
+              unresolvedReason = unresolvedReason ?? "unresolved_superclass_or_concern";
+            }
+          }
+        }
+
+        // Inspect methods (`get`/`post`/etc.) for inline auth checks or multipart/json body
+        let cbvBodyMode: HttpBodyMode = "none";
+        for (const fnNode of body.descendantsOfType("function_definition")) {
+          if (!fnNode) continue;
+          for (const ig of extractInlineDjangoAuthGuards(fnNode)) {
+            cbvGuards.add(ig);
+          }
+          const bm = extractPyRouteBodyMode(fnNode);
+          if (bm === "multipart") cbvBodyMode = "multipart";
+          else if (cbvBodyMode === "none") {
+            const sigBm = inspectPyHandlerSignatureAndBody(
+              fnNode,
+              ["POST"],
+              workspacePydanticModels,
+            ).bodyMode;
+            if (sigBm) cbvBodyMode = sigBm;
+          }
+        }
+
+        djangoViewInfoById.set(clsSymbolId, {
+          guards: sortUtf8([...cbvGuards]),
+          explicitAllowAny,
+          loginNotRequired: false,
+          isDrfView,
+          ...(unresolvedReason ? { unresolvedReason } : {}),
+          bodyMode: cbvBodyMode,
+        });
       }
 
-      // Discover FastAPI / APIRouter / Flask / Blueprint declarations
+      // Discover FastAPI / APIRouter / Flask / Blueprint AND DRF Router declarations
       const localRouters = new Map<string, PyRouterDecl>();
       for (const assign of root.descendantsOfType("assignment")) {
         if (!assign) continue;
@@ -1006,32 +1357,42 @@ export class PythonLanguageAdapter implements LanguageAdapter {
         if (fnLeaf === "FastAPI" || fnLeaf === "APIRouter") {
           const prefixNode = args ? getPyCallKwarg(args, "prefix") : null;
           const depsNode = args ? getPyCallKwarg(args, "dependencies") : null;
+          const resolvedPrefix = prefixNode
+            ? (staticStrings.resolveStringExpr(file.path, prefixNode) ?? "")
+            : "";
           const decl: PyRouterDecl = {
             filePath: file.path,
             varName: lhs.text,
             framework: "fastapi",
-            prefix: prefixNode ? (unquotePyString(prefixNode) ?? "") : "",
-            guards: depsNode ? extractPyDependsGuardsFromNode(depsNode) : [],
+            prefix: resolvedPrefix,
+            depRefs: depsNode ? extractPyDepList(depsNode) : [],
+            hasUnparsedMiddleware: false,
             mounts: [],
             routes: [],
           };
           localRouters.set(lhs.text, decl);
         } else if (fnLeaf === "Flask" || fnLeaf === "Blueprint") {
           const prefixNode = args ? getPyCallKwarg(args, "url_prefix") : null;
+          const resolvedPrefix = prefixNode
+            ? (staticStrings.resolveStringExpr(file.path, prefixNode) ?? "")
+            : "";
           const decl: PyRouterDecl = {
             filePath: file.path,
             varName: lhs.text,
             framework: "flask",
-            prefix: prefixNode ? (unquotePyString(prefixNode) ?? "") : "",
-            guards: [],
+            prefix: resolvedPrefix,
+            depRefs: [],
+            hasUnparsedMiddleware: false,
             mounts: [],
             routes: [],
           };
           localRouters.set(lhs.text, decl);
+        } else if (fnLeaf === "DefaultRouter" || fnLeaf === "SimpleRouter") {
+          drfRoutersByFileVar.set(`${file.path}::${lhs.text}`, []);
         }
       }
 
-      // Collect include_router & register_blueprint mounts
+      // Collect include_router, register_blueprint, add_middleware, and DRF router.register mounts
       for (const call of root.descendantsOfType("call")) {
         if (!call) continue;
         const fn = call.childForFieldName("function");
@@ -1042,33 +1403,89 @@ export class PythonLanguageAdapter implements LanguageAdapter {
         if (!obj || !attr) continue;
 
         const parentRouter = localRouters.get(obj);
-        if (!parentRouter) continue;
+        if (parentRouter) {
+          if (attr === "include_router" && parentRouter.framework === "fastapi") {
+            const posArgs = getPyPosArgs(args);
+            const targetArg = posArgs[0] ?? getPyCallKwarg(args, "router");
+            if (!targetArg) continue;
+            const prefixNode = getPyCallKwarg(args, "prefix");
+            const depsNode = getPyCallKwarg(args, "dependencies");
+            const resolvedPrefix = prefixNode
+              ? (staticStrings.resolveStringExpr(file.path, prefixNode) ?? "")
+              : "";
+            parentRouter.mounts.push({
+              targetExpr: targetArg.text,
+              prefix: resolvedPrefix,
+              depRefs: depsNode ? extractPyDepList(depsNode) : [],
+            });
+          } else if (attr === "register_blueprint" && parentRouter.framework === "flask") {
+            const posArgs = getPyPosArgs(args);
+            const targetArg = posArgs[0] ?? getPyCallKwarg(args, "blueprint");
+            if (!targetArg) continue;
+            const prefixNode = getPyCallKwarg(args, "url_prefix");
+            parentRouter.mounts.push({
+              targetExpr: targetArg.text,
+              prefix: prefixNode
+                ? staticStrings.resolveStringExpr(file.path, prefixNode)
+                : null,
+              depRefs: [],
+            });
+          } else if (attr === "add_middleware" && parentRouter.framework === "fastapi") {
+            const posArgs = getPyPosArgs(args);
+            const mwCls = posArgs[0]?.text.split(".").pop() ?? "";
+            if (mwCls && !STARLETTE_BENIGN_MIDDLEWARES.has(mwCls)) {
+              parentRouter.hasUnparsedMiddleware = true;
+            }
+          }
+          continue;
+        }
 
-        if (attr === "include_router" && parentRouter.framework === "fastapi") {
+        const drfList = drfRoutersByFileVar.get(`${file.path}::${obj}`);
+        if (drfList && attr === "register") {
           const posArgs = getPyPosArgs(args);
-          const targetArg = posArgs[0] ?? getPyCallKwarg(args, "router");
-          if (!targetArg) continue;
-          const prefixNode = getPyCallKwarg(args, "prefix");
-          const depsNode = getPyCallKwarg(args, "dependencies");
-          parentRouter.mounts.push({
-            targetExpr: targetArg.text,
-            prefix: prefixNode ? (unquotePyString(prefixNode) ?? "") : "",
-            guards: depsNode ? extractPyDependsGuardsFromNode(depsNode) : [],
-          });
-        } else if (attr === "register_blueprint" && parentRouter.framework === "flask") {
-          const posArgs = getPyPosArgs(args);
-          const targetArg = posArgs[0] ?? getPyCallKwarg(args, "blueprint");
-          if (!targetArg) continue;
-          const prefixNode = getPyCallKwarg(args, "url_prefix");
-          parentRouter.mounts.push({
-            targetExpr: targetArg.text,
-            prefix: prefixNode ? unquotePyString(prefixNode) : null,
-            guards: [],
-          });
+          const pStr = posArgs[0] ? staticStrings.resolveStringExpr(file.path, posArgs[0]) : null;
+          const vsNode = posArgs[1];
+          if (pStr !== null && vsNode) {
+            drfList.push({
+              prefix: pStr,
+              viewSetExpr: vsNode.text,
+              startLine: call.startPosition.row + 1,
+            });
+          }
         }
       }
 
-      // Collect decorated FastAPI/Flask routes AND Django function view decorators
+      // Collect non-route standalone Django function views (`def view(request, ...)` with inline checks)
+      for (const fnNode of root.descendantsOfType("function_definition")) {
+        if (!fnNode) continue;
+        if (fnNode.parent?.type === "decorated_definition") continue;
+        // Skip class methods (handled in CBV pass)
+        let p: Node | null = fnNode.parent;
+        let inClass = false;
+        while (p) {
+          if (p.type === "class_definition") {
+            inClass = true;
+            break;
+          }
+          p = p.parent;
+        }
+        if (inClass) continue;
+
+        const fnName = fnNode.childForFieldName("name")?.text;
+        if (!fnName) continue;
+        const handlerId = `${file.path}::${fnName}`;
+        const inlineGuards = extractInlineDjangoAuthGuards(fnNode);
+        const bodyMode = extractPyRouteBodyMode(fnNode);
+        djangoViewInfoById.set(handlerId, {
+          guards: inlineGuards,
+          explicitAllowAny: false,
+          loginNotRequired: false,
+          isDrfView: false,
+          bodyMode,
+        });
+      }
+
+      // Collect decorated FastAPI/Flask routes, before_request hooks, AND Django function view decorators
       for (const decorated of root.descendantsOfType("decorated_definition")) {
         if (!decorated) continue;
         const defNode = decorated.childForFieldName("definition");
@@ -1081,28 +1498,40 @@ export class PythonLanguageAdapter implements LanguageAdapter {
           (c): c is Node => c !== null && c.type === "decorator",
         );
 
-        const fnGuards = new Set<string>(extractPyDependsGuardsFromNode(defNode));
-        const fnValidators = new Set<string>();
-        for (const param of defNode.descendantsOfType([
-          "typed_parameter",
-          "typed_default_parameter",
-        ])) {
-          if (!param) continue;
-          const tText = param.childForFieldName("type")?.text ?? "";
-          for (const model of pydanticModels) {
-            if (tText === model || tText.includes(`[${model}]`)) {
-              fnValidators.add(`pydantic:${model}`);
-            }
-          }
-        }
+        // Only collect inline Django auth checks for standalone Django views (not FastAPI/Flask routes,
+        // whose auth is declared via Depends/Security/decorators and whose login routes call authenticate()).
+        const directGuards = new Set<string>();
+        let explicitAllowAny = false;
+        let loginNotRequired = false;
+        let isDrfApiView = false;
+        let decUnresolvedReason: UnresolvedGuardReason | undefined;
 
-        // Collect non-route decorator guards (Django @login_required, @permission_required, etc.)
         const routeDecs: Array<{
           router: PyRouterDecl;
           methods: string[];
           routePath: string;
-          extraGuards: string[];
+          extraDeps: PyDepRef[];
         }> = [];
+
+        const recordFlaskBeforeRequest = (router: PyRouterDecl): void => {
+          const hookGuards = new Set<string>(extractInlineDjangoAuthGuards(defNode));
+          const hookFacts = extractPySymbolAuthFacts(defNode, file.path).facts.find(
+            (f) => f.symbol_id === handlerId,
+          );
+          if (hookFacts?.has_cred_read && hookFacts?.has_unauth_outcome) {
+            hookGuards.add(`before_request:${fnName}`);
+          }
+          const key = `${router.filePath}::${router.varName}`;
+          let list = flaskBeforeReqByRouterKey.get(key);
+          if (!list) {
+            list = [];
+            flaskBeforeReqByRouterKey.set(key, list);
+          }
+          list.push({
+            guards: sortUtf8([...hookGuards]),
+            isUnparsed: hookGuards.size === 0,
+          });
+        };
 
         for (const dec of decs) {
           const expr = dec.namedChildren.find((c): c is Node => c !== null);
@@ -1110,82 +1539,156 @@ export class PythonLanguageAdapter implements LanguageAdapter {
           if (expr.type === "call") {
             const callFn = expr.childForFieldName("function");
             const callArgs = expr.childForFieldName("arguments");
-            if (callFn?.type === "attribute" && callArgs) {
+            if (callFn?.type === "attribute") {
               const objName = callFn.childForFieldName("object")?.text ?? "";
               const methodAttr = callFn.childForFieldName("attribute")?.text ?? "";
               const router = localRouters.get(objName);
               if (router) {
-                const posArgs = getPyPosArgs(callArgs);
-                const firstPath = posArgs[0] ? unquotePyString(posArgs[0]) : null;
-                if (firstPath !== null) {
-                  let methods: string[] = [];
-                  if (PY_HTTP_METHODS.has(methodAttr)) {
-                    methods = [methodAttr.toUpperCase()];
-                  } else if (methodAttr === "route" || methodAttr === "api_route") {
-                    const methodsKw = getPyCallKwarg(callArgs, "methods");
-                    if (methodsKw) {
-                      for (const s of methodsKw.descendantsOfType("string")) {
-                        const m = s ? unquotePyString(s) : null;
-                        if (m) methods.push(m.toUpperCase());
-                      }
-                    }
-                    if (methods.length === 0) {
-                      methods = [router.framework === "flask" ? "GET" : "ANY"];
-                    }
-                  } else if (methodAttr === "websocket") {
-                    methods = ["ANY"];
-                  }
+                if (methodAttr === "before_request" && router.framework === "flask") {
+                  recordFlaskBeforeRequest(router);
+                  continue;
+                }
 
-                  if (methods.length > 0) {
-                    const depsKw = getPyCallKwarg(callArgs, "dependencies");
-                    routeDecs.push({
-                      router,
-                      methods,
-                      routePath: firstPath,
-                      extraGuards: depsKw ? extractPyDependsGuardsFromNode(depsKw) : [],
-                    });
-                    continue;
+                if (callArgs) {
+                  const posArgs = getPyPosArgs(callArgs);
+                  const firstPath = posArgs[0]
+                    ? staticStrings.resolveStringExpr(file.path, posArgs[0])
+                    : null;
+                  if (firstPath !== null) {
+                    let methods: string[] = [];
+                    if (PY_HTTP_METHODS.has(methodAttr)) {
+                      methods = [methodAttr.toUpperCase()];
+                    } else if (methodAttr === "route" || methodAttr === "api_route") {
+                      const methodsKw = getPyCallKwarg(callArgs, "methods");
+                      if (methodsKw) {
+                        for (const s of methodsKw.descendantsOfType("string")) {
+                          const m = s ? unquotePyString(s) : null;
+                          if (m) methods.push(m.toUpperCase());
+                        }
+                      }
+                      if (methods.length === 0) {
+                        methods = [router.framework === "flask" ? "GET" : "ANY"];
+                      }
+                    } else if (methodAttr === "websocket") {
+                      methods = ["ANY"];
+                    }
+
+                    if (methods.length > 0) {
+                      const depsKw = getPyCallKwarg(callArgs, "dependencies");
+                      routeDecs.push({
+                        router,
+                        methods,
+                        routePath: firstPath,
+                        extraDeps: depsKw ? extractPyDepList(depsKw) : [],
+                      });
+                      continue;
+                    }
                   }
                 }
               }
             }
-            const decName = (callFn?.text ?? "").split(".").pop() ?? "";
+
+            const decText = callFn?.text ?? "";
+            const decBase = decText.split(".")[0]?.trim() ?? decText;
+            const decName = decText.split(".").pop() ?? decText;
+            if (fileUnres?.has(decBase)) {
+              decUnresolvedReason = decUnresolvedReason ?? "unresolved_import";
+            }
             if (
-              decName === "login_required" ||
-              decName === "permission_required" ||
-              decName === "staff_member_required" ||
-              decName === "user_passes_test"
+              DJANGO_GUARD_DECORATORS.has(decName) ||
+              FLASK_GUARD_DECORATORS.has(decName) ||
+              configGuardNames.has(decName)
             ) {
-              fnGuards.add(decName);
+              directGuards.add(decName);
+            } else if (decName === "api_view") {
+              isDrfApiView = true;
+            } else if (decName === "permission_classes" && callArgs) {
+              isDrfApiView = true;
+              for (const id of callArgs.descendantsOfType("identifier")) {
+                if (!id) continue;
+                if (id.text === "AllowAny") explicitAllowAny = true;
+                else if (fileUnres?.has(id.text)) {
+                  decUnresolvedReason = decUnresolvedReason ?? "unresolved_import";
+                } else {
+                  directGuards.add(`permission_classes:${id.text}`);
+                }
+              }
+            } else if (decName === "authentication_classes" && callArgs) {
+              isDrfApiView = true;
+              for (const id of callArgs.descendantsOfType("identifier")) {
+                if (id) directGuards.add(`authentication_classes:${id.text}`);
+              }
             }
           } else {
-            const decName = expr.text.split(".").pop() ?? expr.text;
-            if (
-              decName === "login_required" ||
-              decName === "permission_required" ||
-              decName === "staff_member_required" ||
-              decName === "user_passes_test"
+            if (expr.type === "attribute") {
+              const objName = expr.childForFieldName("object")?.text ?? "";
+              const attrName = expr.childForFieldName("attribute")?.text ?? "";
+              const router = localRouters.get(objName);
+              if (router && attrName === "before_request" && router.framework === "flask") {
+                recordFlaskBeforeRequest(router);
+                continue;
+              }
+            }
+            const decText = expr.text;
+            const decBase = decText.split(".")[0]?.trim() ?? decText;
+            const decName = decText.split(".").pop() ?? decText;
+            if (fileUnres?.has(decBase)) {
+              decUnresolvedReason = decUnresolvedReason ?? "unresolved_import";
+            }
+            if (decName === "login_not_required") {
+              loginNotRequired = true;
+            } else if (
+              DJANGO_GUARD_DECORATORS.has(decName) ||
+              FLASK_GUARD_DECORATORS.has(decName) ||
+              configGuardNames.has(decName)
             ) {
-              fnGuards.add(decName);
+              directGuards.add(decName);
+            } else if (decName === "api_view") {
+              isDrfApiView = true;
             }
           }
         }
 
-        if (fnGuards.size > 0) {
-          djangoViewGuards.set(handlerId, sortUtf8([...fnGuards]));
-        }
+        const routeMethods = routeDecs.flatMap((rd) => rd.methods);
+        const sigInfo = inspectPyHandlerSignatureAndBody(
+          defNode,
+          routeMethods.length > 0 ? routeMethods : ["POST"],
+          workspacePydanticModels,
+        );
+        const fallbackBodyMode = extractPyRouteBodyMode(defNode);
+        const bodyMode: HttpBodyMode =
+          sigInfo.bodyMode ?? (fallbackBodyMode !== "none" ? fallbackBodyMode : "none");
 
-        const bodyMode = extractPyRouteBodyMode(defNode);
+        // Record Django / Flask non-router view metadata
+        djangoViewInfoById.set(handlerId, {
+          guards: sortUtf8([...directGuards]),
+          explicitAllowAny,
+          loginNotRequired,
+          isDrfView: isDrfApiView,
+          ...(decUnresolvedReason ? { unresolvedReason: decUnresolvedReason } : {}),
+          bodyMode,
+        });
+
         for (const rd of routeDecs) {
-          const mergedGuards = sortUtf8([...fnGuards, ...rd.extraGuards]);
           for (const method of rd.methods) {
+            // Re-evaluate JSON body expectation accurately for specific HTTP method (e.g. GET vs POST)
+            const methodSig = inspectPyHandlerSignatureAndBody(
+              defNode,
+              [method],
+              workspacePydanticModels,
+            );
+            const resolvedBm: HttpBodyMode =
+              methodSig.bodyMode ??
+              (fallbackBodyMode !== "none" ? fallbackBodyMode : "none");
             rd.router.routes.push({
               method,
               path: rd.routePath,
               handlerSymbolId: handlerId,
-              guards: mergedGuards,
-              validators: sortUtf8([...fnValidators]),
-              bodyMode,
+              directGuards: sortUtf8([...directGuards]),
+              depRefs: [...rd.extraDeps, ...methodSig.paramDeps],
+              bareTypeRefs: methodSig.bareTypeRefs,
+              validators: methodSig.validators,
+              bodyMode: resolvedBm,
               startLine: defNode.startPosition.row + 1,
             });
           }
@@ -1197,49 +1700,150 @@ export class PythonLanguageAdapter implements LanguageAdapter {
         allRouters.push(decl);
       }
 
-      // Collect Django `urlpatterns = [...]`
+      // Collect Django `urlpatterns = [...]`, `urlpatterns += [...]`, `urlpatterns.extend([...])`
+      const urlListContainers: Node[] = [];
       for (const assign of root.descendantsOfType("assignment")) {
         if (!assign) continue;
         if (assign.childForFieldName("left")?.text !== "urlpatterns") continue;
         const rhs = assign.childForFieldName("right");
-        if (!rhs) continue;
-
-        const entries: NonNullable<ReturnType<typeof djangoUrlsByFile.get>> = [];
-        for (const call of rhs.descendantsOfType("call")) {
-          if (!call) continue;
-          const fnText = call.childForFieldName("function")?.text ?? "";
-          const leaf = fnText.split(".").pop() ?? fnText;
-          if (leaf !== "path" && leaf !== "re_path" && leaf !== "url") continue;
+        if (rhs) urlListContainers.push(rhs);
+      }
+      for (const aug of root.descendantsOfType("augmented_assignment")) {
+        if (!aug) continue;
+        if (aug.childForFieldName("left")?.text !== "urlpatterns") continue;
+        const rhs = aug.childForFieldName("right");
+        if (rhs) urlListContainers.push(rhs);
+      }
+      for (const call of root.descendantsOfType("call")) {
+        if (!call) continue;
+        const fn = call.childForFieldName("function");
+        if (
+          fn?.type === "attribute" &&
+          fn.childForFieldName("object")?.text === "urlpatterns" &&
+          fn.childForFieldName("attribute")?.text === "extend"
+        ) {
           const args = call.childForFieldName("arguments");
-          if (!args) continue;
-          const posArgs = getPyPosArgs(args);
-          if (posArgs.length < 2) continue;
-          const routePath = unquotePyString(posArgs[0]!);
-          if (routePath === null) continue;
-          const viewArg = posArgs[1]!;
+          if (args) urlListContainers.push(args);
+        }
+      }
 
-          if (
-            viewArg.type === "call" &&
-            (viewArg.childForFieldName("function")?.text.split(".").pop() === "include")
-          ) {
-            const incArgs = viewArg.childForFieldName("arguments");
-            const firstInc = incArgs ? getPyPosArgs(incArgs)[0] : undefined;
-            const modStr = firstInc ? unquotePyString(firstInc) : null;
-            entries.push({
-              routePath,
-              targetExpr: firstInc?.text ?? "",
-              isInclude: true,
-              includeModuleStr: modStr,
-              startLine: call.startPosition.row + 1,
-            });
-          } else {
-            entries.push({
-              routePath,
-              targetExpr: viewArg.text,
-              isInclude: false,
-              includeModuleStr: null,
-              startLine: call.startPosition.row + 1,
-            });
+      if (urlListContainers.length > 0) {
+        const entries: NonNullable<ReturnType<typeof djangoUrlsByFile.get>> =
+          djangoUrlsByFile.get(file.path) ?? [];
+        const unwrapUrlViewWrapper = (
+          node: Node,
+        ): {
+          targetExpr: string;
+          wrapperGuards: string[];
+          loginNotRequired: boolean;
+          unresolvedReason?: UnresolvedGuardReason;
+        } => {
+          const wGuards = new Set<string>();
+          let loginNotReq = false;
+          let cur = node;
+          for (let d = 0; d < 6; d++) {
+            if (cur.type !== "call") break;
+            const cFn = cur.childForFieldName("function");
+            const cArgs = cur.childForFieldName("arguments");
+            const cFnText = cFn?.text ?? "";
+            const cLeaf = cFnText.split(".").pop() ?? cFnText;
+            if (cLeaf === "as_view" || cLeaf === "include") break;
+            const pos = cArgs ? getPyPosArgs(cArgs) : [];
+            if (cLeaf === "login_not_required" && pos[0]) {
+              loginNotReq = true;
+              cur = pos[0];
+              continue;
+            }
+            if (
+              (DJANGO_GUARD_DECORATORS.has(cLeaf) ||
+                PY_EXPLICIT_AUTH_NAME_RE.test(cLeaf)) &&
+              pos[0]
+            ) {
+              wGuards.add(cLeaf);
+              cur = pos[0];
+              continue;
+            }
+            // Decorator call factory like `permission_required("x")(view)`
+            if (cFn?.type === "call" && pos[0]) {
+              const innerFnLeaf =
+                (cFn.childForFieldName("function")?.text ?? "").split(".").pop() ?? "";
+              if (
+                DJANGO_GUARD_DECORATORS.has(innerFnLeaf) ||
+                PY_EXPLICIT_AUTH_NAME_RE.test(innerFnLeaf)
+              ) {
+                wGuards.add(innerFnLeaf);
+                cur = pos[0];
+                continue;
+              }
+            }
+            if (cLeaf === "csrf_exempt" && pos[0]) {
+              cur = pos[0];
+              continue;
+            }
+            break;
+          }
+          return {
+            targetExpr: cur.text,
+            wrapperGuards: sortUtf8([...wGuards]),
+            loginNotRequired: loginNotReq,
+          };
+        };
+
+        for (const container of urlListContainers) {
+          for (const call of container.descendantsOfType("call")) {
+            if (!call) continue;
+            const fnText = call.childForFieldName("function")?.text ?? "";
+            const leaf = fnText.split(".").pop() ?? fnText;
+            if (leaf !== "path" && leaf !== "re_path" && leaf !== "url") continue;
+            const args = call.childForFieldName("arguments");
+            if (!args) continue;
+            const posArgs = getPyPosArgs(args);
+            if (posArgs.length < 2) continue;
+            const rawRoutePath = staticStrings.resolveStringExpr(file.path, posArgs[0]!);
+            if (rawRoutePath === null) continue;
+            const routePath = stripPyRegexAnchors(rawRoutePath);
+            const viewArg = posArgs[1]!;
+
+            if (
+              viewArg.type === "call" &&
+              viewArg.childForFieldName("function")?.text.split(".").pop() === "include"
+            ) {
+              const incArgs = viewArg.childForFieldName("arguments");
+              const firstInc = incArgs ? getPyPosArgs(incArgs)[0] : undefined;
+              // Handle `include((patterns, "namespace"))` or `include("app.urls")` or `include(router.urls)`
+              let modStr = firstInc ? unquotePyString(firstInc) : null;
+              let targetExpr = firstInc?.text ?? "";
+              if (!modStr && firstInc?.type === "tuple") {
+                const tupleFirst = firstInc.namedChildren.find((c): c is Node => c !== null);
+                if (tupleFirst) {
+                  modStr = unquotePyString(tupleFirst);
+                  targetExpr = tupleFirst.text;
+                }
+              }
+              entries.push({
+                routePath,
+                targetExpr,
+                isInclude: true,
+                includeModuleStr: modStr,
+                wrapperGuards: [],
+                loginNotRequiredWrapper: false,
+                startLine: call.startPosition.row + 1,
+              });
+            } else {
+              const unwrapped = unwrapUrlViewWrapper(viewArg);
+              entries.push({
+                routePath,
+                targetExpr: unwrapped.targetExpr,
+                isInclude: false,
+                includeModuleStr: null,
+                wrapperGuards: unwrapped.wrapperGuards,
+                loginNotRequiredWrapper: unwrapped.loginNotRequired,
+                ...(unwrapped.unresolvedReason
+                  ? { wrapperUnresolvedReason: unwrapped.unresolvedReason }
+                  : {}),
+                startLine: call.startPosition.row + 1,
+              });
+            }
           }
         }
         if (entries.length > 0) {
@@ -1253,14 +1857,12 @@ export class PythonLanguageAdapter implements LanguageAdapter {
       fromFile: string,
       targetExpr: string,
     ): PyRouterDecl | null => {
-      // Same-file router
       const localHit = routersByFileVar.get(`${fromFile}::${targetExpr}`);
       if (localHit) return localHit;
 
       const fileImports = importsByFile.get(fromFile);
       if (!fileImports) return null;
 
-      // Case 1: `items_router` imported via `from .items import router as items_router`
       const directBinding = fileImports.bindings.get(targetExpr);
       if (directBinding) {
         const modFile = resolvePyModulePath(
@@ -1276,7 +1878,6 @@ export class PythonLanguageAdapter implements LanguageAdapter {
         }
       }
 
-      // Case 2: `admin.router` where `from . import admin` or `import app.admin as admin`
       const parts = targetExpr.split(".");
       if (parts.length === 2) {
         const [modAlias, attrName] = parts as [string, string];
@@ -1313,7 +1914,9 @@ export class PythonLanguageAdapter implements LanguageAdapter {
     const emitPyRouterTree = (
       router: PyRouterDecl,
       accPrefix: string,
-      accGuards: readonly string[],
+      accDeps: ReadonlyArray<{ filePath: string; depRefs: readonly PyDepRef[] }>,
+      accDirectGuards: readonly string[],
+      inheritedUnparsedMw: boolean,
       visited: Set<string>,
     ): void => {
       const key = `${router.filePath}::${router.varName}`;
@@ -1322,13 +1925,65 @@ export class PythonLanguageAdapter implements LanguageAdapter {
       nextVisited.add(key);
 
       const curPrefix = joinRoutePath(accPrefix, router.prefix);
-      const curGuards = [...accGuards, ...router.guards];
+      const curDeps: Array<{ filePath: string; depRefs: readonly PyDepRef[] }> = [
+        ...accDeps,
+        ...(router.depRefs.length > 0
+          ? [{ filePath: router.filePath, depRefs: router.depRefs }]
+          : []),
+      ];
+
+      // Check Flask `@router.before_request` hooks on this router/app
+      const beforeHooks = flaskBeforeReqByRouterKey.get(key) ?? [];
+      const flaskHookGuards = beforeHooks.flatMap((h) => h.guards);
+      const hasUnparsedFlaskHook = beforeHooks.some((h) => h.isUnparsed);
+      const curDirectGuards = [...accDirectGuards, ...flaskHookGuards];
+      const curUnparsedMw =
+        inheritedUnparsedMw || router.hasUnparsedMiddleware || hasUnparsedFlaskHook;
 
       for (const rt of router.routes) {
         const fullPath = normalizeNonJsRouteParams(
           joinRoutePath(curPrefix, rt.path),
         );
         const routeId = `${rt.method} ${fullPath}::${rt.handlerSymbolId}`;
+
+        const allGuards = new Set<string>([...curDirectGuards, ...rt.directGuards]);
+        let unresolvedReason: UnresolvedGuardReason | undefined;
+
+        for (const depGroup of curDeps) {
+          const resolved = resolveDepRefsAndBareAliases(
+            depGroup.filePath,
+            depGroup.depRefs,
+            [],
+          );
+          for (const g of resolved.guards) allGuards.add(g);
+          if (!unresolvedReason && resolved.unresolvedReason) {
+            unresolvedReason = resolved.unresolvedReason;
+          }
+        }
+
+        const routeResolved = resolveDepRefsAndBareAliases(
+          router.filePath,
+          rt.depRefs,
+          rt.bareTypeRefs,
+        );
+        for (const g of routeResolved.guards) allGuards.add(g);
+        if (!unresolvedReason && routeResolved.unresolvedReason) {
+          unresolvedReason = routeResolved.unresolvedReason;
+        }
+
+        const sortedGuards = sortUtf8([...allGuards]);
+        let guardStatus: RouteGuardStatus = "verified_none";
+        let guardUnresolvedReason: UnresolvedGuardReason | undefined;
+        if (sortedGuards.length > 0) {
+          guardStatus = "resolved";
+        } else if (unresolvedReason) {
+          guardStatus = "unresolved_dynamic";
+          guardUnresolvedReason = unresolvedReason;
+        } else if (curUnparsedMw) {
+          guardStatus = "unresolved_dynamic";
+          guardUnresolvedReason = "global_filter_unparsed";
+        }
+
         entryPoints.push({
           route_id: routeId,
           framework: router.framework,
@@ -1338,7 +1993,11 @@ export class PythonLanguageAdapter implements LanguageAdapter {
           handler_symbol_id: rt.handlerSymbolId,
           start_line: rt.startLine,
           middlewares: [],
-          guards: sortUtf8([...new Set([...curGuards, ...rt.guards])]),
+          guards: sortedGuards,
+          guard_status: guardStatus,
+          ...(guardUnresolvedReason
+            ? { guard_unresolved_reason: guardUnresolvedReason }
+            : {}),
           validators: rt.validators,
           body_mode: rt.bodyMode,
         });
@@ -1347,20 +2006,28 @@ export class PythonLanguageAdapter implements LanguageAdapter {
       for (const mount of router.mounts) {
         const child = resolveTargetPyRouter(router.filePath, mount.targetExpr);
         if (!child) continue;
+        const nextDeps =
+          mount.depRefs.length > 0
+            ? [...curDeps, { filePath: router.filePath, depRefs: mount.depRefs }]
+            : curDeps;
         // Flask `register_blueprint(bp, url_prefix="/override")` overrides `bp.url_prefix` if provided
         if (child.framework === "flask" && mount.prefix !== null) {
           const overridden: PyRouterDecl = { ...child, prefix: "" };
           emitPyRouterTree(
             overridden,
             joinRoutePath(curPrefix, mount.prefix),
-            [...curGuards, ...mount.guards],
+            nextDeps,
+            curDirectGuards,
+            curUnparsedMw,
             nextVisited,
           );
         } else {
           emitPyRouterTree(
             child,
             joinRoutePath(curPrefix, mount.prefix ?? ""),
-            [...curGuards, ...mount.guards],
+            nextDeps,
+            curDirectGuards,
+            curUnparsedMw,
             nextVisited,
           );
         }
@@ -1370,10 +2037,10 @@ export class PythonLanguageAdapter implements LanguageAdapter {
     for (const r of allRouters) {
       const key = `${r.filePath}::${r.varName}`;
       if (mountedChildKeys.has(key)) continue;
-      emitPyRouterTree(r, "", [], new Set());
+      emitPyRouterTree(r, "", [], [], false, new Set());
     }
 
-    // Resolve Django `urlpatterns` with recursive `include()` chains
+    // Resolve Django `urlpatterns` with recursive `include()` chains & DRF routers
     const includedDjangoFiles = new Set<string>();
     const resolveDjangoIncludeFile = (
       fromFile: string,
@@ -1410,10 +2077,19 @@ export class PythonLanguageAdapter implements LanguageAdapter {
     const resolveDjangoHandler = (
       urlFile: string,
       expr: string,
-    ): { handlerId: string; filePath: string } => {
+    ): { handlerId: string; filePath: string; isUnresolvedImport: boolean } => {
       const cleaned = expr.replace(/\.as_view\(.*\)$/, "").trim();
       const parts = cleaned.split(".");
       const imps = importsByFile.get(urlFile);
+      const urlUnres = unresolvedLocalsByFile.get(urlFile);
+      const baseIdent = parts[0] ?? cleaned;
+      if (urlUnres?.has(baseIdent)) {
+        return {
+          handlerId: `${urlFile}::${cleaned}`,
+          filePath: urlFile,
+          isUnresolvedImport: true,
+        };
+      }
       if (parts.length === 2 && imps) {
         const [alias, symName] = parts as [string, string];
         const binding = imps.bindings.get(alias);
@@ -1425,7 +2101,11 @@ export class PythonLanguageAdapter implements LanguageAdapter {
             : binding.moduleSpec;
           const modFile = resolvePyModulePath(urlFile, spec, allFileSet);
           if (modFile) {
-            return { handlerId: `${modFile}::${symName}`, filePath: modFile };
+            return {
+              handlerId: `${modFile}::${symName}`,
+              filePath: modFile,
+              isUnresolvedImport: false,
+            };
           }
         }
       } else if (parts.length === 1 && imps) {
@@ -1436,11 +2116,16 @@ export class PythonLanguageAdapter implements LanguageAdapter {
             return {
               handlerId: `${modFile}::${binding.importedName}`,
               filePath: modFile,
+              isUnresolvedImport: false,
             };
           }
         }
       }
-      return { handlerId: `${urlFile}::${cleaned}`, filePath: urlFile };
+      return {
+        handlerId: `${urlFile}::${cleaned}`,
+        filePath: urlFile,
+        isUnresolvedImport: false,
+      };
     };
 
     const emitDjangoUrls = (
@@ -1455,6 +2140,76 @@ export class PythonLanguageAdapter implements LanguageAdapter {
       const entries = djangoUrlsByFile.get(urlFile) ?? [];
       for (const e of entries) {
         if (e.isInclude) {
+          // Support DRF `include(router.urls)`
+          if (e.targetExpr.endsWith(".urls")) {
+            const rName = e.targetExpr.slice(0, -".urls".length);
+            const drfRegs = drfRoutersByFileVar.get(`${urlFile}::${rName}`) ?? [];
+            const incPrefix = joinRoutePath(accPrefix, e.routePath);
+            for (const reg of drfRegs) {
+              const vs = resolveDjangoHandler(urlFile, reg.viewSetExpr);
+              const vsInfo = djangoViewInfoById.get(vs.handlerId);
+              const listPath = normalizeNonJsRouteParams(joinRoutePath(incPrefix, reg.prefix));
+              const detailPath = normalizeNonJsRouteParams(
+                joinRoutePath(listPath, "{pk}"),
+              );
+              const pairs: Array<{ method: string; p: string }> = [
+                { method: "GET", p: listPath },
+                { method: "POST", p: listPath },
+                { method: "GET", p: detailPath },
+                { method: "PUT", p: detailPath },
+                { method: "PATCH", p: detailPath },
+                { method: "DELETE", p: detailPath },
+              ];
+              for (const item of pairs) {
+                const effGuards = new Set<string>(vsInfo?.guards ?? []);
+                if (
+                  !vsInfo?.explicitAllowAny &&
+                  djangoSettings.drfDefaultPermissions.length > 0
+                ) {
+                  for (const g of djangoSettings.drfDefaultPermissions) {
+                    effGuards.add(`permission_classes:${g}`);
+                  }
+                }
+                const sorted = sortUtf8([...effGuards]);
+                let gStatus: RouteGuardStatus = "verified_none";
+                let gReason: UnresolvedGuardReason | undefined;
+                if (sorted.length > 0) gStatus = "resolved";
+                else if (vs.isUnresolvedImport) {
+                  gStatus = "unresolved_dynamic";
+                  gReason = "unresolved_import";
+                } else if (vsInfo?.unresolvedReason) {
+                  gStatus = "unresolved_dynamic";
+                  gReason = vsInfo.unresolvedReason;
+                } else if (
+                  !vsInfo?.explicitAllowAny &&
+                  djangoSettings.unparsedMiddlewares.length > 0
+                ) {
+                  gStatus = "unresolved_dynamic";
+                  gReason = "global_filter_unparsed";
+                }
+                entryPoints.push({
+                  route_id: `${item.method} ${item.p}::${vs.handlerId}`,
+                  framework: "django",
+                  method: item.method,
+                  path: item.p,
+                  file_path: vs.filePath,
+                  handler_symbol_id: vs.handlerId,
+                  start_line: reg.startLine,
+                  middlewares: [],
+                  guards: sorted,
+                  guard_status: gStatus,
+                  ...(gReason ? { guard_unresolved_reason: gReason } : {}),
+                  validators: [],
+                  body_mode:
+                    item.method === "POST" || item.method === "PUT" || item.method === "PATCH"
+                      ? (vsInfo?.bodyMode && vsInfo.bodyMode !== "none" ? vsInfo.bodyMode : "json")
+                      : "none",
+                });
+              }
+            }
+            continue;
+          }
+
           const target = resolveDjangoIncludeFile(
             urlFile,
             e.includeModuleStr,
@@ -1469,11 +2224,54 @@ export class PythonLanguageAdapter implements LanguageAdapter {
           }
           continue;
         }
+
         const fullPath = normalizeNonJsRouteParams(
           joinRoutePath(accPrefix, e.routePath),
         );
         const resolved = resolveDjangoHandler(urlFile, e.targetExpr);
-        const guards = djangoViewGuards.get(resolved.handlerId) ?? [];
+        const viewInfo = djangoViewInfoById.get(resolved.handlerId);
+
+        const effGuards = new Set<string>([
+          ...(viewInfo?.guards ?? []),
+          ...e.wrapperGuards,
+        ]);
+        const isOptedOut =
+          e.loginNotRequiredWrapper ||
+          (viewInfo?.loginNotRequired ?? false) ||
+          (viewInfo?.explicitAllowAny ?? false);
+
+        if (
+          viewInfo?.isDrfView &&
+          !viewInfo.explicitAllowAny &&
+          djangoSettings.drfDefaultPermissions.length > 0
+        ) {
+          for (const g of djangoSettings.drfDefaultPermissions) {
+            effGuards.add(`permission_classes:${g}`);
+          }
+        }
+        if (djangoSettings.hasLoginRequiredMiddleware && !isOptedOut) {
+          effGuards.add("LoginRequiredMiddleware");
+        }
+
+        const sortedGuards = sortUtf8([...effGuards]);
+        let guardStatus: RouteGuardStatus = "verified_none";
+        let guardUnresolvedReason: UnresolvedGuardReason | undefined;
+        if (sortedGuards.length > 0) {
+          guardStatus = "resolved";
+        } else if (resolved.isUnresolvedImport) {
+          guardStatus = "unresolved_dynamic";
+          guardUnresolvedReason = "unresolved_import";
+        } else if (e.wrapperUnresolvedReason) {
+          guardStatus = "unresolved_dynamic";
+          guardUnresolvedReason = e.wrapperUnresolvedReason;
+        } else if (viewInfo?.unresolvedReason) {
+          guardStatus = "unresolved_dynamic";
+          guardUnresolvedReason = viewInfo.unresolvedReason;
+        } else if (!isOptedOut && djangoSettings.unparsedMiddlewares.length > 0) {
+          guardStatus = "unresolved_dynamic";
+          guardUnresolvedReason = "global_filter_unparsed";
+        }
+
         entryPoints.push({
           route_id: `ANY ${fullPath}::${resolved.handlerId}`,
           framework: "django",
@@ -1483,9 +2281,13 @@ export class PythonLanguageAdapter implements LanguageAdapter {
           handler_symbol_id: resolved.handlerId,
           start_line: e.startLine,
           middlewares: [],
-          guards,
+          guards: sortedGuards,
+          guard_status: guardStatus,
+          ...(guardUnresolvedReason
+            ? { guard_unresolved_reason: guardUnresolvedReason }
+            : {}),
           validators: [],
-          body_mode: "none",
+          body_mode: viewInfo?.bodyMode ?? "none",
         });
       }
     };
@@ -1523,7 +2325,10 @@ export class PythonLanguageAdapter implements LanguageAdapter {
 
       if (base === "pyproject.toml") {
         const direct = parsePyprojectDirectDeps(file.readContent());
-        for (const d of direct) addDirectForDir(rootDir, d);
+        for (const d of direct) {
+          addDirectForDir(rootDir, d.name);
+          reqPinnedDeps.push({ name: d.name, version: d.version });
+        }
         if (!packagesByDir.has(rootDir)) {
           packagesByDir.set(rootDir, {
             root_dir: rootDir,
@@ -1537,9 +2342,7 @@ export class PythonLanguageAdapter implements LanguageAdapter {
         const reqs = parseRequirementsTxt(file.readContent());
         for (const r of reqs) {
           addDirectForDir(rootDir, r.name);
-          if (r.version) {
-            reqPinnedDeps.push({ name: r.name, version: r.version });
-          }
+          reqPinnedDeps.push({ name: r.name, version: r.version ?? "*" });
         }
         if (!packagesByDir.has(rootDir)) {
           packagesByDir.set(rootDir, {

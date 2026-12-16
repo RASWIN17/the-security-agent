@@ -1,5 +1,10 @@
 # Changelog — `@secplan/engine1-mapper`
 
+## Phase D (Schema `1.4.0`)
+
+- **Config & Environment Loader Inventory (`config_loaders[]`):** Added optional `config_loaders?: ConfigLoaderRecord[]` field to `structural-map.json` (preserving backwards-compatible `schema_version: "1.4.0"`, omitted when empty) plus `Config and Environment Loaders` section in `codebase-report.md`.
+- Extracted explicit dependency and AST code-pattern config/environment loaders across all 8 languages (`clap`, `figment`, `envy`, `dotenvy`, `viper`, `envconfig`, `caarlos0/env`, `godotenv`, `@ConfigurationProperties`, `@PropertySource`, `spring-boot-configuration-processor`, `pydantic-settings`, `python-dotenv`, `dynaconf`, `environs`, `IConfiguration`, `IOptions<T>`, `vlucas/phpdotenv`, `symfony/dotenv`, `figaro`, `anyway_config`, `Rails.application.config_for`, `dotenv`, `@t3-oss/env`, `envalid`, `convict`, `@nestjs/config`).
+
 ## 1.2.0 (Schema `1.2.0`)
 
 Additive precision & recall upgrade across all 13 Engine 1 tasks (`E1-01`–`E1-13`):

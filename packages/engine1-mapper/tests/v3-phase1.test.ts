@@ -263,8 +263,8 @@ describe("v3.1 Phase 1: Engine 2 Contract Fields (directives, packages, is_direc
 
     const { map } = await compileCodebaseMap(ws, { codeParser: sharedParser });
 
-    // 1. Schema version 1.2.0
-    expect(map.schema_version).toBe("1.2.0");
+    // 1. Schema version 1.4.0
+    expect(map.schema_version).toBe("1.4.0");
 
     // 2. Directives on files[]
     const fileByPath = new Map(map.files.map((f) => [f.path, f]));

@@ -153,7 +153,7 @@ describe("v3.1 Phase 2: Python Adapter (FastAPI, Flask, Django)", () => {
     const run1 = await compileCodebaseMap(ws, { codeParser: sharedParser });
     const run2 = await compileCodebaseMap(ws, { codeParser: sharedParser });
 
-    expect(run1.map.schema_version).toBe("1.2.0");
+    expect(run1.map.schema_version).toBe("1.4.0");
     expect(run2.map.structural_hash).toBe(run1.map.structural_hash);
 
     // Packages
@@ -418,7 +418,7 @@ describe("v3.1 Phase 2: Go Adapter (net/http, Gin, Echo, Chi, Fiber)", () => {
     const run1 = await compileCodebaseMap(ws, { codeParser: sharedParser });
     const run2 = await compileCodebaseMap(ws, { codeParser: sharedParser });
 
-    expect(run1.map.schema_version).toBe("1.2.0");
+    expect(run1.map.schema_version).toBe("1.4.0");
     expect(run2.map.structural_hash).toBe(run1.map.structural_hash);
 
     // Packages

@@ -312,6 +312,41 @@ function classifyDynamicImportResolution(
   return false;
 }
 
+function findOwningPackageForPath(
+  filePath: string,
+  packages: Engine1StructuralMap["packages"],
+): { root_dir: string; ecosystem: string; framework: string } | null {
+  const normFile = normalizeRepoFilePath(stripControlChars(filePath));
+  let best: { root_dir: string; ecosystem: string; framework: string } | null = null;
+  let bestLen = -1;
+  for (const pkg of packages) {
+    const rawRoot = normalizeRepoFilePath(stripControlChars(pkg.root_dir)).replace(/\/+$/, "");
+    const isRoot = rawRoot === "" || rawRoot === ".";
+    if (isRoot) {
+      if (bestLen < 0) {
+        best = {
+          root_dir: ".",
+          ecosystem: pkg.ecosystem,
+          framework: pkg.framework,
+        };
+        bestLen = 0;
+      }
+      continue;
+    }
+    if (normFile === rawRoot || normFile.startsWith(`${rawRoot}/`)) {
+      if (rawRoot.length > bestLen) {
+        best = {
+          root_dir: rawRoot,
+          ecosystem: pkg.ecosystem,
+          framework: pkg.framework,
+        };
+        bestLen = rawRoot.length;
+      }
+    }
+  }
+  return best;
+}
+
 /**
  * Extracts runtime-only Engine 1 blind spots (`warnings[]`) and aggregates
  * non-runtime blind spots by top-level directory (`non_runtime_summary`).
@@ -321,6 +356,7 @@ function classifyDynamicImportResolution(
 export function collectEngine1BlindSpotWarningsAndSummary(
   map: Engine1StructuralMap,
   getScopeForPath: (rawPath: string) => FileScope = buildScopeLookup(map),
+  overriddenRouteIds?: ReadonlySet<string>,
 ): {
   warnings: UnmappedSurfaceWarning[];
   non_runtime_summary: Record<string, number>;
@@ -413,6 +449,7 @@ export function collectEngine1BlindSpotWarningsAndSummary(
     }
     const src = stripControlChars(unres.src_path) || "unknown";
     const spec = stripControlChars(unres.specifier) || "unknown";
+    const reason = unres.reason ? stripControlChars(unres.reason) : "";
     warnings.push({
       code: "UNRESOLVED_IMPORT",
       source: src,
@@ -420,6 +457,7 @@ export function collectEngine1BlindSpotWarningsAndSummary(
         `Unresolved import specifier \`${spec}\` in structural map.`,
       ),
       severity: "warn",
+      ...(reason ? { reason } : {}),
     });
   }
 
@@ -436,6 +474,98 @@ export function collectEngine1BlindSpotWarningsAndSummary(
       message: stripControlChars(`File skipped by Engine 1 (reason: ${reason}).`),
       severity: "warn",
     });
+  }
+
+  // Surface unresolved dynamic route guards (`UNRESOLVED_DYNAMIC_GUARD`) with noise-control grouping:
+  // - `adapter_guard_pass_pending`: 1 summary warning per owning package (until Phase C completes that language).
+  // - Code-level unresolved reasons: per-route up to 25 routes per (file, reason), or 1 grouped file warning above 25.
+  const pendingByPackage = new Map<
+    string,
+    { root_dir: string; ecosystem: string; framework: string; count: number }
+  >();
+  const codeUnresolvedByFileReason = new Map<
+    string,
+    { filePath: string; reason: string; routeIds: string[] }
+  >();
+
+  for (const ep of map.entry_points) {
+    if (ep.guard_status !== "unresolved_dynamic") continue;
+    const cleanRouteId = stripControlChars(ep.route_id) || "unknown";
+    if (overriddenRouteIds?.has(cleanRouteId)) continue;
+    if (!isRuntimeFile(ep.file_path)) {
+      bumpNonRuntime(ep.file_path);
+      continue;
+    }
+    const cleanReason =
+      stripControlChars(ep.guard_unresolved_reason ?? "unresolved_dynamic").trim() ||
+      "unresolved_dynamic";
+    if (cleanReason === "adapter_guard_pass_pending") {
+      const owningPkg = findOwningPackageForPath(ep.file_path, map.packages);
+      const pkgKey = owningPkg
+        ? `${owningPkg.root_dir}\0${owningPkg.framework}\0${owningPkg.ecosystem}`
+        : `${getNonRuntimeDirBucket(ep.file_path)}\0unknown\0unknown`;
+      const existing = pendingByPackage.get(pkgKey);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        pendingByPackage.set(pkgKey, {
+          root_dir: owningPkg?.root_dir ?? getNonRuntimeDirBucket(ep.file_path),
+          ecosystem: owningPkg?.ecosystem ?? "unknown",
+          framework: owningPkg?.framework ?? stripControlChars(ep.framework),
+          count: 1,
+        });
+      }
+    } else {
+      const cleanFile =
+        normalizeRepoFilePath(stripControlChars(ep.file_path)) || "unknown";
+      const key = `${cleanFile}\0${cleanReason}`;
+      let bucket = codeUnresolvedByFileReason.get(key);
+      if (!bucket) {
+        bucket = { filePath: cleanFile, reason: cleanReason, routeIds: [] };
+        codeUnresolvedByFileReason.set(key, bucket);
+      }
+      bucket.routeIds.push(cleanRouteId);
+    }
+  }
+
+  for (const pkgEntry of pendingByPackage.values()) {
+    warnings.push({
+      code: "UNRESOLVED_DYNAMIC_GUARD",
+      source: stripControlChars(pkgEntry.root_dir) || ".",
+      reason: "adapter_guard_pass_pending",
+      message: stripControlChars(
+        `${pkgEntry.count} runtime route(s) in package \`${pkgEntry.root_dir}\` (${pkgEntry.framework}/${pkgEntry.ecosystem}) report guard_status \`unresolved_dynamic\` pending language adapter guard pass.`,
+      ),
+      severity: "warn",
+    });
+  }
+
+  const MAX_PER_FILE_ROUTE_GUARD_WARNINGS = 25;
+  for (const bucket of codeUnresolvedByFileReason.values()) {
+    const sortedIds = sortUniqueStrings(bucket.routeIds);
+    if (sortedIds.length > MAX_PER_FILE_ROUTE_GUARD_WARNINGS) {
+      warnings.push({
+        code: "UNRESOLVED_DYNAMIC_GUARD",
+        source: bucket.filePath,
+        reason: bucket.reason,
+        message: stripControlChars(
+          `${sortedIds.length} routes in \`${bucket.filePath}\` share guard_status \`unresolved_dynamic\` (${bucket.reason}).`,
+        ),
+        severity: "warn",
+      });
+    } else {
+      for (const routeId of sortedIds) {
+        warnings.push({
+          code: "UNRESOLVED_DYNAMIC_GUARD",
+          source: routeId,
+          reason: bucket.reason,
+          message: stripControlChars(
+            `Route \`${routeId}\` reports guard_status \`unresolved_dynamic\` (${bucket.reason}).`,
+          ),
+          severity: "warn",
+        });
+      }
+    }
   }
 
   const nonRuntimeSummary: Record<string, number> = {};
@@ -1026,9 +1156,15 @@ function buildTableMetadata(
   });
 }
 
+  const overriddenRouteIds = new Set<string>(
+    routeAuthClassifications
+      .filter((r) => r.class_source === "override")
+      .map((r) => r.route_id),
+  );
   const blindSpots = collectEngine1BlindSpotWarningsAndSummary(
     map,
     getScopeForPath,
+    overriddenRouteIds,
   );
   const tableMetadata = buildTableMetadata(map, tables, getScopeForPath);
 

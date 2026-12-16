@@ -1,11 +1,15 @@
 import path from "node:path";
 import type { Node, Tree } from "web-tree-sitter";
-import type { SqlColumn, SqlTable } from "../extractors/data.js";
-import type { HttpBodyMode, RouteEntryPoint } from "../extractors/routes.js";
+import type { SqlColumn } from "../extractors/data.js";
+import type {
+  HttpBodyMode,
+  RouteEntryPoint,
+  RouteGuardStatus,
+  UnresolvedGuardReason,
+} from "../extractors/routes.js";
 import {
   buildAstSkeleton,
   type ExtractedDecorator,
-  type ExtractedSymbol,
 } from "../extractors/symbols.js";
 import {
   hashContent,
@@ -19,11 +23,23 @@ import {
   normalizeNonJsRouteParams,
   type AdapterFileResult,
   type AdapterManifestResult,
+  type AdapterWorkspaceContext,
+  type AdapterWorkspaceFile,
   type Engine2DependencyRecord,
   type LanguageAdapter,
   type PackageRecord,
   type RepoFileInput,
+  type SymbolAuthFact,
 } from "./adapter.js";
+import {
+  extractAspNetGlobalAuthConfig,
+  extractCSharpNamespaceImportsRelationsAndFacts,
+  getCSharpAttrFirstStrArg,
+  getCSharpAttrName,
+  getCSharpDirectAttrs,
+  isCSharpExternalRef,
+  unquoteCSharpLiteral,
+} from "./csharp-helpers.js";
 import { extractRawSqlTargets } from "./sql-helpers.js";
 
 const ASPNET_HTTP_ATTRS: Record<string, string> = {
@@ -84,68 +100,11 @@ const CSHARP_HTTP_CLIENT_METHODS = new Set([
   "ExecutePostAsync",
 ]);
 
-function unquoteCSharpString(node: Node): string | null {
-  if (node.type === "string_literal") {
-    const content = node.namedChildren.find(
-      (c) => c?.type === "string_literal_content",
-    );
-    if (content) return content.text;
-    const t = node.text;
-    if (t.length >= 2 && t.startsWith('"') && t.endsWith('"')) {
-      return t.slice(1, -1);
-    }
-  } else if (node.type === "verbatim_string_literal") {
-    const t = node.text;
-    if (t.startsWith('@"') && t.endsWith('"') && t.length >= 3) {
-      return t.slice(2, -1).replace(/""/g, '"');
-    }
-  } else if (node.type === "raw_string_literal") {
-    const m = /^"{3,}([\s\S]*?)"{3,}$/.exec(node.text);
-    if (m && m[1] !== undefined) return m[1];
-  }
-  return null;
-}
-
 function toSnakeCase(name: string): string {
   return name
     .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
     .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
     .toLowerCase();
-}
-
-function getDirectAttributes(declNode: Node): Node[] {
-  const attrs: Node[] = [];
-  for (const child of declNode.namedChildren) {
-    if (!child || child.type !== "attribute_list") continue;
-    for (const attr of child.namedChildren) {
-      if (attr && attr.type === "attribute") {
-        attrs.push(attr);
-      }
-    }
-  }
-  return attrs;
-}
-
-function getAttrShortName(attr: Node): string {
-  const raw = attr.childForFieldName("name")?.text ?? "";
-  const leaf = raw.split(".").pop() ?? raw;
-  return leaf.endsWith("Attribute") ? leaf.slice(0, -"Attribute".length) : leaf;
-}
-
-function getAttrFirstStringArg(attr: Node): string | null {
-  const argList = attr.namedChildren.find(
-    (c) => c?.type === "attribute_argument_list",
-  );
-  if (!argList) return null;
-  for (const arg of argList.namedChildren) {
-    if (!arg || arg.type !== "attribute_argument") continue;
-    for (const sub of arg.namedChildren) {
-      if (!sub) continue;
-      const str = unquoteCSharpString(sub);
-      if (str !== null) return str;
-    }
-  }
-  return null;
 }
 
 function resolveControllerTokens(
@@ -182,17 +141,23 @@ function findEnclosingCSharpSymbolId(node: Node, filePath: string): string {
   return parts.length > 0 ? `${filePath}::${parts.join(".")}` : `${filePath}::<module>`;
 }
 
+const CSPROJ_TEST_PACKAGE_RE =
+  /^(?:Microsoft\.NET\.Test\.Sdk|xunit(?:\.|$)|NUnit(?:3TestAdapter|\.|(?=$))|MSTest(?:\.|$))/i;
+
 function parseCsproj(content: string): {
   isAspNet: boolean;
+  isTest: boolean;
   deps: Engine2DependencyRecord[];
 } {
   const stripped = normalizeLF(content).replace(/<!--[\s\S]*?-->/g, "");
   let isAspNet = /Sdk\s*=\s*["']Microsoft\.NET\.Sdk\.Web["']/i.test(stripped);
+  let isTest =
+    /<IsTestProject>\s*true\s*<\/IsTestProject>/i.test(stripped) ||
+    /\bSdk\s*=\s*["']MSTest\.Sdk(?:\/[^"']*)?["']/i.test(stripped);
 
   const deps: Engine2DependencyRecord[] = [];
   const seen = new Set<string>();
 
-  // Self-closing: <PackageReference Include="Dapper" Version="2.1.35" />
   const selfClosingRe = /<PackageReference\b([^>]*?)\/>/gi;
   for (const m of stripped.matchAll(selfClosingRe)) {
     const attrs = m[1] ?? "";
@@ -200,6 +165,7 @@ function parseCsproj(content: string): {
     const ver = /\bVersion\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1] ?? "managed";
     if (!inc) continue;
     if (inc.startsWith("Microsoft.AspNetCore")) isAspNet = true;
+    if (CSPROJ_TEST_PACKAGE_RE.test(inc)) isTest = true;
     const key = `${inc}\0${ver}`;
     if (!seen.has(key)) {
       seen.add(key);
@@ -207,7 +173,6 @@ function parseCsproj(content: string): {
     }
   }
 
-  // Element body: <PackageReference Include="..."><Version>...</Version></PackageReference>
   const blockRe = /<PackageReference\b([^>]*)>([\s\S]*?)<\/PackageReference>/gi;
   for (const m of stripped.matchAll(blockRe)) {
     const attrs = m[1] ?? "";
@@ -219,6 +184,7 @@ function parseCsproj(content: string): {
       "managed";
     if (!inc) continue;
     if (inc.startsWith("Microsoft.AspNetCore")) isAspNet = true;
+    if (CSPROJ_TEST_PACKAGE_RE.test(inc)) isTest = true;
     const key = `${inc}\0${ver}`;
     if (!seen.has(key)) {
       seen.add(key);
@@ -226,7 +192,7 @@ function parseCsproj(content: string): {
     }
   }
 
-  return { isAspNet, deps };
+  return { isAspNet, isTest, deps };
 }
 
 function parsePackagesLockJson(content: string): Engine2DependencyRecord[] {
@@ -277,19 +243,82 @@ function parsePackagesLockJson(content: string): Engine2DependencyRecord[] {
   return [...map.values()];
 }
 
+interface CSharpChainLink {
+  method: string;
+  rawMethodText: string;
+  targetObjText: string;
+  argExprs: Node[];
+  node: Node;
+}
+
+function getInvocationArgExprs(inv: Node): Node[] {
+  const args = inv.childForFieldName("arguments");
+  if (!args) return [];
+  const out: Node[] = [];
+  for (const arg of args.namedChildren) {
+    if (!arg) continue;
+    const inner =
+      arg.type === "argument"
+        ? arg.namedChildren.find((c): c is Node => c !== null)
+        : arg;
+    if (inner) out.push(inner);
+  }
+  return out;
+}
+
+function flattenCSharpFluentChain(expr: Node): CSharpChainLink[] {
+  const links: CSharpChainLink[] = [];
+  let cur: Node | null = expr;
+  while (cur?.type === "invocation_expression") {
+    const fn = cur.childForFieldName("function");
+    const argExprs = getInvocationArgExprs(cur);
+    if (fn?.type === "member_access_expression") {
+      const obj = fn.childForFieldName("expression");
+      const nameNode = fn.childForFieldName("name");
+      const rawMethod = nameNode?.text ?? "";
+      const method = rawMethod.split("<")[0] ?? rawMethod;
+      links.unshift({
+        method,
+        rawMethodText: rawMethod,
+        targetObjText: obj?.text ?? "",
+        argExprs,
+        node: cur,
+      });
+      cur = obj;
+    } else {
+      break;
+    }
+  }
+  return links;
+}
+
+function isCSharpTestFile(filePath: string, testProjectDirs: ReadonlySet<string>): boolean {
+  if (/(?:Tests?|Spec|Testing)\.cs$/i.test(filePath)) return true;
+  for (const td of testProjectDirs) {
+    if (td === ".") return true;
+    if (filePath === td || filePath.startsWith(`${td}/`)) return true;
+  }
+  return false;
+}
+
 /**
  * C# (`ASP.NET Core`) LanguageAdapter:
- * - Manifests: `*.csproj` (`PackageReference`, emitted `is_direct: true` when no lockfile), `packages.lock.json`
- * - Routes: `[Route]` + `[controller]` resolution + `[HttpGet/Post/Put/Delete/Patch]`, Minimal API `MapGroup(...)` + `MapGet/Post/Put/Delete/Patch`
- * - SQL/ORM: EF Core `DbSet<T>`, `[Table("...")]`, Dapper SQL
+ * - Manifests: `*.csproj` (`PackageReference`, emitted `is_direct: true` when no lockfile), `packages.lock.json`, `is_test` detection
+ * - Cross-file symbols & auth: CLR namespaces, `using` imports, inheritance & DI interface bindings,
+ *   class/method `[Authorize]` vs `[AllowAnonymous]` precedence, Minimal API `MapGroup` + chained `.RequireAuthorization()` / `.AllowAnonymous()`
+ *   including cross-file `RouteGroupBuilder` extension helpers (`orders.MapOrdersApiV1().RequireAuthorization()`),
+ *   global `FallbackPolicy` / `AuthorizeFilter` / `UseMiddleware<T>`, and tri-state `guard_status`
+ * - Routes: `[Route]` + `[controller]` + `[HttpGet/Post/Put/Delete/Patch]`, Minimal API `MapGroup` + `MapGet/Post/...`
+ * - SQL/ORM: EF Core `DbSet<T>`, `[Table("...")]`, Dapper SQL, EF `FromSqlRaw`
  * - Env vars: `Environment.GetEnvironmentVariable(...)`, `IConfiguration[...]`
- * - Outbound HTTP (`HttpClient`, `IHttpClientFactory`, `RestSharp`), `IFormFile`, `text/event-stream` / WebSockets
+ * - Outbound HTTP (`HttpClient`, `IHttpClientFactory`, `RestSharp`), `IFormFile`, `text/event-stream` / WebSockets / SignalR
  */
 export class CSharpLanguageAdapter implements LanguageAdapter {
   public readonly id = "csharp";
   public readonly languages = ["c_sharp"] as const;
   public readonly extensions = [".cs"] as const;
   public readonly authoritativeExtractor = true;
+  public readonly supportsVerifiedNoneGuards = true;
 
   public parseFile(
     ast: Tree | null,
@@ -301,7 +330,22 @@ export class CSharpLanguageAdapter implements LanguageAdapter {
 
     const root = ast.rootNode;
 
-    // Track variables typed as IConfiguration, HttpClient, IHttpClientFactory, RestClient
+    const relData = extractCSharpNamespaceImportsRelationsAndFacts(
+      root,
+      filePath,
+      findEnclosingCSharpSymbolId,
+    );
+    if (relData.namespaceName) {
+      res.namespace_decl = {
+        package_or_namespace: relData.namespaceName,
+        autoload_convention: "clr",
+      };
+    }
+    res.imports = relData.imports;
+    if (relData.typeRelations.length > 0) res.type_relations = relData.typeRelations;
+    res.call_sites = relData.callSites;
+    if (relData.authFacts.length > 0) res.symbol_auth_facts = relData.authFacts;
+
     const configVars = new Set<string>([
       "config",
       "_config",
@@ -309,7 +353,7 @@ export class CSharpLanguageAdapter implements LanguageAdapter {
       "_configuration",
       "Configuration",
     ]);
-    const httpVars = new Map<string, string>(); // varName -> sdk_package
+    const httpVars = new Map<string, string>();
     const hasRestSharpImport = root
       .descendantsOfType("using_directive")
       .some((u) => u?.text.includes("RestSharp") ?? false);
@@ -322,7 +366,6 @@ export class CSharpLanguageAdapter implements LanguageAdapter {
       }
     }
 
-    // Scan fields, parameters, and local variable declarations for types
     for (const decl of root.descendantsOfType([
       "field_declaration",
       "parameter",
@@ -364,7 +407,6 @@ export class CSharpLanguageAdapter implements LanguageAdapter {
         for (const n of varNames) httpVars.set(n, "RestSharp");
       }
 
-      // Check `var client = new HttpClient()` / `new RestClient(...)` / `factory.CreateClient(...)`
       if (decl.type === "variable_declaration") {
         for (const vd of decl.descendantsOfType("variable_declarator")) {
           if (!vd) continue;
@@ -380,7 +422,7 @@ export class CSharpLanguageAdapter implements LanguageAdapter {
       }
     }
 
-    // 1. Classes: symbols, [Table], EF Core DbSet<T>, ASP.NET Core Controller routes
+    // 1. Classes: symbols, [Table], EF Core DbSet<T>, SignalR Hubs
     const entityTableByClass = new Map<string, string>();
     const classes = root.descendantsOfType([
       "class_declaration",
@@ -393,9 +435,9 @@ export class CSharpLanguageAdapter implements LanguageAdapter {
       const clsName = cls.childForFieldName("name")?.text;
       if (!clsName) continue;
 
-      const attrs = getDirectAttributes(cls);
+      const attrs = getCSharpDirectAttrs(cls);
       const decorators: ExtractedDecorator[] = attrs.map((a) => ({
-        name: getAttrShortName(a),
+        name: getCSharpAttrName(a),
         raw_text: a.text,
         start_line: a.startPosition.row + 1,
         end_line: a.endPosition.row + 1,
@@ -421,10 +463,9 @@ export class CSharpLanguageAdapter implements LanguageAdapter {
 
       const body = cls.childForFieldName("body");
 
-      // `[Table("...")]` attribute -> SqlTable
-      const tableAttr = attrs.find((a) => getAttrShortName(a) === "Table");
+      const tableAttr = attrs.find((a) => getCSharpAttrName(a) === "Table");
       if (tableAttr) {
-        const tblName = getAttrFirstStringArg(tableAttr) ?? toSnakeCase(clsName);
+        const tblName = getCSharpAttrFirstStrArg(tableAttr) ?? toSnakeCase(clsName);
         entityTableByClass.set(clsName, tblName);
         const columns: SqlColumn[] = [];
         if (body) {
@@ -433,9 +474,9 @@ export class CSharpLanguageAdapter implements LanguageAdapter {
             const pName = prop.childForFieldName("name")?.text;
             const pType = prop.childForFieldName("type")?.text ?? "unknown";
             if (!pName) continue;
-            const pAttrs = getDirectAttributes(prop);
+            const pAttrs = getCSharpDirectAttrs(prop);
             const pk =
-              pAttrs.some((a) => getAttrShortName(a) === "Key") ||
+              pAttrs.some((a) => getCSharpAttrName(a) === "Key") ||
               pName === "Id" ||
               pName === `${clsName}Id`;
             columns.push({
@@ -456,7 +497,6 @@ export class CSharpLanguageAdapter implements LanguageAdapter {
         });
       }
 
-      // EF Core `DbSet<Entity>` properties inside DbContext classes
       if (body) {
         for (const prop of body.namedChildren) {
           if (!prop || prop.type !== "property_declaration") continue;
@@ -481,23 +521,10 @@ export class CSharpLanguageAdapter implements LanguageAdapter {
         }
       }
 
-      // SignalR Hub realtime signal
       const baseListText = cls.namedChildren.find((c) => c?.type === "base_list")?.text ?? "";
       if (/\bHub\b/.test(baseListText)) {
         res.hasRealtime = true;
       }
-
-      // Controller route prefix (`[Route("api/[controller]")]`) + class `[Authorize]`
-      const classRouteAttrs = attrs.filter((a) => getAttrShortName(a) === "Route");
-      const classPrefixes =
-        classRouteAttrs.length > 0
-          ? classRouteAttrs.map((a) =>
-              resolveControllerTokens(getAttrFirstStringArg(a) ?? "", clsName),
-            )
-          : [""];
-      const classGuards = attrs
-        .filter((a) => getAttrShortName(a) === "Authorize")
-        .map(() => "Authorize");
 
       if (!body) continue;
 
@@ -506,9 +533,9 @@ export class CSharpLanguageAdapter implements LanguageAdapter {
         const mName = member.childForFieldName("name")?.text;
         if (!mName) continue;
 
-        const mAttrs = getDirectAttributes(member);
+        const mAttrs = getCSharpDirectAttrs(member);
         const mDecorators: ExtractedDecorator[] = mAttrs.map((a) => ({
-          name: getAttrShortName(a),
+          name: getCSharpAttrName(a),
           raw_text: a.text,
           start_line: a.startPosition.row + 1,
           end_line: a.endPosition.row + 1,
@@ -533,200 +560,39 @@ export class CSharpLanguageAdapter implements LanguageAdapter {
           skeleton_hash: hashContent(mSkel),
         });
 
-        const methodGuards = [
-          ...classGuards,
-          ...mAttrs
-            .filter((a) => getAttrShortName(a) === "Authorize")
-            .map(() => "Authorize"),
-        ];
-
         const paramsNode = member.childForFieldName("parameters");
-        const isMultipartHandler =
+        if (
           (paramsNode?.text.includes("IFormFile") ?? false) ||
-          (paramsNode?.text.includes("FromForm") ?? false);
-        if (isMultipartHandler) res.hasMultipart = true;
-
-        const httpRouteDefs: Array<{ method: string; template: string }> = [];
-        let hasHttpAttr = false;
-        for (const a of mAttrs) {
-          const aName = getAttrShortName(a);
-          const mappedMethod = ASPNET_HTTP_ATTRS[aName];
-          if (mappedMethod) {
-            hasHttpAttr = true;
-            const tpl = getAttrFirstStringArg(a) ?? "";
-            httpRouteDefs.push({ method: mappedMethod, template: tpl });
-          }
-        }
-        if (!hasHttpAttr) {
-          for (const a of mAttrs) {
-            if (getAttrShortName(a) === "Route") {
-              httpRouteDefs.push({
-                method: "ANY",
-                template: getAttrFirstStringArg(a) ?? "",
-              });
-            }
-          }
-        }
-
-        const bodyMode: HttpBodyMode = isMultipartHandler ? "multipart" : "none";
-        for (const def of httpRouteDefs) {
-          const resolvedTpl = resolveControllerTokens(def.template, clsName, mName);
-          if (resolvedTpl.startsWith("/") || resolvedTpl.startsWith("~/")) {
-            const cleaned = resolvedTpl.startsWith("~/")
-              ? resolvedTpl.slice(1)
-              : resolvedTpl;
-            const fullPath = normalizeNonJsRouteParams(joinRoutePath("", cleaned));
-            res.entryPoints.push({
-              route_id: `${def.method} ${fullPath}::${methodSymbolId}`,
-              framework: "aspnet_core",
-              method: def.method,
-              path: fullPath,
-              file_path: filePath,
-              handler_symbol_id: methodSymbolId,
-              start_line: member.startPosition.row + 1,
-              middlewares: [],
-              guards: sortUtf8([...new Set(methodGuards)]),
-              validators: [],
-              body_mode: bodyMode,
-            });
-          } else {
-            for (const cp of classPrefixes) {
-              const fullPath = normalizeNonJsRouteParams(
-                joinRoutePath(cp, resolvedTpl),
-              );
-              res.entryPoints.push({
-                route_id: `${def.method} ${fullPath}::${methodSymbolId}`,
-                framework: "aspnet_core",
-                method: def.method,
-                path: fullPath,
-                file_path: filePath,
-                handler_symbol_id: methodSymbolId,
-                start_line: member.startPosition.row + 1,
-                middlewares: [],
-                guards: sortUtf8([...new Set(methodGuards)]),
-                validators: [],
-                body_mode: bodyMode,
-              });
-            }
-          }
+          (paramsNode?.text.includes("FromForm") ?? false)
+        ) {
+          res.hasMultipart = true;
         }
       }
     }
 
-    // 2. Minimal API route groups (`var admin = app.MapGroup("/admin")`) & endpoints (`admin.MapPost(...)`)
-    const minimalGroups = new Map<string, { prefix: string; guards: string[] }>([
-      ["app", { prefix: "", guards: [] }],
-      ["endpoints", { prefix: "", guards: [] }],
-      ["routes", { prefix: "", guards: [] }],
-    ]);
-
-    for (const vd of root.descendantsOfType("variable_declarator")) {
-      if (!vd) continue;
-      const varName = vd.childForFieldName("name")?.text;
-      if (!varName) continue;
-      const invs = vd.descendantsOfType("invocation_expression");
-      for (const inv of invs) {
-        if (!inv) continue;
-        const fn = inv.childForFieldName("function");
-        const args = inv.childForFieldName("arguments");
-        if (!fn || fn.type !== "member_access_expression" || !args) continue;
-        const mName = fn.childForFieldName("name")?.text;
-        if (mName !== "MapGroup") continue;
-        const parentObj = fn.childForFieldName("expression")?.text ?? "";
-        const firstArgNode = args.namedChildren[0]?.namedChildren[0];
-        const prefix = firstArgNode ? unquoteCSharpString(firstArgNode) : null;
-        if (prefix === null) continue;
-        const parentGroup = minimalGroups.get(parentObj) ?? {
-          prefix: "",
-          guards: [],
-        };
-        const guards = [...parentGroup.guards];
-        if (vd.text.includes("RequireAuthorization")) {
-          guards.push("RequireAuthorization");
-        }
-        minimalGroups.set(varName, {
-          prefix: joinRoutePath(parentGroup.prefix, prefix),
-          guards: sortUtf8([...new Set(guards)]),
-        });
-      }
-    }
-
-    // 3. Invocations: Minimal APIs, Environment.GetEnvironmentVariable, IConfiguration, Dapper SQL, HttpClient/RestSharp, WebSockets
+    // 2. Invocations: Environment.GetEnvironmentVariable, IConfiguration, Dapper/EF SQL, HttpClient/RestSharp, WebSockets
     for (const inv of root.descendantsOfType("invocation_expression")) {
       if (!inv) continue;
       const fn = inv.childForFieldName("function");
-      const args = inv.childForFieldName("arguments");
-      if (!fn || !args) continue;
+      if (!fn || fn.type !== "member_access_expression") continue;
 
-      const startLine = inv.startPosition.row + 1;
-      const enclosing = findEnclosingCSharpSymbolId(inv, filePath);
-      const argExprs: Node[] = [];
-      for (const arg of args.namedChildren) {
-        if (!arg) continue;
-        const inner =
-          arg.type === "argument"
-            ? arg.namedChildren.find((c): c is Node => c !== null)
-            : arg;
-        if (inner) argExprs.push(inner);
-      }
-
-      if (fn.type !== "member_access_expression") continue;
       const obj = fn.childForFieldName("expression");
       const nameNode = fn.childForFieldName("name");
       if (!obj || !nameNode) continue;
 
       const objText = obj.text;
-      // Strip generic type arguments from method name (e.g. `QueryAsync<User>` -> `QueryAsync`)
       const methodName = nameNode.text.split("<")[0] ?? nameNode.text;
+      const argExprs = getInvocationArgExprs(inv);
+      const startLine = inv.startPosition.row + 1;
+      const enclosing = findEnclosingCSharpSymbolId(inv, filePath);
 
-      // Minimal API `MapGet` / `MapPost` / `MapPut` / `MapDelete` / `MapPatch` / `Map`
-      const minimalMethod = MINIMAL_API_METHODS[methodName];
-      if (minimalMethod && argExprs.length >= 2) {
-        const groupInfo = minimalGroups.get(objText);
-        const routeTpl = unquoteCSharpString(argExprs[0]!);
-        if (groupInfo && routeTpl !== null) {
-          const fullPath = normalizeNonJsRouteParams(
-            joinRoutePath(groupInfo.prefix, routeTpl),
-          );
-          const handlerNode = argExprs[1]!;
-          const handlerId =
-            handlerNode.type === "identifier" ||
-            handlerNode.type === "member_access_expression"
-              ? `${filePath}::${handlerNode.text}`
-              : `${filePath}::<anonymous>@L${handlerNode.startPosition.row + 1}`;
-
-          const guards = [...groupInfo.guards];
-          if (inv.parent?.parent?.text.includes("RequireAuthorization")) {
-            guards.push("RequireAuthorization");
-          }
-          const isMultipart = handlerNode.text.includes("IFormFile");
-          if (isMultipart) res.hasMultipart = true;
-
-          res.entryPoints.push({
-            route_id: `${minimalMethod} ${fullPath}::${handlerId}`,
-            framework: "aspnet_core",
-            method: minimalMethod,
-            path: fullPath,
-            file_path: filePath,
-            handler_symbol_id: handlerId,
-            start_line: startLine,
-            middlewares: [],
-            guards: sortUtf8([...new Set(guards)]),
-            validators: [],
-            body_mode: isMultipart ? "multipart" : "none",
-          });
-          continue;
-        }
-      }
-
-      // `Environment.GetEnvironmentVariable(...)`
       if (
         (objText === "Environment" || objText === "System.Environment") &&
         methodName === "GetEnvironmentVariable"
       ) {
         const first = argExprs[0];
         if (first) {
-          const key = unquoteCSharpString(first);
+          const key = unquoteCSharpLiteral(first);
           if (key !== null) {
             res.envVars.push({ name: key, start_line: startLine });
           } else {
@@ -742,7 +608,6 @@ export class CSharpLanguageAdapter implements LanguageAdapter {
         continue;
       }
 
-      // `IConfiguration.GetValue<T>("KEY")` / `GetConnectionString("Default")` / `GetSection("KEY")`
       const objLeaf = objText.split(".").pop() ?? objText;
       if (
         (configVars.has(objLeaf) || objText.endsWith(".Configuration")) &&
@@ -752,7 +617,7 @@ export class CSharpLanguageAdapter implements LanguageAdapter {
       ) {
         const first = argExprs[0];
         if (first) {
-          const key = unquoteCSharpString(first);
+          const key = unquoteCSharpLiteral(first);
           if (key !== null) {
             res.envVars.push({ name: key, start_line: startLine });
           } else {
@@ -768,7 +633,6 @@ export class CSharpLanguageAdapter implements LanguageAdapter {
         continue;
       }
 
-      // WebSockets & Multipart methods
       if (
         methodName === "UseWebSockets" ||
         methodName === "AcceptWebSocketAsync" ||
@@ -780,7 +644,6 @@ export class CSharpLanguageAdapter implements LanguageAdapter {
         res.hasMultipart = true;
       }
 
-      // Outbound HTTP (`HttpClient`, `IHttpClientFactory`, `RestSharp`)
       const rootVar = objText.split(".")[0]?.replace(/^this\./, "") ?? "";
       const sdkPkg =
         httpVars.get(rootVar) ??
@@ -799,7 +662,6 @@ export class CSharpLanguageAdapter implements LanguageAdapter {
         });
       }
 
-      // Dapper / EF Core Raw SQL
       if (CSHARP_SQL_METHODS.has(methodName)) {
         const sqlNode = argExprs.find(
           (a) =>
@@ -807,11 +669,10 @@ export class CSharpLanguageAdapter implements LanguageAdapter {
             a.type === "verbatim_string_literal" ||
             a.type === "raw_string_literal",
         );
-        const rawSql = sqlNode ? unquoteCSharpString(sqlNode) : null;
+        const rawSql = sqlNode ? unquoteCSharpLiteral(sqlNode) : null;
         if (rawSql) {
           const targets = extractRawSqlTargets(rawSql);
-          const orm =
-            methodName.includes("SqlRaw") ? "ef_core" : "dapper";
+          const orm = methodName.includes("SqlRaw") ? "ef_core" : "dapper";
           for (const r of targets.reads) {
             res.directDbOperations.push({
               symbol_id: enclosing,
@@ -836,7 +697,7 @@ export class CSharpLanguageAdapter implements LanguageAdapter {
       }
     }
 
-    // 4. `IConfiguration["KEY"]` element access (static & dynamic)
+    // 3. `IConfiguration["KEY"]` element access
     for (const elem of root.descendantsOfType("element_access_expression")) {
       if (!elem) continue;
       const expr = elem.childForFieldName("expression");
@@ -853,7 +714,7 @@ export class CSharpLanguageAdapter implements LanguageAdapter {
           ? argNode.namedChildren.find((c): c is Node => c !== null)
           : argNode;
       if (!inner) continue;
-      const key = unquoteCSharpString(inner);
+      const key = unquoteCSharpLiteral(inner);
       const startLine = elem.startPosition.row + 1;
       if (key !== null) {
         res.envVars.push({ name: key, start_line: startLine });
@@ -868,14 +729,14 @@ export class CSharpLanguageAdapter implements LanguageAdapter {
       }
     }
 
-    // 5. String literals & object creations (`new HttpClient()`, `new RestClient()`, `text/event-stream`, `multipart/form-data`)
+    // 4. String literals & object creations
     for (const s of root.descendantsOfType([
       "string_literal",
       "verbatim_string_literal",
       "raw_string_literal",
     ])) {
       if (!s) continue;
-      const val = unquoteCSharpString(s);
+      const val = unquoteCSharpLiteral(s);
       if (val === null) continue;
       const lower = val.toLowerCase();
       if (lower.includes("text/event-stream")) res.hasRealtime = true;
@@ -900,6 +761,578 @@ export class CSharpLanguageAdapter implements LanguageAdapter {
     return res;
   }
 
+  public extractWorkspaceRoutes(
+    files: readonly AdapterWorkspaceFile[],
+    repoFiles: readonly RepoFileInput[] = [],
+    context?: AdapterWorkspaceContext,
+  ): RouteEntryPoint[] {
+    const symbolIndex = context?.symbolIndex;
+    const configGuardNames = new Set(
+      (context?.config?.auth_guards ?? []).map((g) => g.name),
+    );
+
+    // Identify test `.csproj` directories so test-project endpoints aren't emitted as production attack surface
+    const testProjectDirs = new Set<string>();
+    for (const rf of repoFiles) {
+      if (rf.path.toLowerCase().endsWith(".csproj")) {
+        const parsed = parseCsproj(rf.readContent());
+        if (parsed.isTest) {
+          const dir = path.posix.dirname(rf.path);
+          testProjectDirs.add(dir === "." ? "." : dir);
+        }
+      }
+    }
+
+    const runtimeFiles = files.filter((f) => !isCSharpTestFile(f.path, testProjectDirs));
+
+    // Index auth facts across middleware/filter classes
+    const authFactsByLeaf = new Map<string, SymbolAuthFact[]>();
+    const classAuthInfoBySymId = new Map<
+      string,
+      { authorizeLabels: string[]; allowAnonymous: boolean }
+    >();
+    const classMethodsByClassAndName = new Map<string, Map<string, string>>();
+
+    for (const file of runtimeFiles) {
+      const rel = extractCSharpNamespaceImportsRelationsAndFacts(
+        file.tree.rootNode,
+        file.path,
+        findEnclosingCSharpSymbolId,
+      );
+      for (const f of rel.authFacts) {
+        const leaf = f.symbol_id.split("::").pop()?.split(".")[0] ?? "";
+        if (leaf) {
+          const list = authFactsByLeaf.get(leaf) ?? [];
+          list.push(f);
+          authFactsByLeaf.set(leaf, list);
+        }
+      }
+      for (const cls of file.tree.rootNode.descendantsOfType([
+        "class_declaration",
+        "record_declaration",
+      ])) {
+        if (!cls) continue;
+        const cName = cls.childForFieldName("name")?.text;
+        if (!cName) continue;
+        const cSymId = `${file.path}::${cName}`;
+        const attrs = getCSharpDirectAttrs(cls);
+        const allowAnon = attrs.some((a) => getCSharpAttrName(a) === "AllowAnonymous");
+        const authLabels: string[] = [];
+        for (const a of attrs) {
+          if (getCSharpAttrName(a) === "Authorize") {
+            const p = getCSharpAttrFirstStrArg(a);
+            authLabels.push("Authorize");
+            if (p) authLabels.push(`Authorize:${p}`);
+          }
+        }
+        classAuthInfoBySymId.set(cSymId, {
+          authorizeLabels: authLabels,
+          allowAnonymous: allowAnon,
+        });
+
+        const body = cls.childForFieldName("body");
+        if (body) {
+          const mMap = new Map<string, string>();
+          for (const m of body.namedChildren) {
+            if (m?.type === "method_declaration") {
+              const mn = m.childForFieldName("name")?.text;
+              if (mn) mMap.set(mn, `${file.path}::${cName}.${mn}`);
+            }
+          }
+          classMethodsByClassAndName.set(cSymId, mMap);
+        }
+      }
+    }
+
+    const globalAuth = extractAspNetGlobalAuthConfig(
+      runtimeFiles.map((f) => ({ path: f.path, rootNode: f.tree.rootNode })),
+    );
+    const activeGlobalGuards: string[] = [];
+    if (globalAuth.hasFallbackRequireAuth) activeGlobalGuards.push("FallbackPolicy");
+    if (globalAuth.hasGlobalAuthorizeFilter) activeGlobalGuards.push("AuthorizeFilter");
+    for (const mw of globalAuth.globalMiddlewareGuards) {
+      const hits = authFactsByLeaf.get(mw) ?? [];
+      if (hits.some((f) => f.has_cred_read && f.has_unauth_outcome) || configGuardNames.has(mw)) {
+        activeGlobalGuards.push(mw);
+      }
+    }
+
+    // Track caller-side modifiers attached to Minimal API extension methods (`orders.MapOrdersApiV1().RequireAuthorization()`)
+    const callerModifiersByMethodName = new Map<
+      string,
+      { reqAuthGuards: string[]; allowAnon: boolean; unresolvedFilter: boolean }
+    >();
+    const mapExtensionCallNames = new Set<string>();
+    for (const file of runtimeFiles) {
+      for (const m of file.tree.rootNode.descendantsOfType("method_declaration")) {
+        if (!m) continue;
+        const mn = m.childForFieldName("name")?.text;
+        const pText = m.childForFieldName("parameters")?.text ?? "";
+        if (mn && /\bIEndpointRouteBuilder\b/.test(pText)) {
+          mapExtensionCallNames.add(mn);
+        }
+      }
+    }
+
+    const applyChainAuthModifiers = (
+      links: readonly CSharpChainLink[],
+      startIdx: number,
+      baseGuards: string[],
+      baseAllowAnon: boolean,
+    ): { guards: string[]; allowAnon: boolean; hasEndpointFilter: boolean } => {
+      const guards = [...baseGuards];
+      let allowAnon = baseAllowAnon;
+      let hasEndpointFilter = false;
+      for (let i = startIdx; i < links.length; i++) {
+        const l = links[i]!;
+        if (l.method === "RequireAuthorization") {
+          allowAnon = false;
+          guards.push("RequireAuthorization");
+          for (const a of l.argExprs) {
+            const p = unquoteCSharpLiteral(a);
+            if (p) guards.push(`RequireAuthorization:${p}`);
+          }
+        } else if (l.method === "AllowAnonymous") {
+          allowAnon = true;
+          for (let j = guards.length - 1; j >= 0; j--) {
+            if (guards[j]!.startsWith("RequireAuthorization")) {
+              guards.splice(j, 1);
+            }
+          }
+        } else if (l.method === "AddEndpointFilter") {
+          const gen = /\bAddEndpointFilter<\s*([^>\s]+)\s*>/.exec(l.rawMethodText)?.[1];
+          const leaf = gen?.split(".").pop();
+          const hits = leaf ? (authFactsByLeaf.get(leaf) ?? []) : [];
+          if (hits.some((f) => f.has_cred_read && f.has_unauth_outcome)) {
+            guards.push(leaf!);
+          } else {
+            hasEndpointFilter = true;
+          }
+        }
+      }
+      return {
+        guards: sortUtf8([...new Set(guards)]),
+        allowAnon,
+        hasEndpointFilter,
+      };
+    };
+
+    for (const file of runtimeFiles) {
+      for (const st of file.tree.rootNode.descendantsOfType("expression_statement")) {
+        if (!st) continue;
+        const topInv = st.namedChildren.find((c) => c?.type === "invocation_expression");
+        if (!topInv) continue;
+        const links = flattenCSharpFluentChain(topInv);
+        for (let i = 0; i < links.length; i++) {
+          const l = links[i]!;
+          if (!mapExtensionCallNames.has(l.method)) continue;
+          const mod = applyChainAuthModifiers(links, i + 1, [], false);
+          const existing = callerModifiersByMethodName.get(l.method) ?? {
+            reqAuthGuards: [],
+            allowAnon: false,
+            unresolvedFilter: false,
+          };
+          callerModifiersByMethodName.set(l.method, {
+            reqAuthGuards: [...existing.reqAuthGuards, ...mod.guards],
+            allowAnon: existing.allowAnon || mod.allowAnon,
+            unresolvedFilter: existing.unresolvedFilter || mod.hasEndpointFilter,
+          });
+        }
+      }
+    }
+
+    const routesById = new Map<string, RouteEntryPoint>();
+
+    for (const file of runtimeFiles) {
+      const root = file.tree.rootNode;
+
+      // 1. MVC Controllers
+      for (const cls of root.descendantsOfType([
+        "class_declaration",
+        "record_declaration",
+      ])) {
+        if (!cls) continue;
+        const clsName = cls.childForFieldName("name")?.text;
+        const body = cls.childForFieldName("body");
+        if (!clsName || !body) continue;
+
+        const clsSymbolId = `${file.path}::${clsName}`;
+        const attrs = getCSharpDirectAttrs(cls);
+        const classRouteAttrs = attrs.filter((a) => getCSharpAttrName(a) === "Route");
+        const classPrefixes =
+          classRouteAttrs.length > 0
+            ? classRouteAttrs.map((a) =>
+                resolveControllerTokens(getCSharpAttrFirstStrArg(a) ?? "", clsName),
+              )
+            : [""];
+
+        // Inherit `[Authorize]` / `[AllowAnonymous]` across controller hierarchy via WorkspaceSymbolIndex
+        let inheritedGuards: string[] = [];
+        let inheritedAllowAnon = false;
+        let unresolvedAncestor = false;
+        if (symbolIndex) {
+          const chain = symbolIndex.resolveInheritanceChain(clsSymbolId);
+          for (const anc of [...chain.ancestors].reverse()) {
+            const ancInfo = classAuthInfoBySymId.get(anc.symbol_id);
+            if (ancInfo) {
+              if (ancInfo.allowAnonymous) {
+                inheritedAllowAnon = true;
+                inheritedGuards = [];
+              } else {
+                inheritedAllowAnon = false;
+                inheritedGuards.push(...ancInfo.authorizeLabels);
+              }
+            }
+          }
+          if (chain.has_unresolved_ancestor) {
+            const nonExt = chain.unresolved_refs.filter((r) => !isCSharpExternalRef(r));
+            if (nonExt.length > 0) unresolvedAncestor = true;
+          }
+        }
+
+        const ownClassInfo = classAuthInfoBySymId.get(clsSymbolId);
+        let effClassGuards = ownClassInfo?.allowAnonymous
+          ? []
+          : [
+              ...inheritedGuards,
+              ...(ownClassInfo?.authorizeLabels ?? []),
+            ];
+        let effClassAllowAnon = ownClassInfo?.allowAnonymous ?? inheritedAllowAnon;
+        if (!effClassAllowAnon && ownClassInfo && ownClassInfo.authorizeLabels.length > 0) {
+          effClassAllowAnon = false;
+        }
+
+        for (const member of body.namedChildren) {
+          if (!member || member.type !== "method_declaration") continue;
+          const mName = member.childForFieldName("name")?.text;
+          if (!mName) continue;
+          const methodSymbolId = `${file.path}::${clsName}.${mName}`;
+          const mAttrs = getCSharpDirectAttrs(member);
+
+          const mAllowAnon = mAttrs.some((a) => getCSharpAttrName(a) === "AllowAnonymous");
+          const mAuthLabels: string[] = [];
+          for (const a of mAttrs) {
+            if (getCSharpAttrName(a) === "Authorize") {
+              const p = getCSharpAttrFirstStrArg(a);
+              mAuthLabels.push("Authorize");
+              if (p) mAuthLabels.push(`Authorize:${p}`);
+            }
+          }
+
+          const httpRouteDefs: Array<{ method: string; template: string }> = [];
+          let hasHttpAttr = false;
+          for (const a of mAttrs) {
+            const aName = getCSharpAttrName(a);
+            const mappedMethod = ASPNET_HTTP_ATTRS[aName];
+            if (mappedMethod) {
+              hasHttpAttr = true;
+              httpRouteDefs.push({
+                method: mappedMethod,
+                template: getCSharpAttrFirstStrArg(a) ?? "",
+              });
+            }
+          }
+          if (!hasHttpAttr) {
+            for (const a of mAttrs) {
+              if (getCSharpAttrName(a) === "Route") {
+                httpRouteDefs.push({
+                  method: "ANY",
+                  template: getCSharpAttrFirstStrArg(a) ?? "",
+                });
+              }
+            }
+          }
+          if (httpRouteDefs.length === 0) continue;
+
+          const paramsText = member.childForFieldName("parameters")?.text ?? "";
+          const isMultipart =
+            paramsText.includes("IFormFile") || paramsText.includes("FromForm");
+          const isJson = paramsText.includes("FromBody");
+          const bodyMode: HttpBodyMode = isMultipart
+            ? "multipart"
+            : isJson
+              ? "json"
+              : "none";
+
+          const allowAnonFinal = mAllowAnon || (effClassAllowAnon && mAuthLabels.length === 0);
+          const finalGuards = allowAnonFinal
+            ? []
+            : sortUtf8([
+                ...new Set([...effClassGuards, ...mAuthLabels, ...activeGlobalGuards]),
+              ]);
+
+          let guardStatus: RouteGuardStatus = "verified_none";
+          let guardUnresolvedReason: UnresolvedGuardReason | undefined;
+          if (finalGuards.length > 0) {
+            guardStatus = "resolved";
+          } else if (!allowAnonFinal && globalAuth.hasUnparsedAuthConfig) {
+            guardStatus = "unresolved_dynamic";
+            guardUnresolvedReason = "global_filter_unparsed";
+          } else if (unresolvedAncestor) {
+            guardStatus = "unresolved_dynamic";
+            guardUnresolvedReason = "unresolved_superclass_or_concern";
+          }
+
+          for (const def of httpRouteDefs) {
+            const resolvedTpl = resolveControllerTokens(def.template, clsName, mName);
+            const targetPaths =
+              resolvedTpl.startsWith("/") || resolvedTpl.startsWith("~/")
+                ? [
+                    normalizeNonJsRouteParams(
+                      joinRoutePath(
+                        "",
+                        resolvedTpl.startsWith("~/") ? resolvedTpl.slice(1) : resolvedTpl,
+                      ),
+                    ),
+                  ]
+                : classPrefixes.map((cp) =>
+                    normalizeNonJsRouteParams(joinRoutePath(cp, resolvedTpl)),
+                  );
+
+            for (const fullPath of targetPaths) {
+              const routeId = `${def.method} ${fullPath}::${methodSymbolId}`;
+              if (!routesById.has(routeId)) {
+                routesById.set(routeId, {
+                  route_id: routeId,
+                  framework: "aspnet_core",
+                  method: def.method,
+                  path: fullPath,
+                  file_path: file.path,
+                  handler_symbol_id: methodSymbolId,
+                  start_line: member.startPosition.row + 1,
+                  middlewares: sortUtf8([...globalAuth.globalMiddlewareGuards]),
+                  guards: finalGuards,
+                  guard_status: guardStatus,
+                  ...(guardUnresolvedReason
+                    ? { guard_unresolved_reason: guardUnresolvedReason }
+                    : {}),
+                  validators: [],
+                  body_mode: bodyMode,
+                });
+              }
+            }
+          }
+        }
+      }
+
+      // 2. Minimal API route groups & endpoints (`MapGroup`, `MapGet`, extension helper methods `MapX`)
+      interface MinimalGroupState {
+        prefix: string;
+        guards: string[];
+        allowAnon: boolean;
+        hasDynamicFilter: boolean;
+      }
+
+      const fileMinimalGroups = new Map<string, MinimalGroupState>([
+        ["app", { prefix: "", guards: [], allowAnon: false, hasDynamicFilter: false }],
+        ["endpoints", { prefix: "", guards: [], allowAnon: false, hasDynamicFilter: false }],
+        ["routes", { prefix: "", guards: [], allowAnon: false, hasDynamicFilter: false }],
+      ]);
+
+      // Track variable chains `var admin = app.MapGroup("/admin").RequireAuthorization();`
+      for (const vd of root.descendantsOfType("variable_declarator")) {
+        if (!vd) continue;
+        const varName = vd.childForFieldName("name")?.text;
+        if (!varName) continue;
+        const initInv = vd.namedChildren.find(
+          (c) => c?.type === "invocation_expression",
+        );
+        if (!initInv) continue;
+
+        const links = flattenCSharpFluentChain(initInv);
+        if (links.some((l) => l.method === "NewVersionedApi") && !links.some((l) => l.method === "MapGroup")) {
+          const baseIdx = links.findIndex((l) => l.method === "NewVersionedApi");
+          const mod = applyChainAuthModifiers(links, baseIdx + 1, [], false);
+          fileMinimalGroups.set(varName, {
+            prefix: "",
+            guards: mod.guards,
+            allowAnon: mod.allowAnon,
+            hasDynamicFilter: mod.hasEndpointFilter,
+          });
+          continue;
+        }
+        for (let i = 0; i < links.length; i++) {
+          const l = links[i]!;
+          if (l.method !== "MapGroup") continue;
+          const prefixArg = l.argExprs[0];
+          const prefix = prefixArg ? unquoteCSharpLiteral(prefixArg) : null;
+          if (prefix === null) continue;
+          const parentState = fileMinimalGroups.get(l.targetObjText) ?? {
+            prefix: "",
+            guards: [],
+            allowAnon: false,
+            hasDynamicFilter: false,
+          };
+          const mod = applyChainAuthModifiers(
+            links,
+            i + 1,
+            parentState.guards,
+            parentState.allowAnon,
+          );
+          fileMinimalGroups.set(varName, {
+            prefix: joinRoutePath(parentState.prefix, prefix),
+            guards: mod.guards,
+            allowAnon: mod.allowAnon,
+            hasDynamicFilter: parentState.hasDynamicFilter || mod.hasEndpointFilter,
+          });
+        }
+      }
+
+      // Map statements `api.MapGet("/items", GetAllItems).RequireAuthorization()`
+      for (const st of root.descendantsOfType("expression_statement")) {
+        if (!st) continue;
+        const topInv = st.namedChildren.find((c) => c?.type === "invocation_expression");
+        if (!topInv) continue;
+        const links = flattenCSharpFluentChain(topInv);
+
+        // Determine enclosing static MapX helper caller modifiers (e.g. `orders.MapOrdersApiV1().RequireAuthorization()` in Program.cs)
+        let enclosingExtMod:
+          | { reqAuthGuards: string[]; allowAnon: boolean; unresolvedFilter: boolean }
+          | undefined;
+        let enclosingClsName = "";
+        let cur: Node | null = st.parent;
+        while (cur) {
+          if (cur.type === "method_declaration" && !enclosingExtMod) {
+            const mn = cur.childForFieldName("name")?.text;
+            if (mn && callerModifiersByMethodName.has(mn)) {
+              enclosingExtMod = callerModifiersByMethodName.get(mn);
+            }
+          }
+          if (
+            (cur.type === "class_declaration" || cur.type === "record_declaration") &&
+            !enclosingClsName
+          ) {
+            enclosingClsName = cur.childForFieldName("name")?.text ?? "";
+          }
+          cur = cur.parent;
+        }
+
+        // Handle inline chains like `app.MapGroup("/v1").MapGet("/pub", ...).AllowAnonymous();`
+        let inlineGroupPrefix = "";
+        let inlineGroupGuards: string[] = [];
+        let inlineGroupAllowAnon = false;
+        let inlineHasFilter = false;
+
+        for (let i = 0; i < links.length; i++) {
+          const l = links[i]!;
+          if (l.method === "MapGroup") {
+            const prefix = l.argExprs[0] ? unquoteCSharpLiteral(l.argExprs[0]) : null;
+            if (prefix !== null) {
+              const parentState = fileMinimalGroups.get(l.targetObjText);
+              inlineGroupPrefix = joinRoutePath(parentState?.prefix ?? "", prefix);
+              inlineGroupGuards = [...(parentState?.guards ?? [])];
+              inlineGroupAllowAnon = parentState?.allowAnon ?? false;
+              inlineHasFilter = parentState?.hasDynamicFilter ?? false;
+            }
+            continue;
+          }
+
+          if (l.method === "RequireAuthorization") {
+            inlineGroupAllowAnon = false;
+            inlineGroupGuards.push("RequireAuthorization");
+            continue;
+          }
+          if (l.method === "AllowAnonymous") {
+            inlineGroupAllowAnon = true;
+            inlineGroupGuards = [];
+            continue;
+          }
+
+          const httpMethod = MINIMAL_API_METHODS[l.method];
+          if (!httpMethod || l.argExprs.length < 2) continue;
+
+          const baseState = fileMinimalGroups.get(l.targetObjText) ?? {
+            prefix: inlineGroupPrefix,
+            guards: inlineGroupGuards,
+            allowAnon: inlineGroupAllowAnon,
+            hasDynamicFilter: inlineHasFilter,
+          };
+          const routeTpl = unquoteCSharpLiteral(l.argExprs[0]!);
+          if (routeTpl === null) continue;
+
+          const fullPath = normalizeNonJsRouteParams(
+            joinRoutePath(baseState.prefix || inlineGroupPrefix, routeTpl),
+          );
+
+          const startGuards = [
+            ...baseState.guards,
+            ...(enclosingExtMod?.allowAnon ? [] : (enclosingExtMod?.reqAuthGuards ?? [])),
+          ];
+          const mod = applyChainAuthModifiers(
+            links,
+            i + 1,
+            startGuards,
+            baseState.allowAnon || (enclosingExtMod?.allowAnon ?? false),
+          );
+
+          const handlerNode = l.argExprs[1]!;
+          let handlerId = `${file.path}::<anonymous>@L${handlerNode.startPosition.row + 1}`;
+          if (handlerNode.type === "identifier" && enclosingClsName) {
+            const resolvedSym = classMethodsByClassAndName
+              .get(`${file.path}::${enclosingClsName}`)
+              ?.get(handlerNode.text);
+            handlerId =
+              resolvedSym ?? `${file.path}::${enclosingClsName}.${handlerNode.text}`;
+          } else if (
+            handlerNode.type === "identifier" ||
+            handlerNode.type === "member_access_expression"
+          ) {
+            handlerId = `${file.path}::${handlerNode.text}`;
+          }
+
+          const allowAnonFinal = mod.allowAnon;
+          const finalGuards = allowAnonFinal
+            ? []
+            : sortUtf8([...new Set([...mod.guards, ...activeGlobalGuards])]);
+
+          let guardStatus: RouteGuardStatus = "verified_none";
+          let guardUnresolvedReason: UnresolvedGuardReason | undefined;
+          if (finalGuards.length > 0) {
+            guardStatus = "resolved";
+          } else if (
+            !allowAnonFinal &&
+            (baseState.hasDynamicFilter ||
+              mod.hasEndpointFilter ||
+              enclosingExtMod?.unresolvedFilter ||
+              globalAuth.hasUnparsedAuthConfig)
+          ) {
+            guardStatus = "unresolved_dynamic";
+            guardUnresolvedReason = globalAuth.hasUnparsedAuthConfig
+              ? "global_filter_unparsed"
+              : "dynamic_wrapper_or_middleware";
+          }
+
+          const isMultipart = handlerNode.text.includes("IFormFile");
+          const routeId = `${httpMethod} ${fullPath}::${handlerId}`;
+          if (!routesById.has(routeId)) {
+            routesById.set(routeId, {
+              route_id: routeId,
+              framework: "aspnet_core",
+              method: httpMethod,
+              path: fullPath,
+              file_path: file.path,
+              handler_symbol_id: handlerId,
+              start_line: l.node.startPosition.row + 1,
+              middlewares: sortUtf8([...globalAuth.globalMiddlewareGuards]),
+              guards: finalGuards,
+              guard_status: guardStatus,
+              ...(guardUnresolvedReason
+                ? { guard_unresolved_reason: guardUnresolvedReason }
+                : {}),
+              validators: [],
+              body_mode: isMultipart ? "multipart" : "none",
+            });
+          }
+          break;
+        }
+      }
+    }
+
+    return [...routesById.values()].sort((a, b) =>
+      utf8Compare(a.route_id, b.route_id),
+    );
+  }
+
   public parseManifests(repoFiles: readonly RepoFileInput[]): AdapterManifestResult {
     const packagesByDir = new Map<string, PackageRecord>();
     const depMap = new Map<string, Engine2DependencyRecord>();
@@ -915,10 +1348,17 @@ export class CSharpLanguageAdapter implements LanguageAdapter {
         lockByDir.set(rootDir, parsePackagesLockJson(file.readContent()));
       } else if (base.toLowerCase().endsWith(".csproj")) {
         const parsed = parseCsproj(file.readContent());
+        const prevPkg = packagesByDir.get(rootDir);
+        const framework =
+          parsed.isAspNet || prevPkg?.framework === "aspnet_core"
+            ? "aspnet_core"
+            : "unknown";
+        const isTest = parsed.isTest || prevPkg?.is_test === true;
         packagesByDir.set(rootDir, {
           root_dir: rootDir,
           ecosystem: "nuget",
-          framework: parsed.isAspNet ? "aspnet_core" : "unknown",
+          framework,
+          ...(isTest ? { is_test: true } : {}),
         });
         const existing = csprojDepsByDir.get(rootDir) ?? [];
         existing.push(...parsed.deps);
@@ -941,7 +1381,6 @@ export class CSharpLanguageAdapter implements LanguageAdapter {
           }
         }
       } else {
-        // No NuGet lockfile: emit manifest PackageReference deps directly with `is_direct: true`
         for (const d of csprojDeps) {
           const key = `nuget\0${d.name}\0${d.version}`;
           if (!depMap.has(key)) depMap.set(key, d);
@@ -949,7 +1388,6 @@ export class CSharpLanguageAdapter implements LanguageAdapter {
       }
     }
 
-    // Include any standalone packages.lock.json without adjacent .csproj
     for (const [rootDir, lockDeps] of lockByDir.entries()) {
       if (csprojDepsByDir.has(rootDir)) continue;
       for (const ld of lockDeps) {

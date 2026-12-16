@@ -484,9 +484,9 @@ check("V6: fixtures/mini-app detects all synthetic patterns across both engines 
 
 console.log("=== V8 SCHEMA & LEGACY 1.1.0 COMPATIBILITY ===");
 
-check("V8: Output validates against ArchitectureOutputSchema 4.5.0 & Engine 2 runs on 1.1.0 baseline with warning", () => {
-  assert.equal(curMap.schema_version, "1.2.0");
-  assert.equal(curArch.schema_version, "4.5.0");
+check("V8: Output validates against ArchitectureOutputSchema 4.7.0 & Engine 2 runs on 1.1.0 baseline with warning", () => {
+  assert.equal(curMap.schema_version, "1.4.0");
+  assert.equal(curArch.schema_version, "4.7.0");
   const validated = ArchitectureOutputSchema.safeParse(curArch);
   assert.equal(validated.success, true);
 

@@ -183,7 +183,9 @@ export function renderArchitectureMarkdown(output: ArchitectureOutput): string {
       const sourceText =
         r.class_source === "override"
           ? `\`override\`${r.override_reason ? ` (${escapeMarkdown(r.override_reason)})` : ""}`
-          : "default";
+          : r.review_status === "needs_review"
+            ? `default (\`needs_review\`: \`${escapeMarkdown(r.review_reason ?? "unresolved_dynamic")}\`)`
+            : "default";
       lines.push(
         `| ${escapeMarkdown(r.route_id)} | ${escapeMarkdown(r.method)} | ${escapeMarkdown(r.raw_path)} | ${escapeMarkdown(r.normalized_path)} | \`${r.auth_class}\` | ${sourceText} |`,
       );
@@ -308,6 +310,21 @@ export function renderArchitectureMarkdown(output: ArchitectureOutput): string {
           `| \`${escapeMarkdown(tbl.dialect)}\` | ${escapeMarkdown(tbl.name)} | \`${String(tbl.rls.enabled)}\` | ${tbl.rls.policy_count} | \`${escapeMarkdown(tbl.rls.pattern)}\` | ${clientsText} |`,
         );
       }
+    }
+    lines.push("");
+  }
+
+  // Config & Environment Loaders Inventory
+  const configLoaders = output.config_loaders ?? [];
+  if (configLoaders.length > 0) {
+    lines.push(`## 9. Config & Environment Loaders Inventory (${configLoaders.length})`);
+    lines.push("");
+    lines.push("| Ecosystem | Loader | Detection Source | File | Line | Binding Target |");
+    lines.push("| --- | --- | --- | --- | --- | --- |");
+    for (const cl of configLoaders) {
+      lines.push(
+        `| \`${escapeMarkdown(cl.ecosystem)}\` | \`${escapeMarkdown(cl.loader)}\` | \`${cl.detection_source}\` | ${escapeMarkdown(cl.file_path)} | ${cl.start_line} | ${cl.binding_target ? escapeMarkdown(cl.binding_target) : "—"} |`,
+      );
     }
     lines.push("");
   }

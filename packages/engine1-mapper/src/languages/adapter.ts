@@ -55,6 +55,7 @@ export interface PackageRecord {
   root_dir: string;
   ecosystem: PackageEcosystem;
   framework: PackageFramework;
+  is_test?: boolean;
 }
 
 export interface Engine2DependencyRecord {
@@ -70,11 +71,74 @@ export interface AdapterEnvVarOccurrence {
   start_line?: number;
 }
 
+export type TypeRelationKind =
+  | "extends"
+  | "implements"
+  | "includes_concern"
+  | "trait_impl";
+
+export interface ExtractedTypeRelation {
+  child_symbol_id: string;
+  parent_ref: string;
+  relation: TypeRelationKind;
+  file_path: string;
+  start_line: number;
+}
+
+export type ValueAliasKind =
+  | "type_alias"
+  | "const_binding"
+  | "di_binding"
+  | "middleware_alias";
+
+export interface ExtractedValueAlias {
+  symbol_id: string;
+  file_path: string;
+  name: string;
+  exported: boolean;
+  kind: ValueAliasKind;
+  target_refs: string[];
+  auth_primitive?: string;
+  has_cred_read?: boolean;
+  has_unauth_outcome?: boolean;
+  start_line: number;
+}
+
+export type AutoloadConvention =
+  | "zeitwerk"
+  | "psr4"
+  | "jvm"
+  | "clr"
+  | "rust_mod";
+
+export interface ExtractedNamespaceDecl {
+  package_or_namespace: string;
+  autoload_convention?: AutoloadConvention;
+}
+
+export interface SymbolAuthFact {
+  symbol_id: string;
+  auth_primitive?: string;
+  has_cred_read?: boolean;
+  has_unauth_outcome?: boolean;
+  dep_refs?: string[];
+}
+
+export interface AdapterWorkspaceContext {
+  symbolIndex?: import("../symbols/workspace-symbol-index.js").WorkspaceSymbolIndex;
+  config?: import("../config.js").Engine1Config;
+  unresolvedImports?: readonly import("../cache.js").UnresolvedImportRow[];
+}
+
 export interface AdapterFileResult {
   symbols: ExtractedSymbol[];
   imports: ExtractedImport[];
   exports: ExtractedExport[];
   call_sites: ExtractedCallSite[];
+  type_relations?: ExtractedTypeRelation[];
+  value_aliases?: ExtractedValueAlias[];
+  namespace_decl?: ExtractedNamespaceDecl;
+  symbol_auth_facts?: SymbolAuthFact[];
   entryPoints: RouteEntryPoint[];
   envVars: AdapterEnvVarOccurrence[];
   dynamicEnvLookups: DynamicEnvLookup[];
@@ -119,6 +183,13 @@ export interface LanguageAdapter {
    * manifests, multipart/realtime signals, etc.
    */
   readonly authoritativeExtractor?: boolean;
+  /**
+   * When true, routes in this language with `guards.length === 0` and zero
+   * unresolved wrappers/middlewares/superclasses/global filters are emitted as
+   * `guard_status: "verified_none"`. Kept false until the language's dedicated
+   * Phase C route + guard oracle passes at >= 99%.
+   */
+  readonly supportsVerifiedNoneGuards?: boolean;
   parseFile(
     ast: Tree | null,
     source: string,
@@ -131,6 +202,7 @@ export interface LanguageAdapter {
   extractWorkspaceRoutes?(
     files: readonly AdapterWorkspaceFile[],
     repoFiles?: readonly RepoFileInput[],
+    context?: AdapterWorkspaceContext,
   ): RouteEntryPoint[];
 }
 

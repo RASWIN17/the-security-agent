@@ -11,6 +11,7 @@ import {
   type RouteAuthClassification,
   type SqlTableTarget,
   type TargetScope,
+  type ConfigLoaderInventoryItem,
 } from "../schemas/architecture-output.js";
 import {
   getEngine1CompatibilityWarnings,
@@ -57,6 +58,7 @@ import {
   sortStrings,
   sortUniqueStrings,
   sortUnmappedSurfaceWarnings,
+  sortConfigLoaders,
 } from "../utils/hash.js";
 import { UNTRUSTED_DATA_NOTICE, stripControlChars } from "../utils/sanitize.js";
 
@@ -359,7 +361,12 @@ function buildOsCommandSinks(
     const guards = sortUniqueStrings(
       (ep.guards ?? []).map(stripControlChars).filter(Boolean),
     );
-    const guard_status = guards.length > 0 ? "guarded" : "unguarded";
+    const guard_status: OsCommandSinkTarget["guard_status"] =
+      guards.length > 0
+        ? "guarded"
+        : ep.guard_status === "unresolved_dynamic"
+          ? "unresolved_dynamic"
+          : "unguarded";
     const touchedTables = extractRouteTouchedTables(ep);
 
     for (const call of ep.os_command_calls) {
@@ -1147,6 +1154,32 @@ export function compileSecurityArchitecture(
     loaded.map.schema_version,
   );
 
+  const configLoaderDedup = new Map<string, ConfigLoaderInventoryItem>();
+  for (const cl of loaded.map.config_loaders ?? []) {
+    const scope = features.file_scopes.get(cl.file_path);
+    if (scope === "non_runtime") continue;
+    const item: ConfigLoaderInventoryItem = {
+      loader: stripControlChars(cl.loader),
+      ecosystem: stripControlChars(cl.ecosystem),
+      file_path: stripControlChars(cl.file_path),
+      start_line: cl.start_line,
+      detection_source: cl.detection_source,
+      ...(cl.binding_target !== undefined
+        ? { binding_target: stripControlChars(cl.binding_target) }
+        : {}),
+    };
+    const key = [
+      item.ecosystem,
+      item.loader,
+      item.detection_source,
+      item.file_path,
+      String(item.start_line),
+      item.binding_target ?? "",
+    ].join("\0");
+    if (!configLoaderDedup.has(key)) configLoaderDedup.set(key, item);
+  }
+  const configLoaders = sortConfigLoaders([...configLoaderDedup.values()]);
+
   const draftWithoutHash = {
     schema_version: ARCHITECTURE_SCHEMA_VERSION,
     untrusted_data_notice: UNTRUSTED_DATA_NOTICE,
@@ -1159,6 +1192,7 @@ export function compileSecurityArchitecture(
     unmapped_surface_warnings: allWarnings,
     non_runtime_summary: features.non_runtime_summary,
     non_runtime_env_vars: features.non_runtime_env_vars,
+    ...(configLoaders.length > 0 ? { config_loaders: configLoaders } : {}),
     ...(compatibilityWarnings.length > 0
       ? { compatibility_warnings: sortStrings(compatibilityWarnings) }
       : {}),

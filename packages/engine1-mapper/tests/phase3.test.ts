@@ -282,7 +282,7 @@ describe("Phase 3: Cyclic Barrels, Namespace/Default Call Graph & Opaque Edges",
     const graph = await buildWorkspaceGraph(ws, { codeParser: sharedParser });
 
     expect(graph.unresolved_imports).toEqual([
-      { src_path: "src/loader.ts", specifier: "./does-not-exist" },
+      { src_path: "src/loader.ts", specifier: "./does-not-exist", reason: "missing_local_target" },
     ]);
 
     expect(graph.opaque_edges).toEqual([
@@ -344,7 +344,7 @@ describe("Phase 3: Native Python & Go Module Resolution", () => {
 
     // `os` is stdlib (not unresolved); `.missing_mod` IS unresolved
     expect(graph.unresolved_imports).toEqual([
-      { src_path: "app/routes.py", specifier: ".missing_mod" },
+      { src_path: "app/routes.py", specifier: ".missing_mod", reason: "missing_local_target" },
     ]);
 
     expect(graph.file_edges).toEqual([
@@ -401,7 +401,7 @@ describe("Phase 3: Native Python & Go Module Resolution", () => {
 
     // `fmt` is stdlib; internal missing package IS unresolved
     expect(graph.unresolved_imports).toEqual([
-      { src_path: "cmd/main.go", specifier: "example.com/acme/internal/missing" },
+      { src_path: "cmd/main.go", specifier: "example.com/acme/internal/missing", reason: "missing_local_target" },
     ]);
 
     // Edges exist to BOTH .go files in internal/auth
@@ -458,7 +458,7 @@ describe("Phase 3: Full Incremental === Clean Build Parity", () => {
     // Build 1: Initial build
     const initial = await buildWorkspaceGraph(ws, { codeParser: sharedParser });
     expect(initial.unresolved_imports).toEqual([
-      { src_path: "src/a.ts", specifier: "./helper" },
+      { src_path: "src/a.ts", specifier: "./helper", reason: "missing_local_target" },
     ]);
     expect(initial.file_edges).toEqual([
       { src_path: "src/a.ts", dst_path: "src/deleted.ts" },
@@ -492,7 +492,7 @@ describe("Phase 3: Full Incremental === Clean Build Parity", () => {
       { src_path: "src/a.ts", dst_path: "src/helper.ts" },
     ]);
     expect(incremental.unresolved_imports).toEqual([
-      { src_path: "src/a.ts", specifier: "./deleted" },
+      { src_path: "src/a.ts", specifier: "./deleted", reason: "missing_local_target" },
     ]);
     expect(incremental.call_graph).toEqual(
       expect.arrayContaining([

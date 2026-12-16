@@ -59,6 +59,19 @@ export interface ReexportOrigin {
   export: string;
 }
 
+export type RouteGuardStatus =
+  | "resolved"
+  | "verified_none"
+  | "unresolved_dynamic";
+
+export type UnresolvedGuardReason =
+  | "unresolved_import"
+  | "dynamic_wrapper_or_middleware"
+  | "ambiguous_dispatch"
+  | "unresolved_superclass_or_concern"
+  | "global_filter_unparsed"
+  | "adapter_guard_pass_pending";
+
 export interface RouteEntryPoint {
   route_id: string;
   framework: FrameworkKind;
@@ -70,6 +83,8 @@ export interface RouteEntryPoint {
   middlewares: string[];
   guards: string[];
   guard_details?: RouteGuardDetail[];
+  guard_status?: RouteGuardStatus;
+  guard_unresolved_reason?: UnresolvedGuardReason;
   validators: string[];
   body_mode: HttpBodyMode;
   body_modes?: string[];
@@ -429,7 +444,11 @@ function extractValidatorsFromNode(
   return sortUtf8([...found]);
 }
 
-function extractBodyGuardsFromNode(node: Node, language: SupportedLanguage): string[] {
+function extractBodyGuardsFromNode(
+  node: Node,
+  language: SupportedLanguage,
+  unresolvedLocals?: ReadonlySet<string>,
+): string[] {
   const found = new Set<string>();
   const cursor = node.walk();
   try {
@@ -442,11 +461,14 @@ function extractBodyGuardsFromNode(node: Node, language: SupportedLanguage): str
       ) {
         const fn = cur.childForFieldName("function");
         if (fn) {
-          const matchedAuth = matchInHandlerAuthGuard(fn.text);
-          if (matchedAuth) {
-            found.add(matchedAuth);
-          } else if (isGuardName(fn.text)) {
-            found.add(fn.text);
+          const baseId = fn.text.split(/[.([]/)[0]?.trim() ?? "";
+          if (!baseId || !unresolvedLocals?.has(baseId)) {
+            const matchedAuth = matchInHandlerAuthGuard(fn.text);
+            if (matchedAuth) {
+              found.add(matchedAuth);
+            } else if (isGuardName(fn.text)) {
+              found.add(fn.text);
+            }
           }
         }
       } else if (language === "python" && cur.type === "call") {
@@ -624,16 +646,42 @@ function collectPydanticModels(rootNode: Node): Set<string> {
   return models;
 }
 
+const BENIGN_EXPRESS_MIDDLEWARE_NAMES = new Set([
+  "cors",
+  "helmet",
+  "compression",
+  "morgan",
+  "pinoHttp",
+  "pino",
+  "cookieParser",
+  "serveStatic",
+  "static",
+  "methodOverride",
+  "responseTime",
+  "hpp",
+  "nocache",
+  "rateLimit",
+  "expressRateLimit",
+  "slowDown",
+  "urlencoded",
+  "json",
+  "raw",
+  "text",
+]);
+
 function unwrapGuardWrappers(
   exprNode: Node,
   knownValidatorVars: ReadonlySet<string>,
+  unresolvedLocals?: ReadonlySet<string>,
 ): {
   innerNode: Node;
   guards: string[];
   validators: string[];
+  unrecognizedWrappers: string[];
 } {
   const guards: string[] = [];
   const validators: string[] = [];
+  const unrecognizedWrappers: string[] = [];
   let current = exprNode;
 
   for (let depth = 0; depth < 12; depth++) {
@@ -643,8 +691,17 @@ function unwrapGuardWrappers(
     if (!fn || !args) break;
 
     const fnName = fn.text;
+    const baseFnId = fnName.split(/[.([]/)[0]?.trim() ?? "";
     const namedArgs = args.namedChildren.filter((c): c is Node => c !== null);
-    if (namedArgs.length === 0) break;
+    if (namedArgs.length === 0) {
+      unrecognizedWrappers.push(fnName || "<dynamic>");
+      break;
+    }
+
+    if (baseFnId && unresolvedLocals?.has(baseFnId)) {
+      unrecognizedWrappers.push(fnName || "<dynamic>");
+      break;
+    }
 
     if (isGuardName(fnName)) {
       guards.push(fnName);
@@ -665,21 +722,31 @@ function unwrapGuardWrappers(
         continue;
       }
     }
+    unrecognizedWrappers.push(fnName || "<dynamic>");
     break;
   }
 
-  return { innerNode: current, guards, validators };
+  return { innerNode: current, guards, validators, unrecognizedWrappers };
+}
+
+interface ParsedJsMiddleware {
+  label: string;
+  isGuard: boolean;
+  inlineGuards?: string[];
+  bodyMode: HttpBodyMode | null;
+  validators: string[];
+  unresolvedReason?: "unresolved_import" | "dynamic_wrapper_or_middleware";
 }
 
 interface JsRouterInfo {
   filePath: string;
   varName: string;
   framework: "express" | "fastify";
-  middlewares: Array<{ label: string; isGuard: boolean; bodyMode: HttpBodyMode | null; validators: string[] }>;
+  middlewares: ParsedJsMiddleware[];
   mounts: Array<{
     prefix: string;
     targetVarName: string;
-    middlewares: Array<{ label: string; isGuard: boolean; bodyMode: HttpBodyMode | null; validators: string[] }>;
+    middlewares: ParsedJsMiddleware[];
   }>;
   routes: Array<{
     method: string;
@@ -687,7 +754,8 @@ interface JsRouterInfo {
     handlerSymbolId: string;
     handlerGuards: string[];
     handlerValidators: string[];
-    middlewares: Array<{ label: string; isGuard: boolean; bodyMode: HttpBodyMode | null; validators: string[] }>;
+    handlerUnresolvedReason?: "unresolved_import" | "dynamic_wrapper_or_middleware";
+    middlewares: ParsedJsMiddleware[];
     startLine: number;
   }>;
 }
@@ -821,6 +889,68 @@ function extractPagesBodyParserDisabled(rootNode: Node): boolean {
  * Extracts HTTP entry points, Next.js proxy/middleware, auth guards, and input validators
  * across Express, Fastify, Next.js, FastAPI, Flask, Django, and Go (`net/http`, Gin).
  */
+function compileNextMatcherToRegex(matcher: string): RegExp | null {
+  const trimmed = matcher.trim();
+  if (!trimmed) return null;
+  try {
+    // If matcher already uses raw regex groups like `/((?!_next/static|favicon.ico).*)`
+    if (trimmed.includes("(") && !trimmed.includes(":")) {
+      return new RegExp(`^${trimmed}$`);
+    }
+    const segs = trimmed.split("/");
+    const regexSegs: string[] = [];
+    for (let i = 0; i < segs.length; i++) {
+      const seg = segs[i]!;
+      if (i === 0 && seg === "") continue;
+      if (seg.startsWith(":") && seg.endsWith("*")) {
+        // Zero or more trailing segments (`:path*`)
+        regexSegs.push("(?:\\/.*)?");
+        continue;
+      }
+      if (seg.startsWith(":") && seg.endsWith("+")) {
+        regexSegs.push("\\/.+");
+        continue;
+      }
+      if (seg.startsWith(":") && seg.endsWith("?")) {
+        regexSegs.push("(?:\\/[^/]+)?");
+        continue;
+      }
+      if (seg.startsWith(":")) {
+        regexSegs.push("\\/[^/]+");
+        continue;
+      }
+      const escaped = seg.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      regexSegs.push(`\\/${escaped}`);
+    }
+    const body = regexSegs.length === 0 ? "\\/" : regexSegs.join("");
+    return new RegExp(`^${body}$`);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Checks whether any Next.js `middleware.ts` / `proxy.ts` record potentially
+ * intercepts `routePath`. Fails closed (`true`) when `matchers` is empty
+ * (Next.js default runs on all routes) or when a matcher regex is unparseable.
+ */
+export function doesNextMiddlewareCoverRoute(
+  routePath: string,
+  nextMiddlewares: readonly NextMiddlewareRecord[],
+): boolean {
+  if (nextMiddlewares.length === 0) return false;
+  const cleanPath = routePath.startsWith("/") ? routePath : `/${routePath}`;
+  for (const mw of nextMiddlewares) {
+    if (mw.matchers.length === 0) return true;
+    for (const m of mw.matchers) {
+      const re = compileNextMatcherToRegex(m);
+      if (!re) return true;
+      if (re.test(cleanPath)) return true;
+    }
+  }
+  return false;
+}
+
 export interface ExtractRoutesOptions {
   config?: Engine1Config;
   readSource?: (relPath: string) => string;
@@ -858,6 +988,55 @@ export async function extractRoutesAndGuards(
   const nextMiddlewares: NextMiddlewareRecord[] = [];
   const warnings: MapWarning[] = [];
 
+  const unresSpecsByFile = new Map<string, Set<string>>();
+  for (const u of graph.unresolved_imports) {
+    let set = unresSpecsByFile.get(u.src_path);
+    if (!set) {
+      set = new Set();
+      unresSpecsByFile.set(u.src_path, set);
+    }
+    set.add(u.specifier);
+  }
+  const unresolvedLocalsByFile = new Map<string, Set<string>>();
+  const unresolvedReexportsByFile = new Map<string, Set<string>>();
+  for (const pf of graph.parsed_files) {
+    const specs = unresSpecsByFile.get(pf.path);
+    if (!specs || specs.size === 0) continue;
+    const locals = new Set<string>();
+    const reexps = new Set<string>();
+    for (const imp of pf.imports) {
+      if (!imp.specifier || !specs.has(imp.specifier)) continue;
+      if (imp.local_name) locals.add(imp.local_name);
+      if (imp.imported_name && imp.imported_name !== "*") {
+        locals.add(imp.imported_name);
+      }
+      if (
+        imp.kind === "reexport_named" ||
+        imp.kind === "export_all" ||
+        imp.kind === "export_namespace"
+      ) {
+        reexps.add(imp.local_name ?? imp.imported_name ?? "*");
+      }
+    }
+    if (locals.size > 0) unresolvedLocalsByFile.set(pf.path, locals);
+    if (reexps.size > 0) unresolvedReexportsByFile.set(pf.path, reexps);
+  }
+
+  function classifyUnrecognizedWrappers(
+    filePath: string,
+    wrappers: readonly string[],
+  ): "unresolved_import" | "dynamic_wrapper_or_middleware" | undefined {
+    if (wrappers.length === 0) return undefined;
+    const unresLocals = unresolvedLocalsByFile.get(filePath);
+    for (const w of wrappers) {
+      const base = w.split(/[.([]/)[0]?.trim() ?? "";
+      if (base && unresLocals?.has(base)) {
+        return "unresolved_import";
+      }
+    }
+    return "dynamic_wrapper_or_middleware";
+  }
+
   // Per-file JS/TS export index for Next.js App Router re-export resolution (E1-05)
   interface JsLocalHandlerDef {
     symbolId: string;
@@ -865,6 +1044,7 @@ export async function extractRoutesAndGuards(
     validators: string[];
     bodyMode: HttpBodyMode;
     startLine: number;
+    unresolvedReason?: "unresolved_import" | "dynamic_wrapper_or_middleware";
   }
 
   interface JsExportHop {
@@ -1129,20 +1309,32 @@ export async function extractRoutesAndGuards(
               expSymbolByExportedName.get(exportedName) ??
               (localName ? findLocalSymId(localName) : `${pf.path}::${exportedName}`);
 
+            let unresolvedReason:
+              | "unresolved_import"
+              | "dynamic_wrapper_or_middleware"
+              | undefined;
+
+            const pfUnresolvedLocals = unresolvedLocalsByFile.get(pf.path);
             if (
               exprOrDecl.type === "function_declaration" ||
               exprOrDecl.type === "generator_function_declaration"
             ) {
-              for (const g of extractBodyGuardsFromNode(exprOrDecl, pf.language)) guards.add(g);
+              for (const g of extractBodyGuardsFromNode(exprOrDecl, pf.language, pfUnresolvedLocals)) {
+                guards.add(g);
+              }
               for (const v of extractValidatorsFromNode(exprOrDecl, pf.language, validatorVars, new Set())) {
                 validators.add(v);
               }
               bodyMode = detectNextBodyModeFromNode(exprOrDecl);
             } else {
-              const unwrapped = unwrapGuardWrappers(exprOrDecl, validatorVars);
+              const unwrapped = unwrapGuardWrappers(exprOrDecl, validatorVars, pfUnresolvedLocals);
               for (const g of unwrapped.guards) guards.add(g);
               for (const v of unwrapped.validators) validators.add(v);
-              for (const g of extractBodyGuardsFromNode(unwrapped.innerNode, pf.language)) {
+              unresolvedReason = classifyUnrecognizedWrappers(
+                pf.path,
+                unwrapped.unrecognizedWrappers,
+              );
+              for (const g of extractBodyGuardsFromNode(unwrapped.innerNode, pf.language, pfUnresolvedLocals)) {
                 guards.add(g);
               }
               for (const v of extractValidatorsFromNode(unwrapped.innerNode, pf.language, validatorVars, new Set())) {
@@ -1152,9 +1344,14 @@ export async function extractRoutesAndGuards(
 
               if (unwrapped.innerNode.type === "identifier") {
                 const innerName = unwrapped.innerNode.text;
+                if (pfUnresolvedLocals?.has(innerName)) {
+                  unresolvedReason = "unresolved_import";
+                }
                 const localFn = topLevelFnDecl.get(innerName) ?? findLocalFunctionDecl(root, innerName);
                 if (localFn) {
-                  for (const g of extractBodyGuardsFromNode(localFn, pf.language)) guards.add(g);
+                  for (const g of extractBodyGuardsFromNode(localFn, pf.language, pfUnresolvedLocals)) {
+                    guards.add(g);
+                  }
                   for (const v of extractValidatorsFromNode(localFn, pf.language, validatorVars, new Set())) {
                     validators.add(v);
                   }
@@ -1176,6 +1373,7 @@ export async function extractRoutesAndGuards(
               validators: sortUtf8([...validators]),
               bodyMode,
               startLine,
+              ...(unresolvedReason ? { unresolvedReason } : {}),
             };
           };
 
@@ -1393,7 +1591,11 @@ export async function extractRoutesAndGuards(
                 }
                 const localVar = topLevelVarInit.get(localName);
                 if (localVar) {
-                  const unwrappedVar = unwrapGuardWrappers(localVar, validatorVars);
+                  const unwrappedVar = unwrapGuardWrappers(
+                    localVar,
+                    validatorVars,
+                    unresolvedLocalsByFile.get(pf.path),
+                  );
                   const hop =
                     unwrappedVar.guards.length === 0 && unwrappedVar.validators.length === 0
                       ? resolveExprToHop(localVar, specLine)
@@ -1453,7 +1655,11 @@ export async function extractRoutesAndGuards(
                     startLine: vdLine,
                     symbolId: expSymbolByExportedName.get(exportedName) ?? null,
                   });
-                  const unwrapped = unwrapGuardWrappers(val, validatorVars);
+                  const unwrapped = unwrapGuardWrappers(
+                    val,
+                    validatorVars,
+                    unresolvedLocalsByFile.get(pf.path),
+                  );
                   const hop =
                     unwrapped.guards.length === 0 && unwrapped.validators.length === 0
                       ? resolveExprToHop(val, vdLine)
@@ -1514,6 +1720,11 @@ export async function extractRoutesAndGuards(
             let handlerId = defExp.symbol_id ?? `${pf.path}::default`;
             let bodyMode: HttpBodyMode = bodyParserDisabled ? "raw" : "json";
 
+            let pagesUnresolvedReason:
+              | "unresolved_import"
+              | "dynamic_wrapper_or_middleware"
+              | undefined;
+
             for (const stmt of root.namedChildren) {
               if (!stmt || stmt.type !== "export_statement") continue;
               const isDef = stmt.children.some((c) => c && !c.isNamed && c.text === "default");
@@ -1521,21 +1732,31 @@ export async function extractRoutesAndGuards(
               const target =
                 stmt.childForFieldName("declaration") ?? stmt.childForFieldName("value");
               if (!target) continue;
-              const unwrapped = unwrapGuardWrappers(target, validatorVars);
+              const pagesUnresolvedLocals = unresolvedLocalsByFile.get(pf.path);
+              const unwrapped = unwrapGuardWrappers(target, validatorVars, pagesUnresolvedLocals);
               for (const g of unwrapped.guards) guards.add(g);
               for (const v of unwrapped.validators) validators.add(v);
-              for (const g of extractBodyGuardsFromNode(unwrapped.innerNode, pf.language)) {
+              pagesUnresolvedReason = classifyUnrecognizedWrappers(
+                pf.path,
+                unwrapped.unrecognizedWrappers,
+              );
+              for (const g of extractBodyGuardsFromNode(unwrapped.innerNode, pf.language, pagesUnresolvedLocals)) {
                 guards.add(g);
               }
               for (const v of extractValidatorsFromNode(unwrapped.innerNode, pf.language, validatorVars, new Set())) {
                 validators.add(v);
               }
               if (unwrapped.innerNode.type === "identifier") {
+                if (pagesUnresolvedLocals?.has(unwrapped.innerNode.text)) {
+                  pagesUnresolvedReason = "unresolved_import";
+                }
                 handlerId = resolveHandlerSymbolId(pf.path, unwrapped.innerNode, pf.language);
                 // Also inspect the local function definition body if present in this file
                 const localDecl = findLocalFunctionDecl(root, unwrapped.innerNode.text);
                 if (localDecl) {
-                  for (const g of extractBodyGuardsFromNode(localDecl, pf.language)) guards.add(g);
+                  for (const g of extractBodyGuardsFromNode(localDecl, pf.language, pagesUnresolvedLocals)) {
+                    guards.add(g);
+                  }
                   for (const v of extractValidatorsFromNode(localDecl, pf.language, validatorVars, new Set())) {
                     validators.add(v);
                   }
@@ -1547,6 +1768,7 @@ export async function extractRoutesAndGuards(
               }
             }
 
+            const sortedPagesGuards = sortUtf8([...guards]);
             entryPoints.push({
               route_id: `ANY ${nextPagesRoute}::${handlerId}`,
               framework: "nextjs_pages",
@@ -1556,7 +1778,13 @@ export async function extractRoutesAndGuards(
               handler_symbol_id: handlerId,
               start_line: defExp.start_line,
               middlewares: [],
-              guards: sortUtf8([...guards]),
+              guards: sortedPagesGuards,
+              ...(sortedPagesGuards.length === 0 && pagesUnresolvedReason
+                ? {
+                    guard_status: "unresolved_dynamic",
+                    guard_unresolved_reason: pagesUnresolvedReason,
+                  }
+                : {}),
               validators: sortUtf8([...validators]),
               body_mode: bodyMode,
             });
@@ -1738,7 +1966,10 @@ export async function extractRoutesAndGuards(
               }
 
               const mwArgs = args.slice(idx);
-              const parsedMws = mwArgs.map((arg) => parseExpressMiddlewareArg(arg, validatorVars));
+              const fileUnresLocals = unresolvedLocalsByFile.get(pf.path);
+              const parsedMws = mwArgs.map((arg) =>
+                parseExpressMiddlewareArg(arg, validatorVars, fileUnresLocals, pf.language),
+              );
 
               // Check if the last argument is a mounted child router (local or imported)
               const lastArg = mwArgs[mwArgs.length - 1];
@@ -1797,12 +2028,8 @@ export async function extractRoutesAndGuards(
               if (routePath === null) continue;
 
               // Fastify supports `app.get("/path", { preHandler: [auth] }, handler)`
-              const routeMws: Array<{
-                label: string;
-                isGuard: boolean;
-                bodyMode: HttpBodyMode | null;
-                validators: string[];
-              }> = [];
+              const routeMws: ParsedJsMiddleware[] = [];
+              const fileUnresLocals = unresolvedLocalsByFile.get(pf.path);
 
               for (let i = 1; i < args.length - 1; i++) {
                 const mwNode = args[i]!;
@@ -1817,17 +2044,41 @@ export async function extractRoutesAndGuards(
                           ? v.namedChildren.filter((c): c is Node => c !== null)
                           : [v];
                       for (const item of items) {
-                        routeMws.push(parseExpressMiddlewareArg(item, validatorVars));
+                        routeMws.push(
+                          parseExpressMiddlewareArg(
+                            item,
+                            validatorVars,
+                            fileUnresLocals,
+                            pf.language,
+                          ),
+                        );
                       }
                     }
                   }
                 } else {
-                  routeMws.push(parseExpressMiddlewareArg(mwNode, validatorVars));
+                  routeMws.push(
+                    parseExpressMiddlewareArg(
+                      mwNode,
+                      validatorVars,
+                      fileUnresLocals,
+                      pf.language,
+                    ),
+                  );
                 }
               }
 
               const handlerArg = args[args.length - 1]!;
-              const unwrapped = unwrapGuardWrappers(handlerArg, validatorVars);
+              const unwrapped = unwrapGuardWrappers(handlerArg, validatorVars, fileUnresLocals);
+              let handlerUnresolvedReason = classifyUnrecognizedWrappers(
+                pf.path,
+                unwrapped.unrecognizedWrappers,
+              );
+              if (
+                unwrapped.innerNode.type === "identifier" &&
+                fileUnresLocals?.has(unwrapped.innerNode.text)
+              ) {
+                handlerUnresolvedReason = "unresolved_import";
+              }
               const handlerSymbolId = resolveHandlerSymbolId(
                 pf.path,
                 unwrapped.innerNode,
@@ -1840,7 +2091,7 @@ export async function extractRoutesAndGuards(
                 unwrapped.innerNode.type === "arrow_function" ||
                 unwrapped.innerNode.type === "function_expression"
               ) {
-                for (const g of extractBodyGuardsFromNode(unwrapped.innerNode, pf.language)) {
+                for (const g of extractBodyGuardsFromNode(unwrapped.innerNode, pf.language, fileUnresLocals)) {
                   handlerGuards.add(g);
                 }
                 for (const v of extractValidatorsFromNode(
@@ -1854,7 +2105,7 @@ export async function extractRoutesAndGuards(
               } else if (unwrapped.innerNode.type === "identifier") {
                 const localDecl = findLocalFunctionDecl(root, unwrapped.innerNode.text);
                 if (localDecl) {
-                  for (const g of extractBodyGuardsFromNode(localDecl, pf.language)) {
+                  for (const g of extractBodyGuardsFromNode(localDecl, pf.language, fileUnresLocals)) {
                     handlerGuards.add(g);
                   }
                   for (const v of extractValidatorsFromNode(
@@ -1874,6 +2125,7 @@ export async function extractRoutesAndGuards(
                 handlerSymbolId,
                 handlerGuards: sortUtf8([...handlerGuards]),
                 handlerValidators: sortUtf8([...handlerValidators]),
+                ...(handlerUnresolvedReason ? { handlerUnresolvedReason } : {}),
                 middlewares: routeMws,
                 startLine: call.startPosition.row + 1,
               });
@@ -2466,6 +2718,7 @@ export async function extractRoutesAndGuards(
       if (resolved.kind === "resolved") {
         const isReexport = resolved.hops > 0;
         const handlerId = resolved.def.symbolId;
+        const unresolvedReason = resolved.def.unresolvedReason;
         entryPoints.push({
           route_id: `${method} ${nextAppRoute}::${handlerId}`,
           framework: "nextjs_app",
@@ -2476,6 +2729,12 @@ export async function extractRoutesAndGuards(
           start_line: meta.startLine,
           middlewares: [],
           guards: resolved.def.guards,
+          ...(resolved.def.guards.length === 0 && unresolvedReason
+            ? {
+                guard_status: "unresolved_dynamic",
+                guard_unresolved_reason: unresolvedReason,
+              }
+            : {}),
           validators: resolved.def.validators,
           body_mode: resolved.def.bodyMode,
           ...(isReexport
@@ -2497,6 +2756,11 @@ export async function extractRoutesAndGuards(
       } else if (!meta.fromStar) {
         const expSymId = fileIdx.explicitExports.get(method)?.symbolId;
         const handlerId = expSymId ?? `${pf.path}::${method}`;
+        const unresReexps = unresolvedReexportsByFile.get(pf.path);
+        const unresLocals = unresolvedLocalsByFile.get(pf.path);
+        const isUnresolvedImport =
+          Boolean(unresReexps?.has(method) || unresReexps?.has("*")) ||
+          Boolean(unresLocals?.has(method));
         entryPoints.push({
           route_id: `${method} ${nextAppRoute}::${handlerId}`,
           framework: "nextjs_app",
@@ -2507,6 +2771,12 @@ export async function extractRoutesAndGuards(
           start_line: meta.startLine,
           middlewares: [],
           guards: [],
+          ...(isUnresolvedImport
+            ? {
+                guard_status: "unresolved_dynamic",
+                guard_unresolved_reason: "unresolved_import",
+              }
+            : {}),
           validators: [],
           body_mode: "none",
         });
@@ -2546,12 +2816,7 @@ export async function extractRoutesAndGuards(
   function emitJsRouterTree(
     router: JsRouterInfo,
     accumPrefix: string,
-    accumMws: ReadonlyArray<{
-      label: string;
-      isGuard: boolean;
-      bodyMode: HttpBodyMode | null;
-      validators: string[];
-    }>,
+    accumMws: readonly ParsedJsMiddleware[],
     visited: Set<JsRouterInfo>,
   ): void {
     if (visited.has(router)) return;
@@ -2572,11 +2837,23 @@ export async function extractRoutesAndGuards(
 
       const guards = new Set<string>(rt.handlerGuards);
       const validators = new Set<string>(rt.handlerValidators);
+      let unresolvedReason: "unresolved_import" | "dynamic_wrapper_or_middleware" | undefined =
+        rt.handlerUnresolvedReason;
       for (const mw of routeAllMws) {
         if (mw.isGuard) guards.add(mw.label);
+        for (const ig of mw.inlineGuards ?? []) guards.add(ig);
         for (const v of mw.validators) validators.add(v);
+        if (mw.unresolvedReason) {
+          if (
+            unresolvedReason === undefined ||
+            mw.unresolvedReason === "unresolved_import"
+          ) {
+            unresolvedReason = mw.unresolvedReason;
+          }
+        }
       }
 
+      const sortedGuards = sortUtf8([...guards]);
       entryPoints.push({
         route_id: `${rt.method} ${fullPath}::${handlerId}`,
         framework: router.framework,
@@ -2586,7 +2863,13 @@ export async function extractRoutesAndGuards(
         handler_symbol_id: handlerId,
         start_line: rt.startLine,
         middlewares: routeAllMws.map((m) => m.label),
-        guards: sortUtf8([...guards]),
+        guards: sortedGuards,
+        ...(sortedGuards.length === 0 && unresolvedReason
+          ? {
+              guard_status: "unresolved_dynamic",
+              guard_unresolved_reason: unresolvedReason,
+            }
+          : {}),
         validators: sortUtf8([...validators]),
         body_mode: bodyMode,
       });
@@ -2748,9 +3031,10 @@ export async function extractRoutesAndGuards(
   }
 
   // Pass 5: Enrich every entry point's guards[] from direct & transitive call-graph
-  // auth checks (cycle-safe `visited: Set<string>` over `graph.call_graph` + `call_sites`)
+  // auth checks (cycle-safe `visited: Set<string>` over non-ambiguous `graph.call_graph` + `call_sites`)
   const outgoingCalls = new Map<string, string[]>();
   for (const edge of graph.call_graph) {
+    if (edge.confidence === "ambiguous") continue;
     let list = outgoingCalls.get(edge.caller_symbol_id);
     if (!list) {
       list = [];
@@ -2824,6 +3108,10 @@ export async function extractRoutesAndGuards(
     }
 
     ep.guards = sortUtf8([...guardSet]);
+    if (ep.guards.length > 0 && ep.guard_status === "unresolved_dynamic") {
+      delete ep.guard_status;
+      delete ep.guard_unresolved_reason;
+    }
   }
 
   // Deduplicate and sort deterministically by UTF-8 byte order
@@ -2852,15 +3140,14 @@ export async function extractRoutesAndGuards(
 function parseExpressMiddlewareArg(
   arg: Node,
   validatorVars: ReadonlySet<string>,
-): {
-  label: string;
-  isGuard: boolean;
-  bodyMode: HttpBodyMode | null;
-  validators: string[];
-} {
+  fileUnresolvedLocals?: ReadonlySet<string>,
+  language: SupportedLanguage = "typescript",
+): ParsedJsMiddleware {
   const label = extractMiddlewareLabel(arg);
   const bodyMode = detectBodyModeFromExpr(arg);
-  const isGuard = isGuardName(label);
+  const baseLabelId = label.split(/[.([]/)[0]?.trim() ?? "";
+  const isUnresolvedMw = baseLabelId.length > 0 && (fileUnresolvedLocals?.has(baseLabelId) ?? false);
+  const isGuard = !isUnresolvedMw && isGuardName(label);
   const validators: string[] = [];
 
   if (arg.type === "call_expression") {
@@ -2878,7 +3165,49 @@ function parseExpressMiddlewareArg(
     }
   }
 
-  return { label, isGuard, bodyMode, validators };
+  let inlineGuards: string[] | undefined;
+  let unresolvedReason: "unresolved_import" | "dynamic_wrapper_or_middleware" | undefined;
+
+  if (!isGuard && bodyMode === null && validators.length === 0) {
+    if (arg.type === "arrow_function" || arg.type === "function_expression") {
+      const foundInline = extractBodyGuardsFromNode(arg, language, fileUnresolvedLocals);
+      if (foundInline.length > 0) {
+        inlineGuards = foundInline;
+      } else if (fileUnresolvedLocals && fileUnresolvedLocals.size > 0) {
+        for (const idNode of arg.descendantsOfType("identifier")) {
+          if (idNode && fileUnresolvedLocals.has(idNode.text)) {
+            unresolvedReason = "unresolved_import";
+            break;
+          }
+        }
+      }
+    } else {
+      const baseId = label.split(/[.([]/)[0]?.trim() ?? "";
+      const leafId =
+        label
+          .split(/[.([]/)
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .pop() ?? "";
+      if (baseId && fileUnresolvedLocals?.has(baseId)) {
+        unresolvedReason = "unresolved_import";
+      } else if (
+        !BENIGN_EXPRESS_MIDDLEWARE_NAMES.has(baseId) &&
+        !BENIGN_EXPRESS_MIDDLEWARE_NAMES.has(leafId)
+      ) {
+        unresolvedReason = "dynamic_wrapper_or_middleware";
+      }
+    }
+  }
+
+  return {
+    label,
+    isGuard,
+    ...(inlineGuards ? { inlineGuards } : {}),
+    bodyMode,
+    validators,
+    ...(unresolvedReason ? { unresolvedReason } : {}),
+  };
 }
 
 function findLocalFunctionDecl(rootNode: Node, fnName: string): Node | null {

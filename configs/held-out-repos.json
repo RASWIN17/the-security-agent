@@ -1,0 +1,82 @@
+{
+  "description": "Locked held-out production validation repositories for Engine 1 & Engine 2 Phase C/D exit gates. Never tune engine heuristics against these repositories during development; run each once at its language exit gate.",
+  "policy": {
+    "min_accuracy_target": 0.99,
+    "allow_dev_tuning": false,
+    "pin_sha_on_first_clone": true
+  },
+  "repositories": [
+    {
+      "id": "jsts-umami",
+      "language": "typescript",
+      "framework": "nextjs",
+      "repo": "https://github.com/umami-software/umami.git",
+      "pinned_sha": "71b7be542490e6b7b342e4cf6873af592fbc1833",
+      "oracle_strategy": "nextjs_route_tree_plus_guard_ast_audit"
+    },
+    {
+      "id": "python-dispatch",
+      "language": "python",
+      "framework": "fastapi",
+      "repo": "https://github.com/Netflix/dispatch.git",
+      "pinned_sha": "dd2837e82a0bf5565b1b4b4b91ea30b7262d4061",
+      "oracle_strategy": "fastapi_openapi_plus_stratified_guard_truth"
+    },
+    {
+      "id": "python-healthchecks",
+      "language": "python",
+      "framework": "django",
+      "repo": "https://github.com/healthchecks/healthchecks.git",
+      "pinned_sha": "d46613e150f06e635f23f4a210f0facd50739df9",
+      "oracle_strategy": "django_url_resolver_sqlite_plus_behavioral_auth_probe"
+    },
+    {
+      "id": "php-koel",
+      "language": "php",
+      "framework": "laravel",
+      "repo": "https://github.com/koel/koel.git",
+      "pinned_sha": "071385a7ea1055f786e8cde55a5f105dcd672d6e",
+      "oracle_strategy": "artisan_route_list_json_plus_middleware_truth"
+    },
+    {
+      "id": "ruby-lobsters",
+      "language": "ruby",
+      "framework": "rails",
+      "repo": "https://github.com/lobsters/lobsters.git",
+      "pinned_sha": "a95d7e4f6e6a1f39c71f5efa2289715bc4d259a9",
+      "oracle_strategy": "rails_routes_plus_before_action_behavioral_probe"
+    },
+    {
+      "id": "java-apollo",
+      "language": "java",
+      "framework": "spring_boot",
+      "repo": "https://github.com/apolloconfig/apollo.git",
+      "pinned_sha": "8e025b1db6c1335b9cba4e46408800f309c0f7ff",
+      "oracle_strategy": "spring_request_mapping_dump_plus_security_filter_truth"
+    },
+    {
+      "id": "csharp-simplcommerce",
+      "language": "c_sharp",
+      "framework": "aspnet_core",
+      "repo": "https://github.com/SimplCommerce/SimplCommerce.git",
+      "pinned_sha": "3472ba02a6f2d9b6bdca7f7fb84957176aa799dc",
+      "oracle_strategy": "aspnet_endpoint_datasource_plus_authorize_truth"
+    },
+    {
+      "id": "go-answer",
+      "language": "go",
+      "framework": "go_gin",
+      "repo": "https://github.com/apache/answer.git",
+      "pinned_sha": "dc6589fbe1517b69c7624faa92dfa13555aaee41",
+      "oracle_strategy": "gin_routes_dump_plus_group_middleware_truth"
+    },
+    {
+      "id": "rust-crates-io",
+      "language": "rust",
+      "framework": "axum",
+      "repo": "https://github.com/rust-lang/crates.io.git",
+      "pinned_sha": "d0895f4a85bac252c7f11f688c5a49798ce17772",
+      "oracle_strategy": "axum_router_table_plus_extractor_guard_truth"
+    }
+  ]
+}

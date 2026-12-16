@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { builtinModules } from "node:module";
 import path from "node:path";
 import { ResolverFactory } from "oxc-resolver";
 import {
@@ -6,6 +7,7 @@ import {
   type FileEdgeRow,
   type ImportAliasRow,
   type MapCache,
+  type UnresolvedImportReason,
   type UnresolvedImportRow,
 } from "./cache.js";
 import type { Engine1Config, ExcludedEntry } from "./config.js";
@@ -31,6 +33,10 @@ import {
 } from "./parser.js";
 import { normalizeLF, sortUtf8, toPosix, utf8Compare } from "./utils/determinism.js";
 import {
+  extractViteAliasesForWorkspace,
+  type ViteAliasEntry,
+} from "./vite-aliases.js";
+import {
   walkWorkspace,
   type SkippedFile,
   type WalkedFile,
@@ -46,6 +52,8 @@ export interface OpaqueEdge {
   start_col: number;
 }
 
+export type CallEdgeConfidence = "resolved" | "heuristic" | "ambiguous";
+
 export interface CallEdge {
   caller_symbol_id: string;
   callee_symbol_id: string;
@@ -55,6 +63,7 @@ export interface CallEdge {
   start_line: number;
   start_col: number;
   resolution?: "exact" | "over_approx";
+  confidence?: CallEdgeConfidence;
 }
 
 export interface ResolvedExportTarget {
@@ -71,7 +80,7 @@ export interface BarrelExportEntry {
 export type ModuleResolutionResult =
   | { status: "resolved"; dstPaths: string[]; aliasTarget: string; resolvedAsModule?: boolean }
   | { status: "external"; reason: "builtin" | "stdlib" | "package" }
-  | { status: "unresolved" };
+  | { status: "unresolved"; reason?: UnresolvedImportReason };
 
 export interface WorkspaceGraphStats {
   total_walked_files: number;
@@ -101,6 +110,273 @@ export interface BuildWorkspaceGraphOptions {
   engineFingerprint?: string;
   queriesDir?: string;
   config?: Engine1Config;
+}
+
+const NODE_BUILTINS: ReadonlySet<string> = (() => {
+  const set = new Set<string>();
+  for (const m of builtinModules) {
+    set.add(m);
+    if (!m.startsWith("node:")) {
+      set.add(`node:${m}`);
+    }
+  }
+  return set;
+})();
+
+const JS_TS_EXTENSIONS = [
+  ".ts",
+  ".tsx",
+  ".mts",
+  ".cts",
+  ".js",
+  ".jsx",
+  ".mjs",
+  ".cjs",
+  ".json",
+] as const;
+
+const VITE_ALIAS_EXTENSIONS = [
+  ...JS_TS_EXTENSIONS,
+  ".vue",
+  ".svelte",
+] as const;
+
+interface ParsedPackageJson {
+  dirPosix: string;
+  name: string | null;
+  main: string | null;
+  module: string | null;
+  exportsField: unknown;
+  declaredDeps: Map<string, string>;
+}
+
+function stripQueryAndFragment(specifier: string): string {
+  const qIdx = specifier.indexOf("?");
+  // Preserve `#subpath` imports when `#` is at index 0
+  const hIdx = specifier.indexOf("#", 1);
+  let end = specifier.length;
+  if (qIdx > 0 && qIdx < end) end = qIdx;
+  if (hIdx > 0 && hIdx < end) end = hIdx;
+  return specifier.slice(0, end);
+}
+
+/**
+ * Parses an exact npm package root from a bare JS/TS module specifier.
+ * Returns `null` for relative, absolute, `#subpath`, `~`, URL/protocol,
+ * and non-scoped `@/` specifiers. Never performs prefix matching.
+ */
+export function parseNpmPackageName(
+  specifier: string,
+): { pkgName: string; subpath: string } | null {
+  if (!specifier) return null;
+  if (
+    specifier.startsWith(".") ||
+    specifier.startsWith("/") ||
+    specifier.startsWith("#") ||
+    specifier.startsWith("~")
+  ) {
+    return null;
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(specifier)) {
+    return null;
+  }
+  if (specifier.startsWith("@")) {
+    const parts = specifier.split("/");
+    if (parts.length < 2 || !parts[0] || !parts[1] || parts[0].length < 2) {
+      return null;
+    }
+    const scope = parts[0];
+    const name = parts[1];
+    if (!/^@[a-zA-Z0-9._-]+$/.test(scope) || !/^[a-zA-Z0-9._-]+$/.test(name)) {
+      return null;
+    }
+    return {
+      pkgName: `${scope}/${name}`,
+      subpath: parts.slice(2).join("/"),
+    };
+  }
+  const slashIdx = specifier.indexOf("/");
+  const pkgName = slashIdx === -1 ? specifier : specifier.slice(0, slashIdx);
+  if (!/^[a-zA-Z0-9._-]+$/.test(pkgName)) {
+    return null;
+  }
+  return {
+    pkgName,
+    subpath: slashIdx === -1 ? "" : specifier.slice(slashIdx + 1),
+  };
+}
+
+function toDefinitelyTypedName(pkgName: string): string {
+  if (pkgName.startsWith("@")) {
+    return `@types/${pkgName.slice(1).replace("/", "__")}`;
+  }
+  return `@types/${pkgName}`;
+}
+
+function stripJsonCommentsAndTrailingCommas(text: string): string {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    const next = text[i + 1];
+    if (inString) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < text.length && text[i] !== "\n") {
+        i++;
+      }
+      if (i < text.length) out += "\n";
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) {
+        i++;
+      }
+      i++;
+      continue;
+    }
+    out += ch;
+  }
+  // Remove trailing commas before `}` or `]` outside strings
+  let cleaned = "";
+  inString = false;
+  escaped = false;
+  for (let i = 0; i < out.length; i++) {
+    const ch = out[i]!;
+    if (inString) {
+      cleaned += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      cleaned += ch;
+      continue;
+    }
+    if (ch === ",") {
+      let j = i + 1;
+      while (j < out.length && /\s/.test(out[j]!)) j++;
+      if (out[j] === "}" || out[j] === "]") {
+        continue;
+      }
+    }
+    cleaned += ch;
+  }
+  return cleaned;
+}
+
+function matchesTsconfigPathPattern(specifier: string, pattern: string): boolean {
+  if (pattern === "*") return false;
+  const starIdx = pattern.indexOf("*");
+  if (starIdx === -1) {
+    return specifier === pattern;
+  }
+  const prefix = pattern.slice(0, starIdx);
+  const suffix = pattern.slice(starIdx + 1);
+  if (prefix.length === 0 && suffix.length === 0) return false;
+  return (
+    specifier.length >= prefix.length + suffix.length &&
+    specifier.startsWith(prefix) &&
+    specifier.endsWith(suffix)
+  );
+}
+
+function parsePackageJsonManifest(
+  relPath: string,
+  content: string,
+): ParsedPackageJson | null {
+  let doc: unknown;
+  try {
+    doc = JSON.parse(normalizeLF(content));
+  } catch {
+    return null;
+  }
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
+    return null;
+  }
+  const rec = doc as Record<string, unknown>;
+  const declaredDeps = new Map<string, string>();
+  const sections = [
+    "optionalDependencies",
+    "peerDependencies",
+    "devDependencies",
+    "dependencies",
+  ] as const;
+  for (const sec of sections) {
+    const block = rec[sec];
+    if (!block || typeof block !== "object" || Array.isArray(block)) continue;
+    for (const [k, v] of Object.entries(block as Record<string, unknown>)) {
+      if (typeof v === "string") {
+        declaredDeps.set(k, v);
+      }
+    }
+  }
+  return {
+    dirPosix: dirnamePosix(relPath),
+    name: typeof rec["name"] === "string" && rec["name"].trim() ? rec["name"].trim() : null,
+    main: typeof rec["main"] === "string" && rec["main"].trim() ? rec["main"].trim() : null,
+    module:
+      typeof rec["module"] === "string" && rec["module"].trim()
+        ? rec["module"].trim()
+        : null,
+    exportsField: rec["exports"],
+    declaredDeps,
+  };
+}
+
+function extractExportEntryStrings(exportsField: unknown, subpath: string): string[] {
+  const out: string[] = [];
+  const collectTarget = (val: unknown): void => {
+    if (typeof val === "string") {
+      out.push(val);
+    } else if (Array.isArray(val)) {
+      for (const item of val) collectTarget(item);
+    } else if (val && typeof val === "object") {
+      const obj = val as Record<string, unknown>;
+      for (const cond of ["types", "import", "module", "require", "node", "default"]) {
+        if (cond in obj) collectTarget(obj[cond]);
+      }
+    }
+  };
+
+  if (typeof exportsField === "string") {
+    if (!subpath) out.push(exportsField);
+    return out;
+  }
+  if (!exportsField || typeof exportsField !== "object" || Array.isArray(exportsField)) {
+    return out;
+  }
+  const obj = exportsField as Record<string, unknown>;
+  const targetKey = subpath ? `./${subpath}` : ".";
+  if (targetKey in obj) {
+    collectTarget(obj[targetKey]);
+  } else if (!subpath && !Object.keys(obj).some((k) => k.startsWith("."))) {
+    collectTarget(obj);
+  }
+  return out;
 }
 
 const PYTHON_STDLIB_MODULES = new Set([
@@ -308,6 +584,10 @@ function parseGoModFile(
   return { modulePath, dirPosix, replaces };
 }
 
+export interface WorkspaceResolverOptions {
+  viteAliasesByDir?: ReadonlyMap<string, readonly ViteAliasEntry[]>;
+}
+
 /**
  * Multi-language module resolver:
  * - JS/TS/TSX via `oxc-resolver` with nearest in-jail `tsconfig.json`/`jsconfig.json`
@@ -318,15 +598,32 @@ export class WorkspaceResolver {
   private readonly jail: WorkspaceJail;
   private readonly workspaceFileSet: Set<string>;
   private readonly nearestTsconfigCache = new Map<string, string | null>();
+  private readonly tsconfigPathsCache = new Map<string, string[]>();
   private readonly oxcResolvers = new Map<string, ResolverFactory>();
+  private readonly packageJsonByDir = new Map<string, ParsedPackageJson>();
+  private readonly workspacePkgByName = new Map<string, ParsedPackageJson>();
+  private readonly ancestorDeclaredDepsCache = new Map<
+    string,
+    Map<string, { spec: string; declaringDir: string }>
+  >();
+  private readonly owningPackageDirCache = new Map<string, string | null>();
+  private readonly viteAliasesByDir: ReadonlyMap<string, readonly ViteAliasEntry[]>;
+  private readonly ancestorViteAliasesCache = new Map<string, readonly ViteAliasEntry[]>();
+  private manifestCacheHits = 0;
+  private manifestCacheMisses = 0;
   private readonly pythonSearchRoots: string[];
   private readonly pythonExternalPkgs: Set<string>;
   private readonly goModules: GoModuleInfo[];
   private readonly goFilesByDir = new Map<string, string[]>();
 
-  constructor(jail: WorkspaceJail, walkedFiles: readonly WalkedFile[]) {
+  constructor(
+    jail: WorkspaceJail,
+    walkedFiles: readonly WalkedFile[],
+    options: WorkspaceResolverOptions = {},
+  ) {
     this.jail = jail;
     this.workspaceFileSet = new Set(walkedFiles.map((f) => f.path));
+    this.viteAliasesByDir = options.viteAliasesByDir ?? new Map();
 
     // Discover Python search roots (repo root, `src`, plus any `pyproject.toml` dirs and their `src/`)
     // and declared PyPI external packages (so third-party imports resolve as external, not unresolved).
@@ -337,7 +634,20 @@ export class WorkspaceResolver {
     for (const f of walkedFiles) {
       const base = path.posix.basename(f.path);
       const baseLower = base.toLowerCase();
-      if (
+      if (base === "package.json") {
+        try {
+          const text = fs.readFileSync(f.absPath, "utf8");
+          const parsedPkg = parsePackageJsonManifest(f.path, text);
+          if (parsedPkg) {
+            this.packageJsonByDir.set(parsedPkg.dirPosix, parsedPkg);
+            if (parsedPkg.name && !this.workspacePkgByName.has(parsedPkg.name)) {
+              this.workspacePkgByName.set(parsedPkg.name, parsedPkg);
+            }
+          }
+        } catch {
+          // ignore unreadable package.json
+        }
+      } else if (
         baseLower === "pyproject.toml" ||
         baseLower === "uv.lock" ||
         baseLower === "poetry.lock" ||
@@ -499,13 +809,314 @@ export class WorkspaceResolver {
     return factory;
   }
 
+  public getManifestCacheStats(): {
+    hits: number;
+    misses: number;
+    manifestsIndexed: number;
+  } {
+    return {
+      hits: this.manifestCacheHits,
+      misses: this.manifestCacheMisses,
+      manifestsIndexed: this.packageJsonByDir.size,
+    };
+  }
+
+  private getAncestorDeclaredDeps(
+    dirPosix: string,
+  ): Map<string, { spec: string; declaringDir: string }> {
+    const cached = this.ancestorDeclaredDepsCache.get(dirPosix);
+    if (cached) {
+      this.manifestCacheHits++;
+      return cached;
+    }
+    this.manifestCacheMisses++;
+    const parentMerged =
+      dirPosix === ""
+        ? null
+        : this.getAncestorDeclaredDeps(dirnamePosix(dirPosix));
+    const ownPkg = this.packageJsonByDir.get(dirPosix);
+    let result: Map<string, { spec: string; declaringDir: string }>;
+    if (!ownPkg && parentMerged) {
+      result = parentMerged;
+    } else {
+      result = new Map<string, { spec: string; declaringDir: string }>(
+        parentMerged ?? [],
+      );
+      if (ownPkg) {
+        for (const [depName, depSpec] of ownPkg.declaredDeps.entries()) {
+          result.set(depName, { spec: depSpec, declaringDir: dirPosix });
+        }
+      }
+    }
+    this.ancestorDeclaredDepsCache.set(dirPosix, result);
+    return result;
+  }
+
+  private findOwningPackageDir(dirPosix: string): string | null {
+    if (this.owningPackageDirCache.has(dirPosix)) {
+      return this.owningPackageDirCache.get(dirPosix) ?? null;
+    }
+    let found: string | null = null;
+    if (this.packageJsonByDir.has(dirPosix)) {
+      found = dirPosix;
+    } else if (dirPosix !== "") {
+      found = this.findOwningPackageDir(dirnamePosix(dirPosix));
+    }
+    this.owningPackageDirCache.set(dirPosix, found);
+    return found;
+  }
+
+  private getTsconfigPathsPatterns(tsconfigPath: string): string[] {
+    const cached = this.tsconfigPathsCache.get(tsconfigPath);
+    if (cached) return cached;
+
+    const patterns = new Set<string>();
+    const visited = new Set<string>();
+
+    const collect = (cfgAbs: string): void => {
+      let safeCfg: string;
+      try {
+        safeCfg = this.jail.assertExistingInsideJail(cfgAbs);
+      } catch {
+        return;
+      }
+      if (visited.has(safeCfg)) return;
+      visited.add(safeCfg);
+
+      let raw: string;
+      try {
+        raw = fs.readFileSync(safeCfg, "utf8");
+      } catch {
+        return;
+      }
+
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(stripJsonCommentsAndTrailingCommas(normalizeLF(raw)));
+      } catch {
+        return;
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return;
+      }
+      const rec = parsed as Record<string, unknown>;
+      const cfgDir = path.dirname(safeCfg);
+
+      const compilerOptions = rec["compilerOptions"];
+      if (
+        compilerOptions &&
+        typeof compilerOptions === "object" &&
+        !Array.isArray(compilerOptions)
+      ) {
+        const pathsObj = (compilerOptions as Record<string, unknown>)["paths"];
+        if (pathsObj && typeof pathsObj === "object" && !Array.isArray(pathsObj)) {
+          for (const key of Object.keys(pathsObj as Record<string, unknown>)) {
+            if (key && key !== "*") {
+              patterns.add(key);
+            }
+          }
+        }
+      }
+
+      const resolveRelConfig = (relRef: string): string | null => {
+        if (!relRef.startsWith(".") && !relRef.startsWith("/")) return null;
+        const absBase = path.resolve(cfgDir, relRef);
+        const candidates = [
+          absBase,
+          `${absBase}.json`,
+          path.join(absBase, "tsconfig.json"),
+        ];
+        for (const c of candidates) {
+          if (fs.existsSync(c)) {
+            try {
+              if (fs.statSync(c).isFile()) return c;
+            } catch {
+              // ignore
+            }
+          }
+        }
+        return null;
+      };
+
+      const ext = rec["extends"];
+      if (typeof ext === "string") {
+        const extTarget = resolveRelConfig(ext);
+        if (extTarget) collect(extTarget);
+      } else if (Array.isArray(ext)) {
+        for (const item of ext) {
+          if (typeof item === "string") {
+            const extTarget = resolveRelConfig(item);
+            if (extTarget) collect(extTarget);
+          }
+        }
+      }
+
+      const refs = rec["references"];
+      if (Array.isArray(refs)) {
+        for (const ref of refs) {
+          if (ref && typeof ref === "object" && !Array.isArray(ref)) {
+            const refPath = (ref as Record<string, unknown>)["path"];
+            if (typeof refPath === "string") {
+              const refTarget = resolveRelConfig(refPath);
+              if (refTarget) collect(refTarget);
+            }
+          }
+        }
+      }
+    };
+
+    collect(tsconfigPath);
+    const sorted = sortUtf8([...patterns]);
+    this.tsconfigPathsCache.set(tsconfigPath, sorted);
+    return sorted;
+  }
+
+  private tryResolveWorkspacePackageTarget(
+    targetDirPosix: string,
+    subpath: string,
+    pkg: ParsedPackageJson | null,
+  ): string | null {
+    const tryCandidatePath = (relFromPkg: string): string | null => {
+      const cleanRel = relFromPkg.replace(/^\.\//, "").replace(/^\/+/, "");
+      const joined = joinPosix(targetDirPosix, cleanRel);
+      const candidates: string[] = [];
+      if (joined) {
+        candidates.push(joined);
+        // Handle TypeScript `.js` -> `.ts`/`.tsx` extension alias in package main/exports
+        if (joined.endsWith(".js")) {
+          const stem = joined.slice(0, -3);
+          candidates.push(`${stem}.ts`, `${stem}.tsx`);
+        }
+        for (const ext of JS_TS_EXTENSIONS) {
+          candidates.push(`${joined}${ext}`);
+        }
+        for (const ext of JS_TS_EXTENSIONS) {
+          candidates.push(`${joined}/index${ext}`);
+        }
+      } else {
+        for (const ext of JS_TS_EXTENSIONS) {
+          candidates.push(`index${ext}`);
+        }
+      }
+      for (const c of candidates) {
+        if (this.workspaceFileSet.has(c)) {
+          try {
+            const resolvedInside = this.jail.assertExistingInsideJail(c);
+            return toPosix(path.relative(this.jail.rootReal, resolvedInside));
+          } catch {
+            // Outside jail
+          }
+        }
+      }
+      return null;
+    };
+
+    if (pkg?.exportsField !== undefined) {
+      for (const entry of extractExportEntryStrings(pkg.exportsField, subpath)) {
+        const hit = tryCandidatePath(entry);
+        if (hit) return hit;
+      }
+    }
+
+    if (subpath) {
+      const direct = tryCandidatePath(subpath);
+      if (direct) return direct;
+      const underSrc = tryCandidatePath(`src/${subpath}`);
+      if (underSrc) return underSrc;
+      return null;
+    }
+
+    if (pkg?.module) {
+      const hit = tryCandidatePath(pkg.module);
+      if (hit) return hit;
+    }
+    if (pkg?.main) {
+      const hit = tryCandidatePath(pkg.main);
+      if (hit) return hit;
+    }
+    for (const fallback of ["src/index", "index"]) {
+      const hit = tryCandidatePath(fallback);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  private getAncestorViteAliases(dirPosix: string): readonly ViteAliasEntry[] {
+    if (this.viteAliasesByDir.size === 0) return [];
+    const cached = this.ancestorViteAliasesCache.get(dirPosix);
+    if (cached) return cached;
+
+    const parentAliases =
+      dirPosix === "" ? [] : this.getAncestorViteAliases(dirnamePosix(dirPosix));
+    const ownAliases = this.viteAliasesByDir.get(dirPosix);
+    let result: readonly ViteAliasEntry[];
+    if (!ownAliases || ownAliases.length === 0) {
+      result = parentAliases;
+    } else if (parentAliases.length === 0) {
+      result = ownAliases;
+    } else {
+      const merged = new Map<string, string>();
+      for (const a of parentAliases) merged.set(a.find, a.targetPosix);
+      for (const a of ownAliases) merged.set(a.find, a.targetPosix);
+      result = [...merged.entries()]
+        .map(([find, targetPosix]) => ({ find, targetPosix }))
+        .sort(
+          (a, b) =>
+            b.find.length - a.find.length || utf8Compare(a.find, b.find),
+        );
+    }
+    this.ancestorViteAliasesCache.set(dirPosix, result);
+    return result;
+  }
+
+  private tryResolveLocalAliasTarget(targetPosix: string): string | null {
+    const clean = targetPosix.replace(/^\.\//, "").replace(/^\/+/, "");
+    if (!clean) return null;
+    const candidates: string[] = [clean];
+    if (clean.endsWith(".js") || clean.endsWith(".mjs") || clean.endsWith(".cjs")) {
+      const stem = clean.replace(/\.[mc]?js$/, "");
+      candidates.push(`${stem}.ts`, `${stem}.tsx`, `${stem}.mts`, `${stem}.cts`);
+    }
+    for (const ext of VITE_ALIAS_EXTENSIONS) {
+      candidates.push(`${clean}${ext}`);
+    }
+    for (const ext of VITE_ALIAS_EXTENSIONS) {
+      candidates.push(`${clean}/index${ext}`);
+    }
+
+    for (const c of candidates) {
+      if (this.workspaceFileSet.has(c)) {
+        try {
+          const resolvedInside = this.jail.assertExistingInsideJail(c);
+          return toPosix(path.relative(this.jail.rootReal, resolvedInside));
+        } catch {
+          // Outside jail
+        }
+      }
+    }
+    // Check on-disk in-jail files (e.g. static assets or files skipped due to size/minification)
+    for (const c of candidates) {
+      const abs = path.resolve(this.jail.rootReal, c);
+      if (!fs.existsSync(abs)) continue;
+      try {
+        const resolvedInside = this.jail.assertExistingInsideJail(abs);
+        if (fs.statSync(resolvedInside).isFile()) {
+          return toPosix(path.relative(this.jail.rootReal, resolvedInside));
+        }
+      } catch {
+        // Outside jail
+      }
+    }
+    return null;
+  }
+
   public resolveImport(
     srcRelPosix: string,
     language: SupportedLanguage,
     imp: ExtractedImport,
   ): ModuleResolutionResult {
     if (!imp.specifier) {
-      return { status: "unresolved" };
+      return { status: "unresolved", reason: "unresolved" };
     }
 
     if (
@@ -513,7 +1124,7 @@ export class WorkspaceResolver {
       language === "tsx" ||
       language === "javascript"
     ) {
-      return this.resolveJsTs(srcRelPosix, imp.specifier);
+      return this.resolveJsTs(srcRelPosix, imp.specifier, imp.is_type_only);
     }
     if (language === "python") {
       return this.resolvePython(srcRelPosix, imp.specifier, imp.imported_name);
@@ -521,10 +1132,14 @@ export class WorkspaceResolver {
     if (language === "go") {
       return this.resolveGo(srcRelPosix, imp.specifier);
     }
-    return { status: "unresolved" };
+    return { status: "unresolved", reason: "unresolved" };
   }
 
-  private resolveJsTs(srcRelPosix: string, specifier: string): ModuleResolutionResult {
+  private resolveJsTs(
+    srcRelPosix: string,
+    specifier: string,
+    isTypeOnly: boolean,
+  ): ModuleResolutionResult {
     const absFile = path.resolve(this.jail.rootReal, srcRelPosix);
     const absDir = path.dirname(absFile);
     const nearestTsconfig = this.findNearestTsconfig(absDir);
@@ -552,7 +1167,7 @@ export class WorkspaceResolver {
             ? (err as { code?: unknown }).code
             : undefined;
         if (err instanceof JailEscapeError || code === "ENOENT" || code === "ENOTDIR") {
-          return { status: "unresolved" };
+          return { status: "unresolved", reason: "missing_local_target" };
         }
         throw err;
       }
@@ -565,7 +1180,138 @@ export class WorkspaceResolver {
       return { status: "resolved", dstPaths: [relPosix], aliasTarget: relPosix };
     }
 
-    return { status: "unresolved" };
+    // Fallback when `node_modules` is absent or incomplete:
+    // 1. Built-in Node modules
+    const cleanSpec = stripQueryAndFragment(specifier);
+    if (NODE_BUILTINS.has(cleanSpec)) {
+      return { status: "external", reason: "builtin" };
+    }
+
+    // 2. Relative, absolute, `#subpath`, or URL/protocol specifiers are local/special targets
+    if (
+      cleanSpec.startsWith(".") ||
+      cleanSpec.startsWith("/") ||
+      cleanSpec.startsWith("#") ||
+      /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(cleanSpec)
+    ) {
+      return { status: "unresolved", reason: "missing_local_target" };
+    }
+
+    // 3. Check tsconfig/jsconfig `paths` aliases BEFORE declared-dependency check
+    if (nearestTsconfig) {
+      const patterns = this.getTsconfigPathsPatterns(nearestTsconfig);
+      for (const pat of patterns) {
+        if (matchesTsconfigPathPattern(cleanSpec, pat)) {
+          return { status: "unresolved", reason: "missing_local_target" };
+        }
+      }
+    }
+
+    const srcDirPosix = dirnamePosix(srcRelPosix);
+
+    // 4. Check static `vite.config.*` / `vitest.config.*` `resolve.alias` BEFORE declared-dependency check
+    const viteAliases = this.getAncestorViteAliases(srcDirPosix);
+    if (viteAliases.length > 0) {
+      for (const alias of viteAliases) {
+        let mappedTarget: string | null = null;
+        if (cleanSpec === alias.find) {
+          mappedTarget = alias.targetPosix;
+        } else if (alias.find.endsWith("/") && cleanSpec.startsWith(alias.find)) {
+          mappedTarget = joinPosix(
+            alias.targetPosix,
+            cleanSpec.slice(alias.find.length),
+          );
+        } else if (
+          !alias.find.endsWith("/") &&
+          cleanSpec.startsWith(`${alias.find}/`)
+        ) {
+          mappedTarget = joinPosix(
+            alias.targetPosix,
+            cleanSpec.slice(alias.find.length + 1),
+          );
+        }
+        if (mappedTarget !== null) {
+          const hit = this.tryResolveLocalAliasTarget(mappedTarget);
+          if (hit) {
+            return { status: "resolved", dstPaths: [hit], aliasTarget: hit };
+          }
+          return { status: "unresolved", reason: "missing_local_target" };
+        }
+      }
+    }
+
+    if (cleanSpec.startsWith("~")) {
+      return { status: "unresolved", reason: "missing_local_target" };
+    }
+
+    // 5. Parse exact npm package root (never prefix match)
+    const parsedPkg = parseNpmPackageName(cleanSpec);
+    if (!parsedPkg) {
+      return { status: "unresolved", reason: "missing_local_target" };
+    }
+
+    const srcPkgDir = this.findOwningPackageDir(srcDirPosix);
+    const ancestorDeps = this.getAncestorDeclaredDeps(srcDirPosix);
+    const declaredEntry = ancestorDeps.get(parsedPkg.pkgName);
+    const isLocalProtocol =
+      declaredEntry !== undefined &&
+      /^(?:workspace|link|file):/i.test(declaredEntry.spec.trim());
+    const wsPkg = this.workspacePkgByName.get(parsedPkg.pkgName);
+    const isSiblingWorkspacePkg =
+      wsPkg !== undefined && wsPkg.dirPosix !== srcPkgDir;
+
+    // 5. Internal workspace packages and `workspace:`/`link:`/`file:` protocols are NEVER external
+    if (isSiblingWorkspacePkg || isLocalProtocol) {
+      let targetDirPosix: string | null = wsPkg?.dirPosix ?? null;
+      if (targetDirPosix === null && declaredEntry) {
+        const trimmedSpec = declaredEntry.spec.trim();
+        const protoMatch = /^(?:file|link):(.+)$/i.exec(trimmedSpec);
+        if (protoMatch?.[1]) {
+          const baseAbs = path.resolve(
+            this.jail.rootReal,
+            declaredEntry.declaringDir,
+          );
+          const candidateAbs = path.resolve(baseAbs, protoMatch[1].trim());
+          try {
+            const safeAbs = this.jail.assertExistingInsideJail(candidateAbs);
+            const relDir = toPosix(path.relative(this.jail.rootReal, safeAbs));
+            targetDirPosix = relDir === "." ? "" : relDir;
+          } catch {
+            targetDirPosix = null;
+          }
+        }
+      }
+      if (targetDirPosix !== null) {
+        const targetManifest =
+          wsPkg ?? this.packageJsonByDir.get(targetDirPosix) ?? null;
+        const resolvedRel = this.tryResolveWorkspacePackageTarget(
+          targetDirPosix,
+          parsedPkg.subpath,
+          targetManifest,
+        );
+        if (resolvedRel) {
+          return {
+            status: "resolved",
+            dstPaths: [resolvedRel],
+            aliasTarget: resolvedRel,
+          };
+        }
+      }
+      return { status: "unresolved", reason: "missing_local_target" };
+    }
+
+    // 6. Declared external npm package in owning/ancestor `package.json`
+    if (declaredEntry !== undefined) {
+      return { status: "external", reason: "package" };
+    }
+
+    // 7. `@types/*`-only declarations satisfy `import type` ONLY
+    if (isTypeOnly && ancestorDeps.has(toDefinitelyTypedName(parsedPkg.pkgName))) {
+      return { status: "external", reason: "package" };
+    }
+
+    // 8. Undeclared bare package remains flagged with explicit reason
+    return { status: "unresolved", reason: "undeclared_dependency" };
   }
 
   private resolvePythonCandidate(basePosix: string): string | null {
@@ -603,7 +1349,7 @@ export class WorkspaceResolver {
       const parts = srcDir ? srcDir.split("/") : [];
       const levelsUp = dots - 1;
       if (levelsUp > parts.length) {
-        return { status: "unresolved" };
+        return { status: "unresolved", reason: "missing_local_target" };
       }
       const baseDir = parts.slice(0, parts.length - levelsUp).join("/");
       const modRelPath = remainder ? remainder.split(".").join("/") : "";
@@ -628,7 +1374,7 @@ export class WorkspaceResolver {
       if (directHit) {
         return { status: "resolved", dstPaths: [directHit], aliasTarget: directHit };
       }
-      return { status: "unresolved" };
+      return { status: "unresolved", reason: "missing_local_target" };
     }
 
     // Absolute / package import
@@ -667,7 +1413,7 @@ export class WorkspaceResolver {
       return { status: "external", reason: "package" };
     }
 
-    return { status: "unresolved" };
+    return { status: "unresolved", reason: "undeclared_dependency" };
   }
 
   private resolveGo(srcRelPosix: string, specifier: string): ModuleResolutionResult {
@@ -684,7 +1430,7 @@ export class WorkspaceResolver {
           return { status: "resolved", dstPaths: files, aliasTarget };
         }
       }
-      return { status: "unresolved" };
+      return { status: "unresolved", reason: "missing_local_target" };
     }
 
     // Match against discovered go.mod modules & local replace directives
@@ -699,7 +1445,7 @@ export class WorkspaceResolver {
             const aliasTarget = files.length === 1 ? files[0]! : targetDir;
             return { status: "resolved", dstPaths: files, aliasTarget };
           }
-          return { status: "unresolved" };
+          return { status: "unresolved", reason: "missing_local_target" };
         }
       }
 
@@ -717,7 +1463,7 @@ export class WorkspaceResolver {
           const aliasTarget = files.length === 1 ? files[0]! : targetDir;
           return { status: "resolved", dstPaths: files, aliasTarget };
         }
-        return { status: "unresolved" };
+        return { status: "unresolved", reason: "missing_local_target" };
       }
     }
 
@@ -1143,7 +1889,12 @@ function buildCallGraph(
     const key = `${edge.caller_symbol_id}\0${edge.callee_symbol_id}\0${edge.start_line}\0${edge.start_col}\0${edge.call_expression}`;
     if (dedup.has(key)) return;
     dedup.add(key);
-    edges.push(edge);
+    edges.push({
+      ...edge,
+      confidence:
+        edge.confidence ??
+        (edge.resolution === "over_approx" ? "heuristic" : "resolved"),
+    });
   }
 
   function resolveLocalBareInScope(
@@ -2590,7 +3341,14 @@ export async function buildWorkspaceGraph(
     );
 
     // 3. Resolve imports for dirty code files and persist file_edges, unresolved_imports, import_aliases
-    const resolver = new WorkspaceResolver(jail, walkResult.files);
+    const viteAliasesByDir = await extractViteAliasesForWorkspace(
+      jail,
+      walkResult.files,
+      codeParser,
+    );
+    const resolver = new WorkspaceResolver(jail, walkResult.files, {
+      viteAliasesByDir,
+    });
 
     cache.runInTransaction(() => {
       for (const relPath of dirtyFiles) {
@@ -2603,8 +3361,21 @@ export async function buildWorkspaceGraph(
         }
 
         const edgesForFile = new Set<string>();
-        const unresolvedForFile = new Set<string>();
+        const unresolvedForFile = new Map<string, UnresolvedImportReason | undefined>();
         const aliasesForFile = new Map<string, Omit<ImportAliasRow, "src_path">>();
+
+        const recordUnresolved = (
+          specifier: string,
+          reason: UnresolvedImportReason | undefined,
+        ): void => {
+          const prev = unresolvedForFile.get(specifier);
+          if (
+            prev === undefined ||
+            (prev === "unresolved" && reason !== undefined && reason !== "unresolved")
+          ) {
+            unresolvedForFile.set(specifier, reason);
+          }
+        };
 
         for (const imp of parsed.imports) {
           if (imp.is_dynamic) {
@@ -2616,7 +3387,7 @@ export async function buildWorkspaceGraph(
                   edgesForFile.add(dst);
                 }
               } else if (res.status === "unresolved") {
-                unresolvedForFile.add(imp.specifier);
+                recordUnresolved(imp.specifier, res.reason);
               }
             }
             continue;
@@ -2652,12 +3423,17 @@ export async function buildWorkspaceGraph(
               });
             }
           } else if (res.status === "unresolved") {
-            unresolvedForFile.add(imp.specifier);
+            recordUnresolved(imp.specifier, res.reason);
           }
         }
 
         cache.replaceFileEdges(relPath, [...edgesForFile]);
-        cache.replaceUnresolvedImports(relPath, [...unresolvedForFile]);
+        cache.replaceUnresolvedImports(
+          relPath,
+          [...unresolvedForFile.entries()].map(([specifier, reason]) =>
+            reason ? { specifier, reason } : { specifier },
+          ),
+        );
         cache.replaceImportAliases(relPath, [...aliasesForFile.values()]);
       }
     });

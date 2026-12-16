@@ -36,12 +36,13 @@ export const DOMAIN_DEFAULT_LEVEL: Readonly<Record<DomainId, AssuranceLevel>> = 
   ai_agent: "L2",
   ecommerce_marketplace: "L2",
   saas_b2b: "L2",
+  web_api_service: "L1",
   content_marketing_static: "L1",
 };
 
 /**
  * Activation thresholds: L3 domains require >= 6 (NO shortcut);
- * L2 domains require >= 3; fallback `content_marketing_static` requires 0.
+ * L2 domains and `web_api_service` require >= 3; fallback `content_marketing_static` requires 0.
  */
 export const DOMAIN_ACTIVATION_THRESHOLD: Readonly<Record<DomainId, number>> = {
   banking_fintech: 6,
@@ -49,6 +50,7 @@ export const DOMAIN_ACTIVATION_THRESHOLD: Readonly<Record<DomainId, number>> = {
   ai_agent: 3,
   ecommerce_marketplace: 3,
   saas_b2b: 3,
+  web_api_service: 3,
   content_marketing_static: 0,
 };
 
@@ -61,7 +63,8 @@ export const DOMAIN_TIE_BREAK_RANK: Readonly<Record<DomainId, number>> = {
   ai_agent: 2,
   ecommerce_marketplace: 3,
   saas_b2b: 4,
-  content_marketing_static: 5,
+  web_api_service: 5,
+  content_marketing_static: 6,
 };
 
 const LEVEL_RANK: Readonly<Record<AssuranceLevel, number>> = {
@@ -78,7 +81,10 @@ function maxAssuranceLevel(a: AssuranceLevel, b: AssuranceLevel): AssuranceLevel
   return LEVEL_RANK[a] >= LEVEL_RANK[b] ? a : b;
 }
 
-const SCORED_DOMAINS: readonly Exclude<DomainId, "content_marketing_static">[] = [
+const SCORED_DOMAINS: readonly Exclude<
+  DomainId,
+  "web_api_service" | "content_marketing_static"
+>[] = [
   "banking_fintech",
   "healthcare_phi",
   "ai_agent",
@@ -86,13 +92,19 @@ const SCORED_DOMAINS: readonly Exclude<DomainId, "content_marketing_static">[] =
   "saas_b2b",
 ];
 
-const L3_DOMAINS: readonly Exclude<DomainId, "content_marketing_static">[] = [
+const L3_DOMAINS: readonly Exclude<
+  DomainId,
+  "web_api_service" | "content_marketing_static"
+>[] = [
   "banking_fintech",
   "healthcare_phi",
 ];
 
 export const DOMAIN_SIGNAL_DEFINITIONS: Readonly<
-  Record<Exclude<DomainId, "content_marketing_static">, readonly DomainSignalDefinition[]>
+  Record<
+    Exclude<DomainId, "web_api_service" | "content_marketing_static">,
+    readonly DomainSignalDefinition[]
+  >
 > = {
   banking_fintech: [
     // Weight 3 (NEVER bare `wire`)
@@ -211,6 +223,145 @@ export interface DomainClassificationOutput {
   below_l3_warnings: UnmappedSurfaceWarning[];
 }
 
+const CONFIG_LOADER_DEPENDENCY_EXCLUSIONS = new Set<string>([
+  "clap",
+  "figment",
+  "envy",
+  "dotenvy",
+  "dotenv",
+  "dotenv-safe",
+  "dotenv-expand",
+  "dotenv-rails",
+  "viper",
+  "github.com/spf13/viper",
+  "envconfig",
+  "github.com/kelseyhightower/envconfig",
+  "github.com/caarlos0/env",
+  "godotenv",
+  "github.com/joho/godotenv",
+  "pydantic-settings",
+  "python-dotenv",
+  "dynaconf",
+  "environs",
+  "django-environ",
+  "vlucas/phpdotenv",
+  "symfony/dotenv",
+  "figaro",
+  "anyway_config",
+  "envalid",
+  "convict",
+  "@nestjs/config",
+  "org.springframework.boot:spring-boot-configuration-processor",
+  "io.github.cdimascio:dotenv-java",
+  "me.paulschwarz:spring-dotenv",
+  "dotnetenv",
+]);
+
+const NON_AI_PROMPT_AND_BROWSER_TEST_PACKAGES = new Set<string>([
+  "playwright",
+  "laravel/prompts",
+  "prompts",
+  "enquirer",
+  "inquirer",
+  "questionary",
+  "prompt-toolkit",
+  "prompt_toolkit",
+  "tty-prompt",
+]);
+
+function shouldSkipDependencyForDomain(ecosystem: string, pkgName: string): boolean {
+  const lower = pkgName.toLowerCase();
+  if (CONFIG_LOADER_DEPENDENCY_EXCLUSIONS.has(lower)) return true;
+  if (lower.startsWith("github.com/caarlos0/env/")) return true;
+  if (lower.startsWith("@t3-oss/env-")) return true;
+  if (
+    lower === "microsoft.extensions.configuration" ||
+    lower.startsWith("microsoft.extensions.configuration.") ||
+    lower === "microsoft.extensions.options" ||
+    lower.startsWith("microsoft.extensions.options.")
+  ) {
+    return true;
+  }
+  if (lower.startsWith("@playwright/") || lower.startsWith("playwright-")) return true;
+  if (lower.startsWith("@inquirer/")) return true;
+  if (NON_AI_PROMPT_AND_BROWSER_TEST_PACKAGES.has(lower)) return true;
+  const norm = normalizePackageName(ecosystem, pkgName).toLowerCase();
+  return (
+    CONFIG_LOADER_DEPENDENCY_EXCLUSIONS.has(norm) ||
+    NON_AI_PROMPT_AND_BROWSER_TEST_PACKAGES.has(norm)
+  );
+}
+
+const NON_COMMERCE_ORDER_COMPOUND_REGEX =
+  /(?:sort|display|playlist|assignment|confidence|priority|tab|key|i18n|migration|execution|column|rank|menu|field|track|step|render|evaluation|processing|natural|reverse|alphabetical|byte|insertion|iteration|traversal)_?orders?(?:[^a-z]|$)/i;
+
+const COMMERCE_ORDER_COMPOUND_REGEX =
+  /(?:order_?(?:item|line|status|number|total|id|history|detail|service|controller|model|repository)|(?:purchase|sales|customer|shop|store|cart)_?orders?(?:[^a-z]|$))/i;
+
+function isValidCommerceOrderIdentifier(rawValue: string, sourceField: string): boolean {
+  if (NON_COMMERCE_ORDER_COMPOUND_REGEX.test(rawValue)) return false;
+  if (/^ordering$/i.test(rawValue.trim())) return false;
+  if (sourceField === "sql_tables.columns") {
+    return COMMERCE_ORDER_COMPOUND_REGEX.test(rawValue);
+  }
+  if (sourceField === "routes.normalized_path") {
+    return /(?:^|\/)orders?(?:\/|$)/i.test(rawValue);
+  }
+  if (sourceField === "sql_tables.name") {
+    const cleanTable = rawValue.includes(".") ? rawValue.split(".").pop()! : rawValue;
+    return /^(?:orders?|.*_orders)$/i.test(cleanTable) || COMMERCE_ORDER_COMPOUND_REGEX.test(cleanTable);
+  }
+  return /(?:^|[\/_.-])orders(?:$|[\/_.-])/i.test(rawValue) || COMMERCE_ORDER_COMPOUND_REGEX.test(rawValue);
+}
+
+const NON_AI_PROMPT_UI_REGEX =
+  /(?:use_?prompt|confirm_?prompt|link_?prompt|dialog_?prompt|modal_?prompt|alert_?prompt|password_?prompt|auth_?prompt|exit_?prompt|leave_?prompt|navigation_?prompt|prompt_?dialog|prompt_?modal|unverified_?link_?prompt|\/(?:usePrompt|[^/]*(?:Confirm|Link|Modal|Dialog|Alert|Navigation)Prompt)\.[^/]+$)/i;
+
+function isValidAiPromptIdentifier(rawValue: string, sourceField: string): boolean {
+  if (NON_AI_PROMPT_UI_REGEX.test(rawValue)) return false;
+  if (sourceField === "files.path" && /(?:^|\/)usePrompt(?:\/|$|\.)/i.test(rawValue)) {
+    return false;
+  }
+  return true;
+}
+
+const BACKEND_SERVICE_FRAMEWORKS = new Set<string>([
+  "nextjs",
+  "express",
+  "nestjs",
+  "fastapi",
+  "django",
+  "flask",
+  "go_api",
+  "spring_boot",
+  "laravel",
+  "rails",
+  "aspnet_core",
+  "axum",
+  "actix_web",
+  "rocket",
+]);
+
+function isBackendApiService(
+  map: Engine1StructuralMap,
+  features: FeatureDetectionResult,
+): boolean {
+  if (map.entry_points.length === 0) return false;
+  if (map.packages.some((p) => !p.is_test && BACKEND_SERVICE_FRAMEWORKS.has(p.framework))) {
+    return true;
+  }
+  if (features.tables.length > 0 || map.prisma_models.length > 0) {
+    return true;
+  }
+  const active = new Set<CategoryId>(features.active_categories);
+  return (
+    active.has("F1_AUTH_SESSIONS") ||
+    active.has("F9_MULTITENANCY_RBAC") ||
+    active.has("F12_CRYPTO_PII") ||
+    active.has("F14_REALTIME_STREAMING")
+  );
+}
+
 /**
  * Classifies the repository's primary/secondary domain and target ASVS 5.0.0
  * assurance level (`L1` / `L2` / `L3`).
@@ -277,6 +428,20 @@ export function classifyDomain(
         if (def.isPackagePattern || def.term.includes("_")) continue;
         if (consumedSubwords.has(def.term)) continue;
         if (tokens.has(def.term)) {
+          if (
+            domain === "ecommerce_marketplace" &&
+            def.term === "order" &&
+            !isValidCommerceOrderIdentifier(clean, sourceField)
+          ) {
+            continue;
+          }
+          if (
+            domain === "ai_agent" &&
+            def.term === "prompt" &&
+            !isValidAiPromptIdentifier(clean, sourceField)
+          ) {
+            continue;
+          }
           recordMatch(domain, def.term, def.weight, clean, sourceField);
         }
       }
@@ -295,6 +460,7 @@ export function classifyDomain(
   for (const dep of directDeps) {
     const cleanName = stripControlChars(dep.name);
     if (!cleanName) continue;
+    if (shouldSkipDependencyForDomain(dep.ecosystem, cleanName)) continue;
     const normPkg = normalizePackageName(dep.ecosystem, cleanName);
     const tokens = canonicalizeIdentifier(cleanName).all;
 
@@ -323,6 +489,20 @@ export function classifyDomain(
       for (const def of defs) {
         if (def.isPackagePattern) continue;
         if (normPkg === def.term || tokens.has(def.term)) {
+          if (
+            domain === "ecommerce_marketplace" &&
+            def.term === "order" &&
+            !isValidCommerceOrderIdentifier(cleanName, "lockfile_dependencies")
+          ) {
+            continue;
+          }
+          if (
+            domain === "ai_agent" &&
+            def.term === "prompt" &&
+            !isValidAiPromptIdentifier(cleanName, "lockfile_dependencies")
+          ) {
+            continue;
+          }
           recordMatch(
             domain,
             def.term,
@@ -377,6 +557,7 @@ export function classifyDomain(
     ai_agent: 0,
     ecommerce_marketplace: 0,
     saas_b2b: 0,
+    web_api_service: 0,
     content_marketing_static: 0,
   };
 
@@ -384,7 +565,7 @@ export function classifyDomain(
     domainScores[sig.domain] += sig.weight;
   }
 
-  // Determine qualifying domains
+  // Determine qualifying specialized domains
   const qualifying = SCORED_DOMAINS.filter(
     (d) => domainScores[d] >= DOMAIN_ACTIVATION_THRESHOLD[d],
   ).sort(
@@ -393,8 +574,18 @@ export function classifyDomain(
       DOMAIN_TIE_BREAK_RANK[a] - DOMAIN_TIE_BREAK_RANK[b],
   );
 
-  const autoPrimaryDomain: DomainId =
-    qualifying[0] ?? "content_marketing_static";
+  let autoPrimaryDomain: DomainId = qualifying[0] ?? "content_marketing_static";
+  if (qualifying.length === 0 && isBackendApiService(map, features)) {
+    autoPrimaryDomain = "web_api_service";
+    domainScores.web_api_service = 3;
+    recordMatch(
+      "web_api_service",
+      "backend_api_routes",
+      3,
+      `${map.entry_points.length}_routes`,
+      "entry_points",
+    );
+  }
   const autoSecondaryDomains: DomainId[] = sortStrings(
     qualifying.slice(1),
   ) as DomainId[];

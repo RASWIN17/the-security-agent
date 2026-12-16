@@ -85,6 +85,7 @@ export const Engine1PackageSchema = z.object({
   root_dir: z.string(),
   ecosystem: Engine1EcosystemSchema,
   framework: Engine1FrameworkSchema,
+  is_test: z.boolean().optional(),
 });
 
 export const Engine1FileSchema = z.object({
@@ -131,6 +132,10 @@ export const Engine1EntryPointSchema = z.object({
   start_line: z.number().optional(),
   middlewares: z.array(z.string()).default([]),
   guards: z.array(z.string()).default([]),
+  guard_status: z
+    .enum(["resolved", "verified_none", "unresolved_dynamic"])
+    .optional(),
+  guard_unresolved_reason: z.string().optional(),
   guard_details: z
     .array(
       z.object({
@@ -289,6 +294,7 @@ export const Engine1OpaqueEdgeSchema = z.object({
 export const Engine1UnresolvedImportSchema = z.object({
   src_path: z.string(),
   specifier: z.string(),
+  reason: z.string().optional(),
 });
 
 export const Engine1SkippedFileSchema = z.object({
@@ -345,6 +351,19 @@ export const Engine1StructuralMapSchema = z.object({
         callee_symbol_id: z.string(),
         src_path: z.string().optional(),
         dst_path: z.string().optional(),
+        resolution: z.enum(["exact", "over_approx"]).optional(),
+        confidence: z.enum(["resolved", "heuristic", "ambiguous"]).optional(),
+      }),
+    )
+    .default([]),
+  ambiguous_dispatches_skipped: z
+    .array(
+      z.object({
+        caller_symbol_id: z.string(),
+        src_path: z.string(),
+        call_expression: z.string(),
+        start_line: z.number().optional(),
+        candidate_count: z.number(),
       }),
     )
     .default([]),
@@ -369,6 +388,18 @@ export const Engine1StructuralMapSchema = z.object({
   os_command_calls: z.array(Engine1OsCommandCallSchema).default([]),
   env_vars: z.array(Engine1EnvVarSchema).default([]),
   env_vars_dynamic: z.array(Engine1DynamicEnvLookupSchema).default([]),
+  config_loaders: z
+    .array(
+      z.object({
+        loader: z.string(),
+        ecosystem: z.string(),
+        file_path: z.string(),
+        start_line: z.number().int().positive(),
+        detection_source: z.enum(["dependency", "code_pattern"]),
+        binding_target: z.string().optional(),
+      }),
+    )
+    .optional(),
   lockfile_dependencies: z.array(Engine1LockfileDependencySchema),
 });
 

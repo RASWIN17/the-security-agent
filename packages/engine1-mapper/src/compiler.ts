@@ -56,18 +56,30 @@ import {
   type RouteRealtimeSignal,
 } from "./extractors/realtime.js";
 import {
+  doesNextMiddlewareCoverRoute,
   extractRoutesAndGuards,
   type NextMiddlewareRecord,
   type RouteEntryPoint,
+  type RouteGuardStatus,
+  type UnresolvedGuardReason,
 } from "./extractors/routes.js";
 import type { ExtractedSymbol } from "./extractors/symbols.js";
+import {
+  extractConfigLoaders,
+  extractConfigLoadersFromAst,
+  type ConfigLoaderRecord,
+} from "./extractors/config-loaders.js";
 import { createWorkspaceJail, type WorkspaceJail } from "./jail.js";
 import type {
   AdapterWorkspaceFile,
   DirectiveKind,
   Engine2DependencyRecord,
+  ExtractedNamespaceDecl,
+  ExtractedTypeRelation,
+  ExtractedValueAlias,
   PackageRecord,
   RepoFileInput,
+  SymbolAuthFact,
 } from "./languages/adapter.js";
 import {
   getAdapterForLanguage,
@@ -86,6 +98,11 @@ import {
   type WorkspaceGraph,
 } from "./resolver.js";
 import {
+  WorkspaceSymbolIndex,
+  type AmbiguousDispatchSkip,
+  type SymbolFileContribution,
+} from "./symbols/workspace-symbol-index.js";
+import {
   hashContent,
   normalizeLF,
   sortUtf8,
@@ -94,7 +111,7 @@ import {
 } from "./utils/determinism.js";
 import type { SkippedFile } from "./walker.js";
 
-export const STRUCTURAL_MAP_SCHEMA_VERSION = "1.2.0" as const;
+export const STRUCTURAL_MAP_SCHEMA_VERSION = "1.4.0" as const;
 
 export const FORBIDDEN_PROSE_REGEX =
   /\b(should|insecure|recommended|missing|fix|vulnerable)\b/i;
@@ -162,6 +179,7 @@ export interface StructuralMapBody {
   import_aliases: ImportAliasRow[];
   opaque_edges: OpaqueEdge[];
   call_graph: CallEdge[];
+  ambiguous_dispatches_skipped?: AmbiguousDispatchSkip[];
   entry_points: StructuralMapEntryPoint[];
   next_middlewares: NextMiddlewareRecord[];
   direct_db_operations: DirectDbOperation[];
@@ -174,6 +192,7 @@ export interface StructuralMapBody {
   os_command_calls?: OsCommandCall[];
   env_vars: EnvVarRecord[];
   env_vars_dynamic: DynamicEnvLookup[];
+  config_loaders?: ConfigLoaderRecord[];
   docker_compose_services: DockerComposeService[];
   github_workflows: GithubWorkflowConfig[];
   k8s_manifests: K8sManifestConfig[];
@@ -371,6 +390,7 @@ export function renderCodebaseReport(map: StructuralMap): string {
   lines.push(`- External SDK Calls: ${map.external_sdk_calls.length}`);
   lines.push(`- Environment Variable Keys: ${map.env_vars.length}`);
   lines.push(`- Dynamic Environment Lookups: ${map.env_vars_dynamic.length}`);
+  lines.push(`- Config Loaders: ${map.config_loaders?.length ?? 0}`);
   lines.push(`- Skipped Files: ${map.skipped_files.length}`);
   lines.push(`- Excluded Entries: ${map.excluded?.length ?? 0}`);
   lines.push(`- Opaque Dynamic Edges: ${map.opaque_edges.length}`);
@@ -399,12 +419,17 @@ export function renderCodebaseReport(map: StructuralMap): string {
     lines.push("No HTTP routes or server actions observed.");
   } else {
     lines.push(
-      "| Route ID | Framework | Body Mode | Middlewares | Guards | Validators | DB Reads | DB Writes |",
+      "| Route ID | Framework | Guard Status | Body Mode | Middlewares | Guards | Validators | DB Reads | DB Writes |",
     );
-    lines.push("| --- | --- | --- | --- | --- | --- | --- | --- |");
+    lines.push("| --- | --- | --- | --- | --- | --- | --- | --- | --- |");
     for (const ep of map.entry_points) {
+      const gStatus = ep.guard_status
+        ? ep.guard_unresolved_reason
+          ? `${inlineCode(ep.guard_status)} (${inlineCode(ep.guard_unresolved_reason)})`
+          : inlineCode(ep.guard_status)
+        : "none";
       lines.push(
-        `| ${escapeCell(inlineCode(ep.route_id))} | ${inlineCode(ep.framework)} | ${inlineCode(ep.body_mode)} | ${formatCodeList(ep.middlewares)} | ${formatCodeList(ep.guards)} | ${formatCodeList(ep.validators)} | ${formatCodeList(ep.db_reads)} | ${formatCodeList(ep.db_writes)} |`,
+        `| ${escapeCell(inlineCode(ep.route_id))} | ${inlineCode(ep.framework)} | ${gStatus} | ${inlineCode(ep.body_mode)} | ${formatCodeList(ep.middlewares)} | ${formatCodeList(ep.guards)} | ${formatCodeList(ep.validators)} | ${formatCodeList(ep.db_reads)} | ${formatCodeList(ep.db_writes)} |`,
       );
     }
   }
@@ -527,6 +552,19 @@ export function renderCodebaseReport(map: StructuralMap): string {
     lines.push("");
   }
 
+  if (map.config_loaders && map.config_loaders.length > 0) {
+    lines.push("### Config and Environment Loaders");
+    lines.push("");
+    lines.push("| Ecosystem | Loader | Detection Source | File | Line | Binding Target |");
+    lines.push("| --- | --- | --- | --- | --- | --- |");
+    for (const cl of map.config_loaders) {
+      lines.push(
+        `| ${inlineCode(cl.ecosystem)} | ${escapeCell(inlineCode(cl.loader))} | ${inlineCode(cl.detection_source)} | ${escapeCell(inlineCode(cl.file_path))} | ${cl.start_line} | ${cl.binding_target ? escapeCell(inlineCode(cl.binding_target)) : "none"} |`,
+      );
+    }
+    lines.push("");
+  }
+
   // Infrastructure & Container Configuration
   if (
     map.dockerfiles.length > 0 ||
@@ -626,11 +664,23 @@ export function renderCodebaseReport(map: StructuralMap): string {
   if (map.unresolved_imports.length > 0) {
     lines.push("### Unresolved Imports");
     lines.push("");
-    lines.push("| Source | Specifier |");
-    lines.push("| --- | --- |");
+    lines.push("| Source | Specifier | Reason |");
+    lines.push("| --- | --- | --- |");
     for (const ui of map.unresolved_imports) {
       lines.push(
-        `| ${escapeCell(inlineCode(ui.src_path))} | ${escapeCell(inlineCode(ui.specifier))} |`,
+        `| ${escapeCell(inlineCode(ui.src_path))} | ${escapeCell(inlineCode(ui.specifier))} | ${ui.reason ? inlineCode(ui.reason) : "none"} |`,
+      );
+    }
+    lines.push("");
+  }
+  if (map.ambiguous_dispatches_skipped && map.ambiguous_dispatches_skipped.length > 0) {
+    lines.push("### Ambiguous Dispatches Skipped");
+    lines.push("");
+    lines.push("| Source | Line | Caller | Expression | Candidates |");
+    lines.push("| --- | --- | --- | --- | --- |");
+    for (const ad of map.ambiguous_dispatches_skipped) {
+      lines.push(
+        `| ${escapeCell(inlineCode(ad.src_path))} | ${ad.start_line} | ${escapeCell(inlineCode(ad.caller_symbol_id))} | ${escapeCell(inlineCode(ad.call_expression))} | ${ad.candidate_count} |`,
       );
     }
     lines.push("");
@@ -638,7 +688,8 @@ export function renderCodebaseReport(map: StructuralMap): string {
   if (
     map.skipped_files.length === 0 &&
     map.opaque_edges.length === 0 &&
-    map.unresolved_imports.length === 0
+    map.unresolved_imports.length === 0 &&
+    !(map.ambiguous_dispatches_skipped && map.ambiguous_dispatches_skipped.length > 0)
   ) {
     lines.push("No skipped files, opaque edges, or unresolved imports observed.");
     lines.push("");
@@ -769,6 +820,10 @@ export async function compileCodebaseMap(
     const gateCandidatesByHandler = new Map<string, HandlerGuardGateCandidate[]>();
     const bodyReadSummariesBySymbol = new Map<string, FunctionBodyReadSummary>();
     const processedJsTsFiles = new Set<string>();
+    const walkedNonRuntimeSet = new Set(
+      graph.files.filter((f) => f.nonRuntime).map((f) => f.path),
+    );
+    const preExtractedCodeLoaders: ConfigLoaderRecord[] = [];
     const preEnvFilesProcessed = new Set<string>();
     const preEnvOccurrences: Array<{ name: string; source: EnvVarSource }> = [];
     const preEnvDynamicLookups: DynamicEnvLookup[] = [];
@@ -791,6 +846,11 @@ export async function compileCodebaseMap(
             (keyName, src) => preEnvOccurrences.push({ name: keyName, source: src }),
             preEnvDynamicLookups,
           );
+          if (!walkedNonRuntimeSet.has(pf.path)) {
+            preExtractedCodeLoaders.push(
+              ...extractConfigLoadersFromAst(tree, pf.path, pf.language),
+            );
+          }
 
           const rt = extractJsRealtimeAndRouteConfig(
             tree.rootNode,
@@ -912,7 +972,12 @@ export async function compileCodebaseMap(
         const key = `${pkg.root_dir}\0${pkg.ecosystem}`;
         const existing = packageMap.get(key);
         if (!existing || (existing.framework === "unknown" && pkg.framework !== "unknown")) {
-          packageMap.set(key, pkg);
+          packageMap.set(key, {
+            ...pkg,
+            ...(existing?.is_test || pkg.is_test ? { is_test: true } : {}),
+          });
+        } else if (pkg.is_test && !existing.is_test) {
+          packageMap.set(key, { ...existing, is_test: true });
         }
       }
       for (const dep of manifestRes.dependencies) {
@@ -941,6 +1006,16 @@ export async function compileCodebaseMap(
     const adapterSdkCalls: ExternalSdkCall[] = [];
     const adapterEnvVars: Array<{ name: string; source: EnvVarSource }> = [];
     const adapterDynamicEnvs: DynamicEnvLookup[] = [];
+    const adapterExtraContributions: Array<{
+      file_path: string;
+      symbols: ExtractedSymbol[];
+      imports: import("./extractors/symbols.js").ExtractedImport[];
+      call_sites: import("./extractors/symbols.js").ExtractedCallSite[];
+      type_relations?: ExtractedTypeRelation[];
+      value_aliases?: ExtractedValueAlias[];
+      namespace_decl?: ExtractedNamespaceDecl;
+      symbol_auth_facts?: ReadonlyMap<string, SymbolAuthFact>;
+    }> = [];
 
     // Group files per authoritative adapter that implements extractWorkspaceRoutes
     const workspaceFilesByAdapterId = new Map<
@@ -1037,6 +1112,13 @@ export async function compileCodebaseMap(
               }
             }
           }
+          if (!f.nonRuntime) {
+            preExtractedCodeLoaders.push(
+              ...extractConfigLoadersFromAst(parsed.tree, f.path, lang, {
+                packages: [...packageMap.values()],
+              }),
+            );
+          }
           return adapter.parseFile(parsed.tree, parsed.normalizedSource, f.path, {
             language: lang,
             ...(jsRtHasRealtime !== null ? { hasRealtimeOverride: jsRtHasRealtime } : {}),
@@ -1055,6 +1137,23 @@ export async function compileCodebaseMap(
           const { skeleton: _sk, ...rest } = sym;
           extraSymbolsById.set(sym.symbol_id, { ...rest, file_path: f.path });
         }
+        let authFactsMap: Map<string, SymbolAuthFact> | undefined;
+        if (adapterRes.symbol_auth_facts && adapterRes.symbol_auth_facts.length > 0) {
+          authFactsMap = new Map();
+          for (const fact of adapterRes.symbol_auth_facts) {
+            authFactsMap.set(fact.symbol_id, fact);
+          }
+        }
+        adapterExtraContributions.push({
+          file_path: f.path,
+          symbols: adapterRes.symbols,
+          imports: adapterRes.imports,
+          call_sites: adapterRes.call_sites,
+          ...(adapterRes.type_relations ? { type_relations: adapterRes.type_relations } : {}),
+          ...(adapterRes.value_aliases ? { value_aliases: adapterRes.value_aliases } : {}),
+          ...(adapterRes.namespace_decl ? { namespace_decl: adapterRes.namespace_decl } : {}),
+          ...(authFactsMap ? { symbol_auth_facts: authFactsMap } : {}),
+        });
         adapterEntryPoints.push(...adapterRes.entryPoints);
         adapterDirectDbOps.push(...adapterRes.directDbOperations);
         adapterSqlTables.push(...adapterRes.sqlTables);
@@ -1073,6 +1172,109 @@ export async function compileCodebaseMap(
         adapterDynamicEnvs.push(...adapterRes.dynamicEnvLookups);
       }
     }
+
+    // Build shared cross-file symbol, inheritance & value-alias index and merge adapter call edges
+    // BEFORE running workspace-level route extractors so authoritative adapters can resolve guards cross-file.
+    const extraContribByFile = new Map(
+      adapterExtraContributions.map((c) => [c.file_path, c]),
+    );
+    const parsedFilePathSet = new Set(graph.parsed_files.map((pf) => pf.path));
+    const graphParsedHasCalls = new Set<string>();
+    const indexContributions: SymbolFileContribution[] = [];
+    for (const pf of graph.parsed_files) {
+      const extra = extraContribByFile.get(pf.path);
+      if (pf.call_sites.length > 0) {
+        graphParsedHasCalls.add(pf.path);
+      }
+      let mergedFileSymbols = pf.symbols;
+      if (extra && extra.symbols.length > 0) {
+        if (pf.symbols.length === 0) {
+          mergedFileSymbols = extra.symbols;
+        } else {
+          const seenSymIds = new Set(pf.symbols.map((s) => s.symbol_id));
+          const additional = extra.symbols.filter((s) => !seenSymIds.has(s.symbol_id));
+          mergedFileSymbols = additional.length > 0 ? [...pf.symbols, ...additional] : pf.symbols;
+        }
+      }
+      const useAdapterCalls = Boolean(extra && extra.call_sites.length > 0);
+      const mergedFileImports =
+        pf.imports.length > 0 || !extra ? pf.imports : extra.imports;
+      const mergedFileCalls = useAdapterCalls ? extra!.call_sites : pf.call_sites;
+      indexContributions.push({
+        file_path: pf.path,
+        symbols: mergedFileSymbols,
+        imports: mergedFileImports,
+        call_sites: mergedFileCalls,
+        generate_call_edges: useAdapterCalls,
+        ...(extra?.type_relations ? { type_relations: extra.type_relations } : {}),
+        ...(extra?.value_aliases ? { value_aliases: extra.value_aliases } : {}),
+        ...(extra?.namespace_decl ? { namespace_decl: extra.namespace_decl } : {}),
+        ...(extra?.symbol_auth_facts ? { symbol_auth_facts: extra.symbol_auth_facts } : {}),
+      });
+    }
+    for (const extra of adapterExtraContributions) {
+      if (parsedFilePathSet.has(extra.file_path)) continue;
+      indexContributions.push({
+        file_path: extra.file_path,
+        symbols: extra.symbols,
+        imports: extra.imports,
+        call_sites: extra.call_sites,
+        generate_call_edges: true,
+        ...(extra.type_relations ? { type_relations: extra.type_relations } : {}),
+        ...(extra.value_aliases ? { value_aliases: extra.value_aliases } : {}),
+        ...(extra.namespace_decl ? { namespace_decl: extra.namespace_decl } : {}),
+        ...(extra.symbol_auth_facts ? { symbol_auth_facts: extra.symbol_auth_facts } : {}),
+      });
+    }
+    const configGuardNames = new Set(
+      (options.config?.auth_guards ?? []).map((g) => g.name),
+    );
+    const symbolIndex = new WorkspaceSymbolIndex({
+      contributions: indexContributions,
+      import_aliases: graph.import_aliases,
+      unresolved_imports: graph.unresolved_imports,
+      existing_call_edges: graph.call_graph,
+      config_guard_names: configGuardNames,
+    });
+    const adapterCallBuild =
+      adapterExtraContributions.some((c) => c.call_sites.length > 0)
+        ? symbolIndex.buildAdapterCallEdges()
+        : { edges: [] as CallEdge[], ambiguous_dispatches_skipped: [] as AmbiguousDispatchSkip[] };
+
+    // Emit call edges from authoritative adapters whose call_sites populate WorkspaceSymbolIndex
+    const authoritativeNonGraphFiles = new Set(
+      adapterExtraContributions
+        .filter((c) => c.call_sites.length > 0)
+        .map((c) => c.file_path),
+    );
+    void graphParsedHasCalls;
+    const filteredAdapterEdges = adapterCallBuild.edges.filter((e) =>
+      authoritativeNonGraphFiles.has(e.src_path),
+    );
+    const filteredAmbiguousSkips = adapterCallBuild.ambiguous_dispatches_skipped.filter((s) =>
+      authoritativeNonGraphFiles.has(s.src_path),
+    );
+
+    const callGraphDedup = new Map<string, CallEdge>();
+    for (const edge of [...graph.call_graph, ...filteredAdapterEdges]) {
+      const k = `${edge.caller_symbol_id}\0${edge.callee_symbol_id}\0${edge.start_line}\0${edge.start_col}\0${edge.call_expression}`;
+      if (!callGraphDedup.has(k)) {
+        callGraphDedup.set(k, {
+          ...edge,
+          confidence:
+            edge.confidence ??
+            (edge.resolution === "over_approx" ? "heuristic" : "resolved"),
+        });
+      }
+    }
+    const mergedCallGraph: CallEdge[] = [...callGraphDedup.values()].sort(
+      (a, b) =>
+        utf8Compare(a.caller_symbol_id, b.caller_symbol_id) ||
+        utf8Compare(a.callee_symbol_id, b.callee_symbol_id) ||
+        a.start_line - b.start_line ||
+        a.start_col - b.start_col ||
+        utf8Compare(a.call_expression, b.call_expression),
+    );
 
     // Run workspace-level route extractors for authoritative multi-language adapters
     for (const adapter of adapters) {
@@ -1093,7 +1295,11 @@ export async function compileCodebaseMap(
             language: item.language,
           });
         }
-        const wsRoutes = adapter.extractWorkspaceRoutes(parsedBundle, repoFiles);
+        const wsRoutes = adapter.extractWorkspaceRoutes(parsedBundle, repoFiles, {
+          symbolIndex,
+          config: options.config,
+          unresolvedImports: graph.unresolved_imports,
+        });
         adapterEntryPoints.push(...wsRoutes);
       } finally {
         for (const item of parsedBundle) {
@@ -1159,7 +1365,7 @@ export async function compileCodebaseMap(
     );
     const callAdj = new Map<string, string[]>();
     const callEdgesByCaller = new Map<string, CallEdge[]>();
-    for (const edge of graph.call_graph) {
+    for (const edge of mergedCallGraph) {
       let list = callAdj.get(edge.caller_symbol_id);
       if (!list) {
         list = [];
@@ -1339,9 +1545,58 @@ export async function compileCodebaseMap(
           options.config,
         );
 
+        // Compute tri-state guard_status ("resolved" | "verified_none" | "unresolved_dynamic")
+        const routeAdapter = lang ? getAdapterForLanguage(lang) : null;
+        const supportsVerifiedNone =
+          routeAdapter?.supportsVerifiedNoneGuards ?? isJsTsRoute;
+        const crossedAmbiguousInGuardTrace = symbolIndex.traceFromSymbol(
+          ep.handler_symbol_id,
+          "guard",
+        ).crossed_ambiguous_edge;
+
+        let guardStatus: RouteGuardStatus;
+        let guardUnresolvedReason: UnresolvedGuardReason | undefined;
+
+        if (mergedGuards.guards.length > 0) {
+          guardStatus = "resolved";
+        } else if (!supportsVerifiedNone) {
+          guardStatus = "unresolved_dynamic";
+          guardUnresolvedReason = "adapter_guard_pass_pending";
+        } else if (
+          ep.guard_status === "unresolved_dynamic" &&
+          ep.guard_unresolved_reason
+        ) {
+          guardStatus = "unresolved_dynamic";
+          guardUnresolvedReason = ep.guard_unresolved_reason;
+        } else if (crossedAmbiguousInGuardTrace) {
+          guardStatus = "unresolved_dynamic";
+          guardUnresolvedReason = "ambiguous_dispatch";
+        } else if (
+          isJsTsRoute &&
+          (ep.framework === "nextjs_app" ||
+            ep.framework === "nextjs_pages" ||
+            ep.framework === "nextjs_server_action") &&
+          doesNextMiddlewareCoverRoute(ep.path, routes.next_middlewares)
+        ) {
+          guardStatus = "unresolved_dynamic";
+          guardUnresolvedReason = "global_filter_unparsed";
+        } else {
+          guardStatus = "verified_none";
+        }
+
+        const {
+          guard_status: _origGuardStatus,
+          guard_unresolved_reason: _origGuardReason,
+          ...epRest
+        } = ep;
+
         return {
-          ...ep,
+          ...epRest,
           guards: mergedGuards.guards,
+          guard_status: guardStatus,
+          ...(guardUnresolvedReason
+            ? { guard_unresolved_reason: guardUnresolvedReason }
+            : {}),
           ...(mergedGuards.guard_details.length > 0
             ? { guard_details: mergedGuards.guard_details }
             : {}),
@@ -1478,6 +1733,14 @@ export async function compileCodebaseMap(
         utf8Compare(a.version, b.version),
     );
 
+    const configLoaders = await extractConfigLoaders({
+      lockfileDependencies,
+      files: graph.files,
+      readSource: readSourceText,
+      packages,
+      preExtractedCodeLoaders,
+    });
+
     const excluded: ExcludedEntry[] = [...graph.excluded, ...data.excluded].sort(
       (a, b) =>
         utf8Compare(a.reason, b.reason) ||
@@ -1518,7 +1781,10 @@ export async function compileCodebaseMap(
       unresolved_imports: graph.unresolved_imports,
       import_aliases: graph.import_aliases,
       opaque_edges: graph.opaque_edges,
-      call_graph: graph.call_graph,
+      call_graph: mergedCallGraph,
+      ...(filteredAmbiguousSkips.length > 0
+        ? { ambiguous_dispatches_skipped: filteredAmbiguousSkips }
+        : {}),
       entry_points: entryPoints,
       next_middlewares: routes.next_middlewares,
       direct_db_operations: directDbOperations,
@@ -1531,6 +1797,7 @@ export async function compileCodebaseMap(
       ...(osCommandCalls.length > 0 ? { os_command_calls: osCommandCalls } : {}),
       env_vars: envVars,
       env_vars_dynamic: envVarsDynamic,
+      ...(configLoaders.length > 0 ? { config_loaders: configLoaders } : {}),
       docker_compose_services: envAndConfigs.docker_compose_services,
       github_workflows: envAndConfigs.github_workflows,
       k8s_manifests: envAndConfigs.k8s_manifests,
@@ -1555,6 +1822,9 @@ export async function compileCodebaseMap(
       import_aliases: body.import_aliases,
       opaque_edges: body.opaque_edges,
       call_graph: body.call_graph,
+      ...(body.ambiguous_dispatches_skipped
+        ? { ambiguous_dispatches_skipped: body.ambiguous_dispatches_skipped }
+        : {}),
       entry_points: body.entry_points,
       next_middlewares: body.next_middlewares,
       direct_db_operations: body.direct_db_operations,
@@ -1567,6 +1837,7 @@ export async function compileCodebaseMap(
       ...(body.os_command_calls ? { os_command_calls: body.os_command_calls } : {}),
       env_vars: body.env_vars,
       env_vars_dynamic: body.env_vars_dynamic,
+      ...(body.config_loaders ? { config_loaders: body.config_loaders } : {}),
       docker_compose_services: body.docker_compose_services,
       github_workflows: body.github_workflows,
       k8s_manifests: body.k8s_manifests,

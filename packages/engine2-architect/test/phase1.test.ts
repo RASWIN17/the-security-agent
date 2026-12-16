@@ -333,9 +333,9 @@ describe("Phase 1 — Hash Parity, Canonical JSON & Byte-Order Sorting", () => {
     expect(fp1).toBe(fp2);
     expect(fp1).toMatch(/^[0-9a-f]{64}$/);
 
-    const obj1 = { schema_version: "4.5.0", architecture_hash: "0".repeat(64), value: 1 };
-    const obj2 = { schema_version: "4.5.0", architecture_hash: "f".repeat(64), value: 1 };
-    const obj3 = { schema_version: "4.5.0", architecture_hash: "0".repeat(64), value: 2 };
+    const obj1 = { schema_version: "4.7.0", architecture_hash: "0".repeat(64), value: 1 };
+    const obj2 = { schema_version: "4.7.0", architecture_hash: "f".repeat(64), value: 1 };
+    const obj3 = { schema_version: "4.7.0", architecture_hash: "0".repeat(64), value: 2 };
     expect(computeArchitectureHash(obj1)).toBe(computeArchitectureHash(obj2));
     expect(computeArchitectureHash(obj1)).not.toBe(computeArchitectureHash(obj3));
   });

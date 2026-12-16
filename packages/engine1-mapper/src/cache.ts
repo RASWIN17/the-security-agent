@@ -23,9 +23,15 @@ export interface FileEdgeRow {
   dst_path: string;
 }
 
+export type UnresolvedImportReason =
+  | "undeclared_dependency"
+  | "missing_local_target"
+  | "unresolved";
+
 export interface UnresolvedImportRow {
   src_path: string;
   specifier: string;
+  reason?: UnresolvedImportReason;
 }
 
 export interface ImportAliasRow {
@@ -172,7 +178,7 @@ export function computeEngineFingerprint(options?: { queriesDir?: string }): str
   scmFiles.sort((a, b) => utf8Compare(a.rel, b.rel));
 
   let payload = `pkg:${pkgVersion}\n`;
-  payload += `parse_format:e1-03-v6\n`;
+  payload += `parse_format:e1-04-c7-v1\n`;
   payload += `grammars:${grammarVersions.join(",")}\n`;
   payload += `vendored_wasm:${vendoredDigest}\n`;
   for (const scm of scmFiles) {
@@ -241,6 +247,7 @@ export class MapCache {
       CREATE TABLE IF NOT EXISTS unresolved_imports (
         src_path TEXT NOT NULL,
         specifier TEXT NOT NULL,
+        reason TEXT,
         PRIMARY KEY (src_path, specifier)
       );
 
@@ -259,6 +266,13 @@ export class MapCache {
         PRIMARY KEY (symbol_id, skeleton_hash)
       );
     `);
+
+    const unresCols = this.db
+      .prepare("PRAGMA table_info(unresolved_imports)")
+      .all() as Array<{ name: string }>;
+    if (!unresCols.some((c) => c.name === "reason")) {
+      this.db.exec("ALTER TABLE unresolved_imports ADD COLUMN reason TEXT");
+    }
 
     this.engineFingerprint =
       options.engineFingerprint ??
@@ -439,32 +453,60 @@ export class MapCache {
 
   public replaceUnresolvedImports(
     srcPath: string,
-    specifiers: readonly string[],
+    items: readonly (
+      | string
+      | { specifier: string; reason?: UnresolvedImportReason }
+    )[],
   ): void {
     const normSrc = toPosix(srcPath);
-    const uniqueSpecs = sortUtf8([...new Set(specifiers)]);
+    const bySpec = new Map<string, UnresolvedImportReason | null>();
+    for (const item of items) {
+      const spec = typeof item === "string" ? item : item.specifier;
+      const reason = typeof item === "string" ? null : (item.reason ?? null);
+      const existing = bySpec.get(spec);
+      if (existing === undefined || (existing === null && reason !== null)) {
+        bySpec.set(spec, reason);
+      } else if (
+        existing === "unresolved" &&
+        reason !== null &&
+        reason !== "unresolved"
+      ) {
+        bySpec.set(spec, reason);
+      }
+    }
+    const sortedSpecs = sortUtf8([...bySpec.keys()]);
     this.runInTransaction(() => {
       this.db
         .prepare("DELETE FROM unresolved_imports WHERE src_path = ?")
         .run(normSrc);
       const insert = this.db.prepare(
-        "INSERT OR IGNORE INTO unresolved_imports (src_path, specifier) VALUES (?, ?)",
+        "INSERT OR REPLACE INTO unresolved_imports (src_path, specifier, reason) VALUES (?, ?, ?)",
       );
-      for (const spec of uniqueSpecs) {
-        insert.run(normSrc, spec);
+      for (const spec of sortedSpecs) {
+        insert.run(normSrc, spec, bySpec.get(spec) ?? null);
       }
     });
   }
 
   public getUnresolvedImports(): UnresolvedImportRow[] {
     const rows = this.db
-      .prepare("SELECT src_path, specifier FROM unresolved_imports")
-      .all() as unknown as UnresolvedImportRow[];
-    return rows.sort(
-      (a, b) =>
-        utf8Compare(a.src_path, b.src_path) ||
-        utf8Compare(a.specifier, b.specifier),
-    );
+      .prepare("SELECT src_path, specifier, reason FROM unresolved_imports")
+      .all() as unknown as Array<{
+      src_path: string;
+      specifier: string;
+      reason: UnresolvedImportReason | null;
+    }>;
+    return rows
+      .map((r) =>
+        r.reason
+          ? { src_path: r.src_path, specifier: r.specifier, reason: r.reason }
+          : { src_path: r.src_path, specifier: r.specifier },
+      )
+      .sort(
+        (a, b) =>
+          utf8Compare(a.src_path, b.src_path) ||
+          utf8Compare(a.specifier, b.specifier),
+      );
   }
 
   public replaceImportAliases(

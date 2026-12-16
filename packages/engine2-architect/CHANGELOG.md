@@ -1,5 +1,13 @@
 # Changelog — `@secplan/engine2-architect`
 
+## 4.7.0 (Schema `4.7.0`)
+
+Phase D Domain Disambiguation, Config-Loader Inventory Separation & Held-Out Validation upgrade:
+
+- **Schema Policy & Versioning (`4.7.0`):** Expanded closed `DOMAIN_IDS` enum with `"web_api_service"` (`L1`, activating `L2` floor escalation via `F1`/`F9`/`F12` when authentication/persistence/PII signals are present; 0-route static sites stay `"content_marketing_static"`), triggering minor bump `4.6.0` → `4.7.0` per `docs/schema-versioning-policy.md`.
+- **Config & Environment Loader Inventory:** Added optional `config_loaders[]` pass-through (`ConfigLoaderInventorySchema`, sanitized via `stripControlChars`, excluding `non_runtime` files, sorted deterministically) plus Markdown Section 9, isolated from domain classification.
+- **File Scope & Domain Noise Disambiguation:** Classified monorepo workspace manifests (`pnpm-workspace.yaml`, `lerna.json`, `nx.json`, `turbo.json`, `rush.json`, `biome.json*`), AI/editor dotfolders (`.ai/`, `.junie/`, `.amazonq/`, `.continue/`, `.zed/`, etc.), legacy migrations (`db/old_migrations/`), and frontend helper scripts (`ui/scripts/`, etc.) cleanly so non-runtime/UI identifiers (`sort_order`, `SmartPlaylistOrder`, `laravel/prompts`, `@playwright/mcp`, `usePrompt`, `pnpm-workspace.yaml`) no longer trigger false `ecommerce_marketplace`, `saas_b2b`, or `ai_agent` domains.
+
 ## 4.5.0 (Schema `4.5.0`)
 
 Additive precision, dialect-awareness, and Engine 1 `1.2.0` alignment upgrade (`E2-01`–`E2-08`, `G4`):

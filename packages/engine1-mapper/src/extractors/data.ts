@@ -1508,7 +1508,11 @@ export async function extractDataAccessAndSchemas(
         (i) => i.specifier !== null && i.specifier.startsWith("drizzle-orm"),
       );
       const hasSqlAlchemyImport = pf.imports.some(
-        (i) => i.specifier !== null && i.specifier.startsWith("sqlalchemy"),
+        (i) =>
+          i.specifier !== null &&
+          (i.specifier.startsWith("sqlalchemy") ||
+            i.specifier === "sqlmodel" ||
+            i.specifier.startsWith("sqlmodel.")),
       );
       const hasSqliteImport = pf.imports.some(
         (i) => i.specifier !== null && SQL_DRIVER_IMPORTS.has(i.specifier),
@@ -2249,16 +2253,109 @@ export async function extractDataAccessAndSchemas(
           }
         }
       } else if (pf.language === "python") {
-        // Track local variable -> Model class instantiations per function (`u = User(...)`)
-        const localVarModelMap = new Map<string, string>();
+        // Track enclosing function param types + local variable -> Model class mappings (`u = User(...)`, `u = session.get(User, id)`, `stmt = select(User)`)
+        const scopedVarModelMap = new Map<string, string>();
+        const globalVarModelMap = new Map<string, string>();
+
+        const lookupVarModel = (scopeId: string, varName: string): string | undefined =>
+          scopedVarModelMap.get(`${scopeId}\0${varName}`) ?? globalVarModelMap.get(varName);
+
+        const setVarModel = (scopeId: string, varName: string, model: string): void => {
+          scopedVarModelMap.set(`${scopeId}\0${varName}`, model);
+          globalVarModelMap.set(varName, model);
+        };
+
+        for (const fnDef of root.descendantsOfType("function_definition")) {
+          if (!fnDef) continue;
+          const fnScopeId = findEnclosingSymbolIdForNode(fnDef, pf, anonMap);
+          const params = fnDef.childForFieldName("parameters");
+          if (!params) continue;
+          for (const param of params.namedChildren) {
+            if (!param) continue;
+            if (param.type === "typed_parameter" || param.type === "typed_default_parameter") {
+              const pName =
+                param.childForFieldName("name")?.text ??
+                param.namedChildren.find((c) => c?.type === "identifier")?.text;
+              const pType = param.childForFieldName("type")?.text.trim();
+              if (
+                pName &&
+                pType &&
+                /^[A-Z][A-Za-z0-9_]*$/.test(pType) &&
+                pType !== "Session" &&
+                pType !== "AsyncSession" &&
+                pType !== "Any" &&
+                !pType.endsWith("Dep")
+              ) {
+                setVarModel(fnScopeId, pName, pType);
+              }
+            }
+          }
+        }
+
+        const inferModelFromPyExpr = (scopeId: string, expr: Node): string | null => {
+          if (expr.type === "identifier") {
+            return lookupVarModel(scopeId, expr.text) ?? null;
+          }
+          if (expr.type !== "call") return null;
+          const fnNode = expr.childForFieldName("function");
+          const cArgs = expr.childForFieldName("arguments");
+          const cPosArgs =
+            cArgs?.namedChildren.filter(
+              (c): c is Node => c !== null && c.type !== "keyword_argument",
+            ) ?? [];
+          if (!fnNode) return null;
+
+          // `User(...)` or `User.model_validate(...)` / `User.from_orm(...)`
+          if (fnNode.type === "identifier" && /^[A-Z]/.test(fnNode.text)) {
+            return fnNode.text;
+          }
+          if (fnNode.type === "attribute") {
+            const obj = fnNode.childForFieldName("object");
+            const attr = fnNode.childForFieldName("attribute")?.text ?? "";
+            if (
+              obj?.type === "identifier" &&
+              /^[A-Z]/.test(obj.text) &&
+              (attr === "model_validate" || attr === "from_orm" || attr === "parse_obj")
+            ) {
+              return obj.text;
+            }
+            // `session.get(User, id)` or `select(User)...` / `session.exec(stmt)...` / `session.query(User)...`
+            if (attr === "get" || attr === "query") {
+              const first = cPosArgs[0];
+              if (first?.type === "identifier" && /^[A-Z]/.test(first.text)) {
+                return first.text;
+              }
+            }
+            if (attr === "exec" || attr === "execute" || attr === "scalars") {
+              const first = cPosArgs[0];
+              if (first) {
+                const sub = inferModelFromPyExpr(scopeId, first);
+                if (sub) return sub;
+              }
+            }
+            if (obj) {
+              const chained = inferModelFromPyExpr(scopeId, obj);
+              if (chained) return chained;
+            }
+          }
+          if (fnNode.type === "identifier" && fnNode.text === "select") {
+            const first = cPosArgs[0];
+            if (first?.type === "identifier" && /^[A-Z]/.test(first.text)) {
+              return first.text;
+            }
+          }
+          return null;
+        };
+
         for (const assign of root.descendantsOfType("assignment")) {
           if (!assign) continue;
           const l = assign.childForFieldName("left");
           const r = assign.childForFieldName("right");
-          if (l?.type === "identifier" && r?.type === "call") {
-            const ctor = r.childForFieldName("function")?.text;
-            if (ctor && /^[A-Z]/.test(ctor)) {
-              localVarModelMap.set(l.text, ctor);
+          if (l?.type === "identifier" && r) {
+            const scopeId = findEnclosingSymbolIdForNode(assign, pf, anonMap);
+            const inferred = inferModelFromPyExpr(scopeId, r);
+            if (inferred) {
+              setVarModel(scopeId, l.text, inferred);
             }
           }
         }
@@ -2308,7 +2405,7 @@ export async function extractDataAccessAndSchemas(
               (name === "select" || name === "insert" || name === "update" || name === "delete") &&
               (hasSqlAlchemyImport || /^[A-Z]/.test(firstArg.text))
             ) {
-              const target = extractPythonModelArg(firstArg, localVarModelMap);
+              const target = extractPythonModelArg(firstArg, enclosingId, lookupVarModel);
               if (target) {
                 directOps.push({
                   symbol_id: enclosingId,
@@ -2332,7 +2429,7 @@ export async function extractDataAccessAndSchemas(
           if (attr === "query" || attr === "get") {
             const firstArg = posArgs[0];
             if (firstArg && /^[A-Z]/.test(firstArg.text)) {
-              const target = extractPythonModelArg(firstArg, localVarModelMap);
+              const target = extractPythonModelArg(firstArg, enclosingId, lookupVarModel);
               if (target) {
                 directOps.push({
                   symbol_id: enclosingId,
@@ -2370,7 +2467,7 @@ export async function extractDataAccessAndSchemas(
           if (SQLALCHEMY_WRITE_METHODS.has(attr)) {
             const firstArg = posArgs[0];
             if (firstArg) {
-              const target = extractPythonModelArg(firstArg, localVarModelMap);
+              const target = extractPythonModelArg(firstArg, enclosingId, lookupVarModel);
               if (target) {
                 directOps.push({
                   symbol_id: enclosingId,
@@ -2917,16 +3014,33 @@ export async function extractDataAccessAndSchemas(
 
 function extractPythonModelArg(
   argNode: Node,
-  localVarModelMap: ReadonlyMap<string, string>,
+  scopeId: string,
+  lookupVarModel: (scopeId: string, varName: string) => string | undefined,
 ): string | null {
   if (argNode.type === "identifier") {
-    return localVarModelMap.get(argNode.text) ?? argNode.text;
+    return lookupVarModel(scopeId, argNode.text) ?? argNode.text;
   }
   if (argNode.type === "attribute") {
     return argNode.childForFieldName("object")?.text ?? argNode.text;
   }
   if (argNode.type === "call") {
-    return argNode.childForFieldName("function")?.text ?? null;
+    const fn = argNode.childForFieldName("function");
+    if (fn?.type === "attribute") {
+      const obj = fn.childForFieldName("object");
+      const attr = fn.childForFieldName("attribute")?.text ?? "";
+      if (obj?.type === "identifier" && obj.text === "func") {
+        // Ignore SQL aggregate helper expressions such as `select(func.count())`
+        return null;
+      }
+      if (
+        obj?.type === "identifier" &&
+        /^[A-Z]/.test(obj.text) &&
+        (attr === "model_validate" || attr === "from_orm" || attr === "parse_obj")
+      ) {
+        return obj.text;
+      }
+    }
+    return fn?.text ?? null;
   }
   return null;
 }

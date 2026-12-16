@@ -1,12 +1,11 @@
 import path from "node:path";
 import YAML from "yaml";
 import type { Node, Tree } from "web-tree-sitter";
-import type { SqlColumn, SqlTable } from "../extractors/data.js";
-import type { HttpBodyMode, RouteEntryPoint } from "../extractors/routes.js";
+import type { SqlColumn } from "../extractors/data.js";
+import type { HttpBodyMode, RouteEntryPoint, RouteGuardStatus, UnresolvedGuardReason } from "../extractors/routes.js";
 import {
   buildAstSkeleton,
   type ExtractedDecorator,
-  type ExtractedSymbol,
 } from "../extractors/symbols.js";
 import {
   hashContent,
@@ -20,13 +19,22 @@ import {
   normalizeNonJsRouteParams,
   type AdapterFileResult,
   type AdapterManifestResult,
+  type AdapterWorkspaceContext,
   type AdapterWorkspaceFile,
   type Engine2DependencyRecord,
   type LanguageAdapter,
   type PackageFramework,
   type PackageRecord,
   type RepoFileInput,
+  type SymbolAuthFact,
 } from "./adapter.js";
+import {
+  extractJavaPackageImportsRelationsAndFacts,
+  extractSpringSecurityModel,
+  evaluateSpringEndpointSecurity,
+  isJavaExternalRef,
+  loadDefaultSpringProperties,
+} from "./java-helpers.js";
 import { extractRawSqlTargets } from "./sql-helpers.js";
 
 const SPRING_METHOD_MAPPINGS: Record<string, string> = {
@@ -124,7 +132,6 @@ function extractAnnotationPaths(ann: Node): string[] {
   if (!args) return [""];
 
   const paths: string[] = [];
-  // Check key-value pairs `value = "..."` or `path = "..."`
   let hasNamedPairs = false;
   for (const child of args.namedChildren) {
     if (!child) continue;
@@ -245,7 +252,6 @@ function parsePomXml(content: string): {
 } {
   const stripped = normalizeLF(content).replace(/<!--[\s\S]*?-->/g, "");
 
-  // Extract <properties> for `${prop}` resolution
   const props = new Map<string, string>();
   const propsMatch = /<properties>([\s\S]*?)<\/properties>/i.exec(stripped);
   if (propsMatch && propsMatch[1]) {
@@ -266,7 +272,6 @@ function parsePomXml(content: string): {
     }
   }
 
-  // Remove <dependencyManagement> and <parent> so we parse direct <dependencies> cleanly
   const withoutMgmt = stripped
     .replace(/<dependencyManagement>[\s\S]*?<\/dependencyManagement>/gi, "")
     .replace(/<parent>[\s\S]*?<\/parent>/gi, "");
@@ -320,7 +325,6 @@ function parseGradleBuild(content: string): {
   const deps: Engine2DependencyRecord[] = [];
   const seen = new Set<string>();
 
-  // String coordinate notation: implementation("group:artifact:version") or implementation 'group:artifact:version'
   const strCoordRe =
     /\b(?:implementation|api|compileOnly|runtimeOnly|testImplementation|annotationProcessor|kapt)\s*\(?\s*["']([^"'\s:]+):([^"'\s:]+)(?::([^"'\s:]+))?["']\s*\)?/g;
   for (const m of normalized.matchAll(strCoordRe)) {
@@ -336,7 +340,6 @@ function parseGradleBuild(content: string): {
     }
   }
 
-  // Map notation: implementation group: '...', name: '...', version: '...'
   const mapCoordRe =
     /\b(?:implementation|api|compileOnly|runtimeOnly|testImplementation)\s+group\s*:\s*["']([^"']+)["']\s*,\s*name\s*:\s*["']([^"']+)["'](?:\s*,\s*version\s*:\s*["']([^"']+)["'])?/g;
   for (const m of normalized.matchAll(mapCoordRe)) {
@@ -382,7 +385,11 @@ function isJavaTestPath(filePath: string): boolean {
 /**
  * Java (`Spring Boot`) LanguageAdapter:
  * - Manifests: `pom.xml` (`group:artifact`), `build.gradle(.kts)`, `gradle.lockfile`
- * - Routes: class `@RequestMapping` + `@GetMapping`/`@PostMapping`/`@PutMapping`/`@DeleteMapping`/`@PatchMapping`
+ * - Cross-file symbols & security: package `namespace_decl`, `imports`, `type_relations` (class/OpenAPI interface inheritance),
+ *   ordered Boot 2 (`WebSecurityConfigurerAdapter`) & Boot 3 (`SecurityFilterChain` + `@Order` + `securityMatcher` + `authorizeHttpRequests`)
+ *   first-match rule evaluation, `@ConditionalOnProperty` vs `application.properties`/`application.yml`,
+ *   `@PreAuthorize`/`@PostAuthorize`/`@Secured`/`@RolesAllowed`, `OncePerRequestFilter`/`HandlerInterceptor` auth facts, and tri-state `guard_status`
+ * - Routes: class/interface `@RequestMapping` + `@GetMapping`/`@PostMapping`/`@PutMapping`/`@DeleteMapping`/`@PatchMapping` + OpenAPI interfaces
  * - SQL/ORM: `@Entity`/`@Table(name=...)`, JPA repositories, `@Query`, raw SQL (`JdbcTemplate`/`PreparedStatement`)
  * - Env vars: `System.getenv(...)`, `@Value("${...}")`
  * - Outbound HTTP (`RestTemplate`, `WebClient`, `HttpClient`, `OkHttpClient`), `MultipartFile`, `SseEmitter`/`@ServerEndpoint`
@@ -392,6 +399,7 @@ export class JavaLanguageAdapter implements LanguageAdapter {
   public readonly languages = ["java"] as const;
   public readonly extensions = [".java"] as const;
   public readonly authoritativeExtractor = true;
+  public readonly supportsVerifiedNoneGuards = true;
 
   public parseFile(
     ast: Tree | null,
@@ -402,7 +410,23 @@ export class JavaLanguageAdapter implements LanguageAdapter {
     if (!ast) return res;
 
     const root = ast.rootNode;
-    const httpClientVars = new Map<string, string>(); // varName -> clientType
+    const httpClientVars = new Map<string, string>();
+
+    const relData = extractJavaPackageImportsRelationsAndFacts(
+      root,
+      filePath,
+      findEnclosingJavaSymbolId,
+    );
+    if (relData.packageName) {
+      res.namespace_decl = {
+        package_or_namespace: relData.packageName,
+        autoload_convention: "jvm",
+      };
+    }
+    res.imports = relData.imports;
+    if (relData.typeRelations.length > 0) res.type_relations = relData.typeRelations;
+    res.call_sites = relData.callSites;
+    if (relData.authFacts.length > 0) res.symbol_auth_facts = relData.authFacts;
 
     // Check imports for realtime & multipart signals
     for (const imp of root.descendantsOfType("import_declaration")) {
@@ -422,7 +446,7 @@ export class JavaLanguageAdapter implements LanguageAdapter {
     }
 
     // Extract field & local variable types for HTTP clients & repositories
-    const repoVars = new Map<string, string>(); // varName -> entity/table name
+    const repoVars = new Map<string, string>();
     for (const field of root.descendantsOfType([
       "field_declaration",
       "local_variable_declaration",
@@ -459,7 +483,6 @@ export class JavaLanguageAdapter implements LanguageAdapter {
         }
       }
 
-      // Check `@Value("${ENV_VAR}")` on fields and parameters
       for (const ann of getAnnotationsFromModifiers(field)) {
         if (getAnnotationName(ann) === "Value") {
           const rawVal = extractAnnotationNamedString(ann, "value");
@@ -475,7 +498,7 @@ export class JavaLanguageAdapter implements LanguageAdapter {
       }
     }
 
-    // 1. Inspect classes & interfaces: symbols, @Entity/@Table, JPA repositories, Spring Boot routes, @ServerEndpoint
+    // 1. Inspect classes & interfaces: symbols, @Entity/@Table, JPA repositories, @ServerEndpoint
     const classesAndIfaces = root.descendantsOfType([
       "class_declaration",
       "interface_declaration",
@@ -512,12 +535,10 @@ export class JavaLanguageAdapter implements LanguageAdapter {
         skeleton_hash: hashContent(symSkeleton),
       });
 
-      // `@ServerEndpoint` WebSocket realtime
       if (anns.some((a) => getAnnotationName(a) === "ServerEndpoint")) {
         res.hasRealtime = true;
       }
 
-      // JPA `@Entity` / `@Table(name = "...")`
       const hasEntity = anns.some((a) => getAnnotationName(a) === "Entity");
       const tableAnn = anns.find((a) => getAnnotationName(a) === "Table");
       if (hasEntity || tableAnn) {
@@ -559,7 +580,6 @@ export class JavaLanguageAdapter implements LanguageAdapter {
         });
       }
 
-      // Spring Data JPA Repository interface (`extends JpaRepository<Order, Long>`)
       if (cls.type === "interface_declaration") {
         const headerText = cls.text.split("{")[0] ?? "";
         const jpaMatch =
@@ -581,14 +601,6 @@ export class JavaLanguageAdapter implements LanguageAdapter {
         }
       }
 
-      // Class-level Spring `@RequestMapping` prefixes & security guards
-      const classReqAnn = anns.find((a) => getAnnotationName(a) === "RequestMapping");
-      const classPrefixes = classReqAnn ? extractAnnotationPaths(classReqAnn) : [""];
-      const classGuards = anns
-        .filter((a) => SPRING_GUARD_ANNOTATIONS.has(getAnnotationName(a)))
-        .map((a) => getAnnotationName(a));
-
-      // Inspect methods inside class/interface body
       const body = cls.childForFieldName("body");
       if (!body) continue;
 
@@ -623,9 +635,9 @@ export class JavaLanguageAdapter implements LanguageAdapter {
           skeleton_hash: hashContent(mSkel),
         });
 
-        // JPA `@Query("SELECT ...")`
         for (const a of mAnns) {
-          if (getAnnotationName(a) === "Query") {
+          const aName = getAnnotationName(a);
+          if (aName === "Query") {
             const sqlStr = extractAnnotationNamedString(a, "value");
             if (sqlStr) {
               const targets = extractRawSqlTargets(sqlStr);
@@ -650,93 +662,30 @@ export class JavaLanguageAdapter implements LanguageAdapter {
                 });
               }
             }
+          } else if (
+            a.text.includes("text/event-stream") ||
+            a.text.includes("TEXT_EVENT_STREAM")
+          ) {
+            res.hasRealtime = true;
+          } else if (
+            a.text.includes("multipart/form-data") ||
+            a.text.includes("MULTIPART_FORM_DATA")
+          ) {
+            res.hasMultipart = true;
           }
         }
 
-        // Spring Web route mapping annotations
-        const methodGuards = [
-          ...classGuards,
-          ...mAnns
-            .filter((a) => SPRING_GUARD_ANNOTATIONS.has(getAnnotationName(a)))
-            .map((a) => getAnnotationName(a)),
-        ];
-        const methodValidators: string[] = [];
         const paramsNode = member.childForFieldName("parameters");
-        let isMultipartHandler = false;
-        if (paramsNode) {
-          if (
-            paramsNode.text.includes("MultipartFile") ||
-            paramsNode.text.includes("@RequestPart")
-          ) {
-            isMultipartHandler = true;
-            res.hasMultipart = true;
-          }
-          if (
-            paramsNode.text.includes("@Valid") ||
-            paramsNode.text.includes("@Validated")
-          ) {
-            methodValidators.push("javax.validation.Valid");
-          }
+        if (
+          paramsNode &&
+          (paramsNode.text.includes("MultipartFile") ||
+            paramsNode.text.includes("@RequestPart"))
+        ) {
+          res.hasMultipart = true;
         }
         const returnTypeText = member.childForFieldName("type")?.text ?? "";
         if (returnTypeText.includes("SseEmitter")) {
           res.hasRealtime = true;
-        }
-
-        const bodyMode: HttpBodyMode = isMultipartHandler
-          ? "multipart"
-          : (paramsNode?.text.includes("@RequestBody") ?? false)
-            ? "json"
-            : "none";
-        const skipRouteEmit =
-          isJavaTestPath(filePath) || cls.type === "interface_declaration";
-
-        for (const a of mAnns) {
-          const aName = getAnnotationName(a);
-          let httpMethods: string[] = [];
-          if (SPRING_METHOD_MAPPINGS[aName]) {
-            httpMethods = [SPRING_METHOD_MAPPINGS[aName]!];
-          } else if (aName === "RequestMapping") {
-            httpMethods = extractRequestMappingMethods(a);
-          } else {
-            continue;
-          }
-
-          if (a.text.includes("text/event-stream") || a.text.includes("TEXT_EVENT_STREAM")) {
-            res.hasRealtime = true;
-          }
-          if (a.text.includes("multipart/form-data") || a.text.includes("MULTIPART_FORM_DATA")) {
-            isMultipartHandler = true;
-            res.hasMultipart = true;
-          }
-
-          if (skipRouteEmit) continue;
-
-          const methodPaths = extractAnnotationPaths(a);
-          const resolvedBodyMode: HttpBodyMode = isMultipartHandler
-            ? "multipart"
-            : bodyMode;
-
-          for (const cp of classPrefixes) {
-            for (const mp of methodPaths) {
-              const fullPath = normalizeNonJsRouteParams(joinRoutePath(cp, mp));
-              for (const httpMethod of httpMethods) {
-                res.entryPoints.push({
-                  route_id: `${httpMethod} ${fullPath}::${methodSymbolId}`,
-                  framework: "spring_boot",
-                  method: httpMethod,
-                  path: fullPath,
-                  file_path: filePath,
-                  handler_symbol_id: methodSymbolId,
-                  start_line: member.startPosition.row + 1,
-                  middlewares: [],
-                  guards: sortUtf8([...new Set(methodGuards)]),
-                  validators: sortUtf8([...new Set(methodValidators)]),
-                  body_mode: resolvedBodyMode,
-                });
-              }
-            }
-          }
         }
       }
     }
@@ -757,7 +706,6 @@ export class JavaLanguageAdapter implements LanguageAdapter {
         ? args.namedChildren.filter((c): c is Node => c !== null)
         : [];
 
-      // `System.getenv(...)`
       if (objText === "System" && methodName === "getenv") {
         const firstArg = argNodes[0];
         if (firstArg) {
@@ -777,7 +725,6 @@ export class JavaLanguageAdapter implements LanguageAdapter {
         continue;
       }
 
-      // Outbound HTTP (`RestTemplate`, `WebClient`, `HttpClient`, `OkHttpClient`)
       const rootObj = objText.split(".")[0]?.replace(/^this\./, "") ?? "";
       const clientType =
         httpClientVars.get(rootObj) ??
@@ -794,7 +741,6 @@ export class JavaLanguageAdapter implements LanguageAdapter {
         });
       }
 
-      // JPA repository calls (`userRepository.findById(...)`, `userRepository.save(...)`)
       const repoTable = repoVars.get(rootObj) ?? repoVars.get(objText.replace(/^this\./, ""));
       if (repoTable) {
         if (
@@ -828,7 +774,6 @@ export class JavaLanguageAdapter implements LanguageAdapter {
         }
       }
 
-      // Raw SQL (`jdbcTemplate.query("SELECT ...")`, `conn.prepareStatement(...)`)
       if (JAVA_SQL_METHODS.has(methodName)) {
         const sqlArg = argNodes.find((a) => a.type === "string_literal");
         const rawSql = sqlArg ? unquoteJavaString(sqlArg) : null;
@@ -890,11 +835,100 @@ export class JavaLanguageAdapter implements LanguageAdapter {
   public extractWorkspaceRoutes(
     files: readonly AdapterWorkspaceFile[],
     repoFiles: readonly RepoFileInput[] = [],
+    context?: AdapterWorkspaceContext,
   ): RouteEntryPoint[] {
     interface MappedMethodSpec {
       method: string;
       path: string;
       bodyMode: HttpBodyMode;
+    }
+
+    const symbolIndex = context?.symbolIndex;
+    const configGuardNames = new Set(
+      (context?.config?.auth_guards ?? []).map((g) => g.name),
+    );
+    const nonTestFiles = files.filter((f) => !isJavaTestPath(f.path));
+
+    // Check if `pom.xml` / `build.gradle` declares `spring-boot-starter-security` / `spring-security`
+    let hasSecurityDependency = false;
+    for (const rf of repoFiles) {
+      const b = path.posix.basename(rf.path);
+      if (b === "pom.xml" || b === "build.gradle" || b === "build.gradle.kts") {
+        const txt = rf.readContent();
+        if (txt.includes("spring-boot-starter-security") || txt.includes("spring-security-config")) {
+          hasSecurityDependency = true;
+        }
+      }
+    }
+
+    // Collect `symbol_auth_facts` across all Java files (for OncePerRequestFilter / HandlerInterceptor checks)
+    const authFactsBySymbolId = new Map<string, SymbolAuthFact>();
+    const authFactsByClassLeaf = new Map<string, SymbolAuthFact[]>();
+    const classGuardAnnsBySymId = new Map<string, string[]>();
+    const classReqPrefixesBySymId = new Map<string, string[]>();
+
+    for (const file of nonTestFiles) {
+      const parsedRel = extractJavaPackageImportsRelationsAndFacts(
+        file.tree.rootNode,
+        file.path,
+        findEnclosingJavaSymbolId,
+      );
+      for (const f of parsedRel.authFacts) {
+        authFactsBySymbolId.set(f.symbol_id, f);
+        const leaf = f.symbol_id.split("::").pop()?.split(".")[0] ?? "";
+        if (leaf) {
+          const list = authFactsByClassLeaf.get(leaf) ?? [];
+          list.push(f);
+          authFactsByClassLeaf.set(leaf, list);
+        }
+      }
+      for (const cls of file.tree.rootNode.descendantsOfType([
+        "class_declaration",
+        "interface_declaration",
+      ])) {
+        if (!cls) continue;
+        const cName = cls.childForFieldName("name")?.text;
+        if (!cName) continue;
+        const symId = `${file.path}::${cName}`;
+        const anns = getAnnotationsFromModifiers(cls);
+        const cGuards = anns
+          .filter((a) => SPRING_GUARD_ANNOTATIONS.has(getAnnotationName(a)))
+          .map((a) => getAnnotationName(a));
+        if (cGuards.length > 0) classGuardAnnsBySymId.set(symId, cGuards);
+        const reqAnn = anns.find((a) => getAnnotationName(a) === "RequestMapping");
+        if (reqAnn) classReqPrefixesBySymId.set(symId, extractAnnotationPaths(reqAnn));
+      }
+    }
+
+    const appProps = loadDefaultSpringProperties(repoFiles);
+    const secModel = extractSpringSecurityModel(
+      nonTestFiles.map((f) => ({ path: f.path, rootNode: f.tree.rootNode })),
+      hasSecurityDependency,
+      appProps,
+    );
+
+    const activeInterceptorGuards: string[] = [];
+    for (const intCls of secModel.interceptorClasses) {
+      const hits = authFactsByClassLeaf.get(intCls) ?? [];
+      if (hits.some((f) => f.has_cred_read && f.has_unauth_outcome) || configGuardNames.has(intCls)) {
+        activeInterceptorGuards.push(intCls);
+      }
+    }
+
+    // Check custom filter auth facts on active chains
+    const activeChainAuthFilters = new Map<string, string[]>();
+    for (const chain of secModel.chains) {
+      if (!chain.active) continue;
+      const guardsInFilters: string[] = [];
+      for (const cf of chain.customFilters) {
+        const hits = authFactsByClassLeaf.get(cf) ?? [];
+        if (hits.some((f) => f.has_cred_read && f.has_unauth_outcome) || configGuardNames.has(cf)) {
+          guardsInFilters.push(cf);
+        }
+      }
+      if (guardsInFilters.length > 0) {
+        activeChainAuthFilters.set(chain.beanName, guardsInFilters);
+      }
     }
 
     // 1. Index OpenAPI/Swagger paths by operationId when present (Spring OpenAPI Generator pattern)
@@ -949,14 +983,14 @@ export class JavaLanguageAdapter implements LanguageAdapter {
           }
         }
       } catch {
-        // ignore malformed OpenAPI YAML/JSON
+        // ignore malformed OpenAPI
       }
     }
 
     // 2. Index Spring annotations defined directly on Java interfaces (`interface OwnersApi`)
     const ifaceMethodRoutes = new Map<string, Map<string, MappedMethodSpec[]>>();
-    for (const file of files) {
-      if (isJavaTestPath(file.path)) continue;
+    const ifaceMethodGuards = new Map<string, Map<string, string[]>>();
+    for (const file of nonTestFiles) {
       for (const iface of file.tree.rootNode.descendantsOfType("interface_declaration")) {
         if (!iface) continue;
         const ifaceName = iface.childForFieldName("name")?.text;
@@ -965,13 +999,25 @@ export class JavaLanguageAdapter implements LanguageAdapter {
         const ifaceAnns = getAnnotationsFromModifiers(iface);
         const ifaceReqAnn = ifaceAnns.find((a) => getAnnotationName(a) === "RequestMapping");
         const ifacePrefixes = ifaceReqAnn ? extractAnnotationPaths(ifaceReqAnn) : [""];
+        const ifaceClassGuards = ifaceAnns
+          .filter((a) => SPRING_GUARD_ANNOTATIONS.has(getAnnotationName(a)))
+          .map((a) => getAnnotationName(a));
 
         const mMap = new Map<string, MappedMethodSpec[]>();
+        const gMap = new Map<string, string[]>();
         for (const member of body.namedChildren) {
           if (!member || member.type !== "method_declaration") continue;
           const mName = member.childForFieldName("name")?.text;
           if (!mName) continue;
           const mAnns = getAnnotationsFromModifiers(member);
+          const mGuards = [
+            ...ifaceClassGuards,
+            ...mAnns
+              .filter((a) => SPRING_GUARD_ANNOTATIONS.has(getAnnotationName(a)))
+              .map((a) => getAnnotationName(a)),
+          ];
+          if (mGuards.length > 0) gMap.set(mName, mGuards);
+
           const pText = member.childForFieldName("parameters")?.text ?? "";
           const mBodyMode: HttpBodyMode =
             pText.includes("MultipartFile") || pText.includes("@RequestPart")
@@ -1009,25 +1055,57 @@ export class JavaLanguageAdapter implements LanguageAdapter {
         if (mMap.size > 0) {
           ifaceMethodRoutes.set(ifaceName, mMap);
         }
+        if (gMap.size > 0) {
+          ifaceMethodGuards.set(ifaceName, gMap);
+        }
       }
     }
 
-    // 3. Emit interface-inherited or OpenAPI-backed Spring controller routes on `@Override` / implementing classes
-    const extraRoutes: RouteEntryPoint[] = [];
-    for (const file of files) {
-      if (isJavaTestPath(file.path)) continue;
+    const methodSecurityEffective = !(
+      secModel.hasMethodSecurityAnnotation && !secModel.hasActiveMethodSecurity
+    );
+
+    const routesById = new Map<string, RouteEntryPoint>();
+
+    for (const file of nonTestFiles) {
       for (const cls of file.tree.rootNode.descendantsOfType("class_declaration")) {
         if (!cls) continue;
         const clsName = cls.childForFieldName("name")?.text;
         const body = cls.childForFieldName("body");
         if (!clsName || !body) continue;
 
+        const clsSymbolId = `${file.path}::${clsName}`;
         const anns = getAnnotationsFromModifiers(cls);
-        const isController = anns.some((a) => {
+        const classReqAnn = anns.find((a) => getAnnotationName(a) === "RequestMapping");
+        const classPrefixes = classReqAnn ? extractAnnotationPaths(classReqAnn) : [""];
+        const isExplicitController = anns.some((a) => {
           const n = getAnnotationName(a);
           return n === "RestController" || n === "Controller";
         });
-        if (!isController) continue;
+
+        // Inherit class-level guards across extends / implements using WorkspaceSymbolIndex
+        const inheritedClassGuards: string[] = [];
+        let unresolvedAncestor = false;
+        if (symbolIndex) {
+          const chain = symbolIndex.resolveInheritanceChain(clsSymbolId);
+          for (const anc of chain.ancestors) {
+            const ancGuards = classGuardAnnsBySymId.get(anc.symbol_id);
+            if (ancGuards) inheritedClassGuards.push(...ancGuards);
+          }
+          if (chain.has_unresolved_ancestor) {
+            const nonExtMissing = chain.unresolved_refs.filter(
+              (r) => !isJavaExternalRef(r),
+            );
+            if (nonExtMissing.length > 0) {
+              unresolvedAncestor = true;
+            }
+          }
+        }
+
+        const directClassGuards = anns
+          .filter((a) => SPRING_GUARD_ANNOTATIONS.has(getAnnotationName(a)))
+          .map((a) => getAnnotationName(a));
+        const allClassGuards = [...inheritedClassGuards, ...directClassGuards];
 
         const ifaceNode = cls.childForFieldName("interfaces");
         const ifaceNames = ifaceNode
@@ -1036,13 +1114,6 @@ export class JavaLanguageAdapter implements LanguageAdapter {
               .map((n: Node | null) => n?.text ?? "")
               .filter(Boolean)
           : [];
-        if (ifaceNames.length === 0) continue;
-
-        const classReqAnn = anns.find((a) => getAnnotationName(a) === "RequestMapping");
-        const classPrefixes = classReqAnn ? extractAnnotationPaths(classReqAnn) : [""];
-        const classGuards = anns
-          .filter((a) => SPRING_GUARD_ANNOTATIONS.has(getAnnotationName(a)))
-          .map((a) => getAnnotationName(a));
 
         for (const member of body.namedChildren) {
           if (!member || member.type !== "method_declaration") continue;
@@ -1050,65 +1121,150 @@ export class JavaLanguageAdapter implements LanguageAdapter {
           if (!mName) continue;
 
           const mAnns = getAnnotationsFromModifiers(member);
-          const hasDirectMapping = mAnns.some((a) => {
-            const n = getAnnotationName(a);
-            return Boolean(SPRING_METHOD_MAPPINGS[n]) || n === "RequestMapping";
-          });
-          if (hasDirectMapping) continue;
-
-          const hasOverride = mAnns.some((a) => getAnnotationName(a) === "Override");
-          let inheritedSpecs: MappedMethodSpec[] = [];
-          for (const ifName of ifaceNames) {
-            const hit = ifaceMethodRoutes.get(ifName)?.get(mName);
-            if (hit && hit.length > 0) {
-              inheritedSpecs = inheritedSpecs.concat(hit);
-            }
-          }
-          if (inheritedSpecs.length === 0 && (hasOverride || ifaceNames.some((n) => n.endsWith("Api")))) {
-            inheritedSpecs = openApiOpsById.get(mName) ?? [];
-          }
-          if (inheritedSpecs.length === 0) continue;
-
+          const methodSymbolId = `${file.path}::${clsName}.${mName}`;
           const paramsNode = member.childForFieldName("parameters");
           const pText = paramsNode?.text ?? "";
-          const methodGuards = sortUtf8([
-            ...new Set([
-              ...classGuards,
-              ...mAnns
-                .filter((a) => SPRING_GUARD_ANNOTATIONS.has(getAnnotationName(a)))
-                .map((a) => getAnnotationName(a)),
-            ]),
-          ]);
-          const methodValidators: string[] = [];
-          if (pText.includes("@Valid") || pText.includes("@Validated")) {
-            methodValidators.push("javax.validation.Valid");
-          }
-          const isMultipart =
+          const returnTypeText = member.childForFieldName("type")?.text ?? "";
+          const methodValidators =
+            pText.includes("@Valid") || pText.includes("@Validated")
+              ? ["javax.validation.Valid"]
+              : [];
+          const hasMultipartParam =
             pText.includes("MultipartFile") || pText.includes("@RequestPart");
-          const methodSymbolId = `${file.path}::${clsName}.${mName}`;
 
-          for (const cp of classPrefixes) {
-            for (const spec of inheritedSpecs) {
-              const fullPath = normalizeNonJsRouteParams(joinRoutePath(cp, spec.path));
-              const resolvedBodyMode: HttpBodyMode = isMultipart
-                ? "multipart"
-                : spec.bodyMode !== "none"
-                  ? spec.bodyMode
-                  : pText.includes("@RequestBody")
-                    ? "json"
-                    : "none";
-              extraRoutes.push({
-                route_id: `${spec.method} ${fullPath}::${methodSymbolId}`,
+          // Collect mapping specs from EITHER direct method annotations OR implemented interfaces/OpenAPI
+          const methodMappingSpecs: MappedMethodSpec[] = [];
+          let sawDirectMapping = false;
+          let mappingMultipart = hasMultipartParam;
+
+          for (const a of mAnns) {
+            const aName = getAnnotationName(a);
+            let httpMethods: string[] = [];
+            if (SPRING_METHOD_MAPPINGS[aName]) {
+              httpMethods = [SPRING_METHOD_MAPPINGS[aName]!];
+            } else if (aName === "RequestMapping") {
+              httpMethods = extractRequestMappingMethods(a);
+            } else {
+              continue;
+            }
+            sawDirectMapping = true;
+            if (
+              a.text.includes("multipart/form-data") ||
+              a.text.includes("MULTIPART_FORM_DATA")
+            ) {
+              mappingMultipart = true;
+            }
+            const bm: HttpBodyMode = mappingMultipart
+              ? "multipart"
+              : pText.includes("@RequestBody")
+                ? "json"
+                : "none";
+            for (const cp of classPrefixes) {
+              for (const mp of extractAnnotationPaths(a)) {
+                const fullPath = normalizeNonJsRouteParams(joinRoutePath(cp, mp));
+                for (const hm of httpMethods) {
+                  methodMappingSpecs.push({ method: hm, path: fullPath, bodyMode: bm });
+                }
+              }
+            }
+          }
+
+          const ifaceMethodGuardsForM: string[] = [];
+          if (!sawDirectMapping && isExplicitController && ifaceNames.length > 0) {
+            const hasOverride = mAnns.some((a) => getAnnotationName(a) === "Override");
+            let inheritedSpecs: MappedMethodSpec[] = [];
+            for (const ifName of ifaceNames) {
+              const gHit = ifaceMethodGuards.get(ifName)?.get(mName);
+              if (gHit) ifaceMethodGuardsForM.push(...gHit);
+              const hit = ifaceMethodRoutes.get(ifName)?.get(mName);
+              if (hit && hit.length > 0) inheritedSpecs = inheritedSpecs.concat(hit);
+            }
+            if (
+              inheritedSpecs.length === 0 &&
+              (hasOverride || ifaceNames.some((n) => n.endsWith("Api")))
+            ) {
+              inheritedSpecs = openApiOpsById.get(mName) ?? [];
+            }
+            for (const cp of classPrefixes) {
+              for (const spec of inheritedSpecs) {
+                const fullPath = normalizeNonJsRouteParams(joinRoutePath(cp, spec.path));
+                const bm: HttpBodyMode = mappingMultipart
+                  ? "multipart"
+                  : spec.bodyMode !== "none"
+                    ? spec.bodyMode
+                    : pText.includes("@RequestBody")
+                      ? "json"
+                      : "none";
+                methodMappingSpecs.push({ method: spec.method, path: fullPath, bodyMode: bm });
+              }
+            }
+          }
+
+          if (methodMappingSpecs.length === 0) continue;
+
+          const explicitPermitAllMethod =
+            methodSecurityEffective &&
+            mAnns.some((a) => getAnnotationName(a) === "PermitAll");
+          const directMethodGuards = methodSecurityEffective
+            ? [
+                ...allClassGuards,
+                ...ifaceMethodGuardsForM,
+                ...mAnns
+                  .filter((a) => SPRING_GUARD_ANNOTATIONS.has(getAnnotationName(a)))
+                  .map((a) => getAnnotationName(a)),
+              ]
+            : [];
+
+          for (const spec of methodMappingSpecs) {
+            const secEval = evaluateSpringEndpointSecurity(
+              spec.method,
+              spec.path,
+              secModel,
+            );
+            const allGuardsSet = new Set<string>([
+              ...(explicitPermitAllMethod ? [] : directMethodGuards),
+              ...secEval.chainGuards,
+              ...activeInterceptorGuards,
+            ]);
+            for (const fg of activeChainAuthFilters.values()) {
+              if (!secEval.explicitPermitAll) {
+                for (const g of fg) allGuardsSet.add(g);
+              }
+            }
+
+            const guards = sortUtf8([...allGuardsSet]);
+            let guardStatus: RouteGuardStatus = "verified_none";
+            let guardUnresolvedReason: UnresolvedGuardReason | undefined;
+
+            if (guards.length > 0) {
+              guardStatus = "resolved";
+            } else if (secEval.ambiguousOrUnparsed) {
+              guardStatus = "unresolved_dynamic";
+              guardUnresolvedReason = "global_filter_unparsed";
+            } else if (unresolvedAncestor) {
+              guardStatus = "unresolved_dynamic";
+              guardUnresolvedReason = "unresolved_superclass_or_concern";
+            }
+
+            void returnTypeText;
+            const routeId = `${spec.method} ${spec.path}::${methodSymbolId}`;
+            if (!routesById.has(routeId)) {
+              routesById.set(routeId, {
+                route_id: routeId,
                 framework: "spring_boot",
                 method: spec.method,
-                path: fullPath,
+                path: spec.path,
                 file_path: file.path,
                 handler_symbol_id: methodSymbolId,
                 start_line: member.startPosition.row + 1,
-                middlewares: [],
-                guards: methodGuards,
+                middlewares: sortUtf8([...new Set(secModel.interceptorClasses)]),
+                guards,
+                guard_status: guardStatus,
+                ...(guardUnresolvedReason
+                  ? { guard_unresolved_reason: guardUnresolvedReason }
+                  : {}),
                 validators: sortUtf8([...new Set(methodValidators)]),
-                body_mode: resolvedBodyMode,
+                body_mode: spec.bodyMode,
               });
             }
           }
@@ -1116,14 +1272,15 @@ export class JavaLanguageAdapter implements LanguageAdapter {
       }
     }
 
-    return extraRoutes.sort((a, b) => utf8Compare(a.route_id, b.route_id));
+    return [...routesById.values()].sort((a, b) =>
+      utf8Compare(a.route_id, b.route_id),
+    );
   }
 
   public parseManifests(repoFiles: readonly RepoFileInput[]): AdapterManifestResult {
     const packages: PackageRecord[] = [];
     const depMap = new Map<string, Engine2DependencyRecord>();
 
-    // Collect Gradle lockfiles by dir
     const gradleLockByDir = new Map<
       string,
       Array<{ name: string; version: string }>
@@ -1177,7 +1334,6 @@ export class JavaLanguageAdapter implements LanguageAdapter {
             }
           }
         } else {
-          // No Gradle lockfile: emit manifest deps directly with `is_direct: true`
           for (const d of parsed.deps) {
             const key = `gradle\0${d.name}\0${d.version}`;
             if (!depMap.has(key)) depMap.set(key, d);

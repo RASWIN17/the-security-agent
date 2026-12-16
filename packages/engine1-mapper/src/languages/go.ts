@@ -1,30 +1,34 @@
 import path from "node:path";
 import type { Node, Tree } from "web-tree-sitter";
-import type {
-  ExternalSdkCall,
-  SqlColumn,
-  SqlTable,
-} from "../extractors/data.js";
+import type { SqlColumn } from "../extractors/data.js";
 import { parseGoSum } from "../extractors/env-and-configs.js";
 import type {
   FrameworkKind,
-  HttpBodyMode,
   RouteEntryPoint,
+  RouteGuardStatus,
+  UnresolvedGuardReason,
 } from "../extractors/routes.js";
 import { buildAstSkeleton } from "../extractors/symbols.js";
-import { normalizeLF, sortUtf8, utf8Compare } from "../utils/determinism.js";
+import { hashContent, normalizeLF, sortUtf8, utf8Compare } from "../utils/determinism.js";
 import {
   emptyAdapterFileResult,
   joinRoutePath,
   normalizeNonJsRouteParams,
   type AdapterFileResult,
   type AdapterManifestResult,
+  type AdapterWorkspaceContext,
   type AdapterWorkspaceFile,
   type Engine2DependencyRecord,
   type LanguageAdapter,
   type PackageRecord,
   type RepoFileInput,
+  type SymbolAuthFact,
 } from "./adapter.js";
+import {
+  extractGoSymbolsRelationsCallsAndFacts,
+  GO_SAFE_FRAMEWORK_MIDDLEWARES,
+  isGoBuiltInAuthToken,
+} from "./go-helpers.js";
 import { extractRawSqlTargets } from "./sql-helpers.js";
 
 const GO_HTTP_CLIENT_FUNCS = new Set([
@@ -96,6 +100,22 @@ function unquoteGoString(node: Node): string | null {
   return null;
 }
 
+function extractGoRoutePrefix(node: Node): string {
+  const lit = unquoteGoString(node);
+  if (lit !== null) return lit;
+  if (node.type === "parenthesized_expression" && node.namedChildren[0]) {
+    return extractGoRoutePrefix(node.namedChildren[0]);
+  }
+  if (node.type === "binary_expression") {
+    const left = node.childForFieldName("left");
+    const right = node.childForFieldName("right");
+    const lVal = left ? extractGoRoutePrefix(left) : "";
+    const rVal = right ? extractGoRoutePrefix(right) : "";
+    return `${lVal}${rVal}`;
+  }
+  return "";
+}
+
 function toSnakeCase(name: string): string {
   return name
     .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
@@ -106,7 +126,9 @@ function toSnakeCase(name: string): string {
 function findEnclosingGoSymbolId(node: Node, filePath: string): string {
   let cur: Node | null = node.parent;
   while (cur) {
-    if (cur.type === "function_declaration") {
+    if (cur.type === "func_literal" && cur.parent?.type === "argument_list") {
+      return `${filePath}::<anonymous>@L${cur.startPosition.row + 1}`;
+    } else if (cur.type === "function_declaration") {
       const name = cur.childForFieldName("name")?.text;
       if (name) return `${filePath}::${name}`;
     } else if (cur.type === "method_declaration") {
@@ -181,7 +203,6 @@ function parseGoModRequires(content: string): {
 }
 
 function parseGoImports(rootNode: Node): Map<string, string> {
-  // localAlias -> importPath
   const map = new Map<string, string>();
   for (const spec of rootNode.descendantsOfType("import_spec")) {
     if (!spec) continue;
@@ -205,21 +226,31 @@ interface GoRouterVar {
   prefix: string;
   guards: string[];
   middlewares: string[];
+  hasDynamicMw: boolean;
 }
 
-function isGoGuardName(name: string): boolean {
-  const leaf = name.split(".").pop() ?? name;
-  const lower = leaf.toLowerCase();
-  return (
-    lower.includes("auth") ||
-    lower.includes("guard") ||
-    lower.includes("rbac") ||
-    lower.includes("jwt") ||
-    lower.includes("session") ||
-    lower.includes("admin") ||
-    lower.includes("role") ||
-    lower.includes("perm")
-  );
+function detectGoRouterFrameworkFromType(typeText: string): FrameworkKind | null {
+  if (
+    typeText.includes("gin.Engine") ||
+    typeText.includes("gin.RouterGroup") ||
+    typeText.includes("gin.IRouter") ||
+    typeText.includes("gin.IRoutes")
+  ) {
+    return "go_gin";
+  }
+  if (typeText.includes("echo.Echo") || typeText.includes("echo.Group")) {
+    return "go_echo";
+  }
+  if (typeText.includes("chi.Router") || typeText.includes("chi.Mux")) {
+    return "go_chi";
+  }
+  if (typeText.includes("fiber.App") || typeText.includes("fiber.Router")) {
+    return "go_fiber";
+  }
+  if (typeText.includes("mux.Router") || typeText.includes("http.ServeMux")) {
+    return "go_net_http";
+  }
+  return null;
 }
 
 function detectGoRouterFrameworkFromInit(
@@ -280,15 +311,22 @@ function parseNetHttpPattern(rawPattern: string): { method: string; path: string
 }
 
 /**
- * Go LanguageAdapter covering net/http, gorilla/mux, Gin, Echo, Chi, Fiber,
- * GORM, pgx, database/sql, os.Getenv/LookupEnv, outbound net/http & net/smtp,
- * multipart uploads, and SSE / gorilla/websocket realtime signals.
+ * Go LanguageAdapter covering net/http, gorilla/mux, Gin, Echo, Chi, Fiber:
+ * - Manifests: `go.mod` (`// indirect` + full module path), `go.sum`
+ * - Cross-file symbols & guards: package `namespace_decl`, `imports`, embedded struct `type_relations`,
+ *   `call_sites` with struct field types, middleware & handler body `symbol_auth_facts`,
+ *   single-pass source-ordered `.Use(...)` scoping, Chi `.With(...)` & `.Route(...)` / `.Mount(...)`,
+ *   cross-file helper registration `RegisterRoutes(group)`, `net/http` handler wrapper detection, and tri-state `guard_status`
+ * - SQL/ORM: GORM structs/`TableName()`, `pgx`, `database/sql`
+ * - Env vars: `os.Getenv`, `os.LookupEnv`
+ * - Outbound HTTP & SMTP, multipart, SSE / WebSocket
  */
 export class GoLanguageAdapter implements LanguageAdapter {
   public readonly id = "go";
   public readonly languages = ["go"] as const;
   public readonly extensions = [".go"] as const;
   public readonly authoritativeExtractor = true;
+  public readonly supportsVerifiedNoneGuards = true;
 
   public parseFile(
     ast: Tree | null,
@@ -300,6 +338,77 @@ export class GoLanguageAdapter implements LanguageAdapter {
 
     const root = ast.rootNode;
     const imports = parseGoImports(root);
+
+    const symData = extractGoSymbolsRelationsCallsAndFacts(
+      root,
+      filePath,
+      findEnclosingGoSymbolId,
+    );
+    res.imports = symData.imports;
+    if (symData.typeRelations.length > 0) res.type_relations = symData.typeRelations;
+    res.call_sites = symData.callSites;
+    if (symData.authFacts.length > 0) res.symbol_auth_facts = symData.authFacts;
+
+    // Emit function & method symbols so cross-file call graph & WorkspaceSymbolIndex match adapters consistently
+    for (const fn of root.descendantsOfType("function_declaration")) {
+      if (!fn) continue;
+      const fnName = fn.childForFieldName("name")?.text;
+      if (!fnName) continue;
+      const skel = buildAstSkeleton(fn, source);
+      res.symbols.push({
+        symbol_id: `${filePath}::${fnName}`,
+        name: fnName,
+        qualified_name: fnName,
+        kind: "function",
+        start_line: fn.startPosition.row + 1,
+        end_line: fn.endPosition.row + 1,
+        start_col: fn.startPosition.column,
+        exported: /^[A-Z]/.test(fnName),
+        decorators: [],
+        skeleton: skel,
+        skeleton_hash: hashContent(skel),
+      });
+    }
+    for (const method of root.descendantsOfType("method_declaration")) {
+      if (!method) continue;
+      const mName = method.childForFieldName("name")?.text;
+      const recv = method.childForFieldName("receiver");
+      const recvType = recv?.descendantsOfType("type_identifier")[0]?.text;
+      if (!mName) continue;
+      const qual = recvType ? `${recvType}.${mName}` : mName;
+      const skel = buildAstSkeleton(method, source);
+      res.symbols.push({
+        symbol_id: `${filePath}::${qual}`,
+        name: mName,
+        qualified_name: qual,
+        kind: "method",
+        start_line: method.startPosition.row + 1,
+        end_line: method.endPosition.row + 1,
+        start_col: method.startPosition.column,
+        exported: /^[A-Z]/.test(mName),
+        decorators: [],
+        skeleton: skel,
+        skeleton_hash: hashContent(skel),
+      });
+    }
+    for (const fl of root.descendantsOfType("func_literal")) {
+      if (!fl || fl.parent?.type !== "argument_list") continue;
+      const anonName = `<anonymous>@L${fl.startPosition.row + 1}`;
+      const skel = buildAstSkeleton(fl, source);
+      res.symbols.push({
+        symbol_id: `${filePath}::${anonName}`,
+        name: anonName,
+        qualified_name: anonName,
+        kind: "function",
+        start_line: fl.startPosition.row + 1,
+        end_line: fl.endPosition.row + 1,
+        start_col: fl.startPosition.column,
+        exported: false,
+        decorators: [],
+        skeleton: skel,
+        skeleton_hash: hashContent(skel),
+      });
+    }
 
     const httpClientVars = new Set<string>();
     let hasNetHttp = false;
@@ -323,7 +432,6 @@ export class GoLanguageAdapter implements LanguageAdapter {
       }
     }
 
-    // Track `client := &http.Client{}` / `client := http.DefaultClient`
     for (const decl of root.descendantsOfType(["short_var_declaration", "var_spec"])) {
       if (!decl) continue;
       const text = decl.text;
@@ -359,6 +467,21 @@ export class GoLanguageAdapter implements LanguageAdapter {
       const structName = ts.childForFieldName("name")?.text;
       const typeNode = ts.childForFieldName("type");
       if (!structName || typeNode?.type !== "struct_type") continue;
+
+      const skel = buildAstSkeleton(ts, source);
+      res.symbols.push({
+        symbol_id: `${filePath}::${structName}`,
+        name: structName,
+        qualified_name: structName,
+        kind: "class",
+        start_line: ts.startPosition.row + 1,
+        end_line: ts.endPosition.row + 1,
+        start_col: ts.startPosition.column,
+        exported: /^[A-Z]/.test(structName),
+        decorators: [],
+        skeleton: skel,
+        skeleton_hash: hashContent(skel),
+      });
 
       const structText = typeNode.text;
       const isGormStruct =
@@ -398,7 +521,7 @@ export class GoLanguageAdapter implements LanguageAdapter {
       });
     }
 
-    // 2. Inspect calls: os.Getenv / os.LookupEnv, outbound net/http & net/smtp, pgx / database/sql / GORM, multipart, realtime
+    // 2. Inspect calls: os.Getenv, outbound net/http & net/smtp, sql/pgx/GORM, multipart, realtime
     for (const call of root.descendantsOfType("call_expression")) {
       if (!call) continue;
       const fn = call.childForFieldName("function");
@@ -413,7 +536,6 @@ export class GoLanguageAdapter implements LanguageAdapter {
         ? args.namedChildren.filter((c): c is Node => c !== null)
         : [];
 
-      // Env vars: os.Getenv / os.LookupEnv
       if (operand === "os" && (field === "Getenv" || field === "LookupEnv")) {
         const firstArg = argNodes[0];
         if (firstArg) {
@@ -433,7 +555,6 @@ export class GoLanguageAdapter implements LanguageAdapter {
         continue;
       }
 
-      // Multipart signals
       if (
         field === "ParseMultipartForm" ||
         field === "FormFile" ||
@@ -443,12 +564,10 @@ export class GoLanguageAdapter implements LanguageAdapter {
         res.hasMultipart = true;
       }
 
-      // Realtime signals
       if (field === "SSEvent" || field === "Upgrade") {
         res.hasRealtime = true;
       }
 
-      // Outbound HTTP (`net/http`)
       const opLeaf = operand.split(".").pop() ?? operand;
       if (
         (hasNetHttp && httpClientVars.has(opLeaf) && GO_HTTP_CLIENT_FUNCS.has(field)) ||
@@ -464,7 +583,6 @@ export class GoLanguageAdapter implements LanguageAdapter {
         });
       }
 
-      // Outbound SMTP (`net/smtp`)
       if (
         hasNetSmtp &&
         (imports.get(opLeaf) === "net/smtp" || opLeaf === "smtp") &&
@@ -480,9 +598,7 @@ export class GoLanguageAdapter implements LanguageAdapter {
         });
       }
 
-      // database/sql & pgx raw SQL calls
       if (GO_SQL_QUERY_METHODS.has(field)) {
-        // First string literal arg (QueryContext/ExecContext have ctx first, query second)
         const sqlArg = argNodes.find(
           (a) =>
             a.type === "interpreted_string_literal" ||
@@ -526,7 +642,6 @@ export class GoLanguageAdapter implements LanguageAdapter {
         }
       }
 
-      // GORM reads/writes: `db.Find(&users)`, `db.Create(&user)`, `db.Table("orders").Update(...)`
       if (GORM_READ_METHODS.has(field) || GORM_WRITE_METHODS.has(field)) {
         const lowerOp = operand.toLowerCase();
         if (
@@ -560,7 +675,6 @@ export class GoLanguageAdapter implements LanguageAdapter {
       }
     }
 
-    // 3. String literals for SSE `text/event-stream` & `multipart/form-data`
     for (const s of root.descendantsOfType([
       "interpreted_string_literal",
       "raw_string_literal",
@@ -578,335 +692,829 @@ export class GoLanguageAdapter implements LanguageAdapter {
 
   public extractWorkspaceRoutes(
     files: readonly AdapterWorkspaceFile[],
+    _repoFiles?: readonly RepoFileInput[],
+    context?: AdapterWorkspaceContext,
   ): RouteEntryPoint[] {
-    const entryPoints: RouteEntryPoint[] = [];
+    const symbolIndex = context?.symbolIndex;
+    const configGuardNames = new Set(
+      (context?.config?.auth_guards ?? []).map((g) => g.name),
+    );
+    const runtimeFiles = files.filter((f) => !f.path.endsWith("_test.go"));
 
-    for (const file of files) {
-      // Go unit/integration test files (`*_test.go`) are non-runtime test harnesses, not live HTTP endpoints
-      if (file.path.endsWith("_test.go")) continue;
-      const root = file.tree.rootNode;
-      const imports = parseGoImports(root);
+    // Index auth facts by full symbol ID & function leaf name
+    const authFactsByLeaf = new Map<string, SymbolAuthFact[]>();
+    const authFactsBySymId = new Map<string, SymbolAuthFact>();
+    const varTypesByFile = new Map<string, Map<string, string>>();
 
-      const routers = new Map<string, GoRouterVar>();
-
-      // Discover router parameters (e.g. `func setup(r *gin.Engine)`, `func mount(r chi.Router)`)
-      for (const param of root.descendantsOfType("parameter_declaration")) {
-        if (!param) continue;
-        const typeText = param.childForFieldName("type")?.text ?? "";
-        let paramFw: FrameworkKind | null = null;
-        if (typeText.includes("gin.Engine") || typeText.includes("gin.RouterGroup")) {
-          paramFw = "go_gin";
-        } else if (typeText.includes("echo.Echo") || typeText.includes("echo.Group")) {
-          paramFw = "go_echo";
-        } else if (typeText.includes("chi.Router") || typeText.includes("chi.Mux")) {
-          paramFw = "go_chi";
-        } else if (typeText.includes("fiber.App") || typeText.includes("fiber.Router")) {
-          paramFw = "go_fiber";
-        } else if (typeText.includes("mux.Router") || typeText.includes("http.ServeMux")) {
-          paramFw = "go_net_http";
-        }
-        if (paramFw) {
-          const nameNode = param.childForFieldName("name");
-          if (nameNode) {
-            routers.set(nameNode.text, {
-              framework: paramFw,
-              prefix: "",
-              guards: [],
-              middlewares: [],
-            });
-          }
+    for (const file of runtimeFiles) {
+      const symData = extractGoSymbolsRelationsCallsAndFacts(
+        file.tree.rootNode,
+        file.path,
+        findEnclosingGoSymbolId,
+      );
+      varTypesByFile.set(file.path, symData.varTypes);
+      for (const f of symData.authFacts) {
+        authFactsBySymId.set(f.symbol_id, f);
+        const leaf = f.symbol_id.split("::").pop()?.split(".").pop() ?? "";
+        if (leaf) {
+          const list = authFactsByLeaf.get(leaf) ?? [];
+          list.push(f);
+          authFactsByLeaf.set(leaf, list);
         }
       }
+    }
 
-      // Discover router variables and nested groups in source order
-      const statements = root.descendantsOfType([
-        "short_var_declaration",
-        "var_spec",
-        "assignment_statement",
-      ]);
+    const isMiddlewareTokenAuth = (tok: string): { isAuth: boolean; isOpaque: boolean } => {
+      const clean = tok.trim();
+      const leaf = clean.split(".").pop()?.replace(/\(\)$/, "") ?? clean;
+      if (!clean || GO_SAFE_FRAMEWORK_MIDDLEWARES.has(leaf)) {
+        return { isAuth: false, isOpaque: false };
+      }
+      if (configGuardNames.has(clean) || configGuardNames.has(leaf)) {
+        return { isAuth: true, isOpaque: false };
+      }
+      const hits = authFactsByLeaf.get(leaf) ?? [];
+      if (hits.some((f) => f.has_cred_read && f.has_unauth_outcome)) {
+        return { isAuth: true, isOpaque: false };
+      }
+      // If all parsed definitions with real credential-reading bodies pass through via Next() without 401/403/Abort,
+      // do not misclassify optional context loaders (`Auth()`) as enforcing guards via name heuristics.
+      if (hits.length > 0 && hits.every((f) => f.has_cred_read && !f.has_unauth_outcome)) {
+        return { isAuth: false, isOpaque: false };
+      }
+      if (isGoBuiltInAuthToken(clean)) {
+        return { isAuth: true, isOpaque: false };
+      }
+      if (symbolIndex) {
+        for (const f of hits) {
+          const role = symbolIndex.classifyDependencyAuthRole(
+            f.symbol_id.split("::")[0] ?? "",
+            leaf,
+          );
+          if (role.role === "auth_guard") return { isAuth: true, isOpaque: false };
+        }
+      }
+      return { isAuth: false, isOpaque: false };
+    };
 
-      for (const stmt of statements) {
-        if (!stmt) continue;
-        const leftNode = stmt.childForFieldName("left") ?? stmt.childForFieldName("name");
-        const rightNode = stmt.childForFieldName("right") ?? stmt.childForFieldName("value");
-        if (!leftNode || !rightNode) continue;
+    const evaluateMiddlewareArgNode = (
+      node: Node,
+    ): { label: string; guardLabel: string; isAuth: boolean; isOpaque: boolean } => {
+      if (node.type === "func_literal") {
+        const bodyTxt = node.text;
+        const hasCred =
+          /\b(?:GetHeader\s*\(\s*["']Authorization["']|Header\.Get\s*\(\s*["']Authorization["']|BasicAuth|Bearer|X-API-Key|session|claims|jwt)\b/i.test(
+            bodyTxt,
+          );
+        const hasReject =
+          /\b(?:401|403|StatusUnauthorized|StatusForbidden|AbortWithStatus|NewHTTPError|ErrUnauthorized)\b/.test(
+            bodyTxt,
+          );
+        if (hasCred && hasReject) {
+          const lbl = `inlineAuth@L${node.startPosition.row + 1}`;
+          return {
+            label: lbl,
+            guardLabel: lbl,
+            isAuth: true,
+            isOpaque: false,
+          };
+        }
+        const lbl = `<closure@L${node.startPosition.row + 1}>`;
+        return {
+          label: lbl,
+          guardLabel: lbl,
+          isAuth: false,
+          isOpaque: true,
+        };
+      }
+      // Strip call parens like `AuthMiddleware()` or `authSvc.RequireAuth()`
+      let cleanLabel = node.text.trim();
+      if (node.type === "call_expression") {
+        const fn = node.childForFieldName("function");
+        if (fn) cleanLabel = fn.text;
+      }
+      const ev = isMiddlewareTokenAuth(cleanLabel);
+      const leaf = cleanLabel.split(".").pop()?.replace(/\(\)$/, "") ?? cleanLabel;
+      const guardLabel = !/^(?:New|WithConfig|Default|Middleware|Handler|Func)$/i.test(leaf)
+        ? leaf
+        : cleanLabel;
+      return { label: cleanLabel, guardLabel, ...ev };
+    };
 
-        const varName =
-          leftNode.type === "identifier"
-            ? leftNode.text
-            : leftNode.namedChildren[0]?.text;
-        const rhsExpr =
-          rightNode.type === "expression_list"
-            ? rightNode.namedChildren[0]
-            : rightNode;
-        if (!varName || !rhsExpr) continue;
+    // Index Go router helper functions across all files (`func RegisterX(r *gin.RouterGroup)`, etc.)
+    interface GoRouterHelperSpec {
+      filePath: string;
+      fnName: string;
+      receiverType: string | null;
+      routerParamName: string;
+      framework: FrameworkKind;
+      extraMwParams: string[];
+      bodyNode: Node;
+      imports: ReadonlyMap<string, string>;
+    }
 
-        // Direct framework init: gin.Default(), echo.New(), chi.NewRouter(), fiber.New(), mux.NewRouter(), http.NewServeMux()
-        const initFw = detectGoRouterFrameworkFromInit(rhsExpr, imports);
-        if (initFw) {
-          routers.set(varName, {
-            framework: initFw,
-            prefix: "",
-            guards: [],
-            middlewares: [],
+    const helperFnsByName = new Map<string, GoRouterHelperSpec[]>();
+    const helperCallsInMain = new Set<string>(); // Track invocations made via caller so helper isn't walked standalone with empty scope if already entered from caller
+
+    for (const file of runtimeFiles) {
+      const imports = parseGoImports(file.tree.rootNode);
+      for (const fnNode of file.tree.rootNode.descendantsOfType([
+        "function_declaration",
+        "method_declaration",
+      ])) {
+        if (!fnNode) continue;
+        const fnName = fnNode.childForFieldName("name")?.text;
+        const params = fnNode.childForFieldName("parameters");
+        const bodyNode = fnNode.childForFieldName("body");
+        if (!fnName || !params || !bodyNode) continue;
+
+        let routerParamName: string | null = null;
+        let framework: FrameworkKind | null = null;
+        const extraMwParams: string[] = [];
+
+        for (const p of params.namedChildren) {
+          if (!p || p.type !== "parameter_declaration") continue;
+          const pType = p.childForFieldName("type")?.text ?? "";
+          const nameNodes = p.childrenForFieldName("name").map((n) => n?.text).filter(Boolean) as string[];
+          const pName = nameNodes[0] ?? "";
+          const fw = detectGoRouterFrameworkFromType(pType);
+          if (fw && !routerParamName && pName) {
+            routerParamName = pName;
+            framework = fw;
+          } else if (
+            pName &&
+            (pType.includes("HandlerFunc") ||
+              pType.includes("Middleware") ||
+              pType.includes("func("))
+          ) {
+            extraMwParams.push(pName);
+          }
+        }
+
+        if (routerParamName && framework) {
+          let receiverType: string | null = null;
+          if (fnNode.type === "method_declaration") {
+            const recv = fnNode.childForFieldName("receiver");
+            receiverType = recv?.descendantsOfType("type_identifier")[0]?.text ?? null;
+          }
+          const list = helperFnsByName.get(fnName) ?? [];
+          list.push({
+            filePath: file.path,
+            fnName,
+            receiverType,
+            routerParamName,
+            framework,
+            extraMwParams,
+            bodyNode,
+            imports,
           });
-          continue;
-        }
-
-        // Group creation: `admin := r.Group("/admin", AuthMiddleware)`
-        if (rhsExpr.type === "call_expression") {
-          const fn = rhsExpr.childForFieldName("function");
-          const args = rhsExpr.childForFieldName("arguments");
-          if (fn?.type === "selector_expression" && args) {
-            const parentObj = fn.childForFieldName("operand");
-            const method = fn.childForFieldName("field")?.text ?? "";
-            const argNodes = args.namedChildren.filter((c): c is Node => c !== null);
-
-            if (method === "Group" && parentObj) {
-              const parentRouter = routers.get(parentObj.text);
-              const prefix = argNodes[0] ? unquoteGoString(argNodes[0]) : null;
-              if (parentRouter && prefix !== null) {
-                const extraMws = argNodes.slice(1).map((a) => a.text.replace(/\(\)$/, ""));
-                const extraGuards = extraMws.filter(isGoGuardName);
-                routers.set(varName, {
-                  framework: parentRouter.framework,
-                  prefix: joinRoutePath(parentRouter.prefix, prefix),
-                  guards: [...parentRouter.guards, ...extraGuards],
-                  middlewares: [...parentRouter.middlewares, ...extraMws],
-                });
-                continue;
-              }
-            }
-
-            // gorilla/mux: `sub := r.PathPrefix("/admin").Subrouter()`
-            if (method === "Subrouter" && parentObj?.type === "call_expression") {
-              const innerFn = parentObj.childForFieldName("function");
-              const innerArgs = parentObj.childForFieldName("arguments");
-              if (
-                innerFn?.type === "selector_expression" &&
-                innerFn.childForFieldName("field")?.text === "PathPrefix" &&
-                innerArgs
-              ) {
-                const rootVar = innerFn.childForFieldName("operand")?.text ?? "";
-                const parentRouter = routers.get(rootVar);
-                const firstArg = innerArgs.namedChildren.find((c): c is Node => c !== null);
-                const prefix = firstArg ? unquoteGoString(firstArg) : null;
-                if (parentRouter && prefix !== null) {
-                  routers.set(varName, {
-                    framework: "go_net_http",
-                    prefix: joinRoutePath(parentRouter.prefix, prefix),
-                    guards: [...parentRouter.guards],
-                    middlewares: [...parentRouter.middlewares],
-                  });
-                }
-              }
-            }
-          }
+          helperFnsByName.set(fnName, list);
         }
       }
+    }
 
-      // Helper to extract routes within a subtree (supports Chi `r.Route("/prefix", func(r chi.Router) { ... })`)
-      const walkRouterCalls = (
-        container: Node,
-        routerScope: Map<string, GoRouterVar>,
-      ): void => {
-        for (const call of container.descendantsOfType("call_expression")) {
-          if (!call) continue;
-          // Avoid double-visiting calls already handled inside a nested Chi `r.Route` callback
-          const fn = call.childForFieldName("function");
-          const args = call.childForFieldName("arguments");
-          if (!fn || fn.type !== "selector_expression" || !args) continue;
+    const entryPointMap = new Map<string, RouteEntryPoint>();
+    const pushRoute = (ep: RouteEntryPoint): void => {
+      if (!entryPointMap.has(ep.route_id)) {
+        entryPointMap.set(ep.route_id, ep);
+      }
+    };
 
-          const operand = fn.childForFieldName("operand");
-          const field = fn.childForFieldName("field")?.text ?? "";
-          if (!operand) continue;
+    const unwrapHttpHandlerChain = (
+      handlerNode: Node,
+      filePath: string,
+    ): {
+      wrapperMws: string[];
+      wrapperGuards: string[];
+      hasOpaqueWrapper: boolean;
+      leafNode: Node;
+    } => {
+      const wrapperMws: string[] = [];
+      const wrapperGuards: string[] = [];
+      let hasOpaqueWrapper = false;
+      let cur = handlerNode;
+      let depth = 0;
 
-          const argNodes = args.namedChildren.filter((c): c is Node => c !== null);
+      while (cur.type === "call_expression" && depth < 6) {
+        depth++;
+        const fn = cur.childForFieldName("function");
+        const args = cur.childForFieldName("arguments")?.namedChildren.filter(
+          (c): c is Node => c !== null,
+        ) ?? [];
+        const fnLabel = fn?.text ?? "";
+        const leaf = fnLabel.split(".").pop() ?? fnLabel;
 
-          // Check if this call is nested inside a `r.Route(...)` func_literal that we'll handle with its own scope
-          let insideNestedChiRoute = false;
-          let anc: Node | null = call.parent;
-          while (anc && anc.id !== container.id) {
+        // Adapters like `http.HandlerFunc(h)` or `httphandler.GET(h, ...)` wrap an inner handler
+        if (fnLabel === "http.HandlerFunc" || leaf === "HandlerFunc") {
+          if (args[0]) {
+            cur = args[0];
+            continue;
+          }
+        }
+        const innerHandlerArg = args.find(
+          (a) =>
+            a.type === "identifier" ||
+            a.type === "selector_expression" ||
+            a.type === "call_expression" ||
+            a.type === "func_literal",
+        );
+        if (!innerHandlerArg || args.length === 0) break;
+
+        wrapperMws.push(fnLabel);
+        const ev = isMiddlewareTokenAuth(fnLabel);
+        if (ev.isAuth) {
+          wrapperGuards.push(leaf);
+        } else if (
+          !/^(?:GET|POST|PUT|DELETE|PATCH|Func|New|Recover|TimeoutHandler|StripPrefix|CORS)/i.test(leaf)
+        ) {
+          const hits = authFactsByLeaf.get(leaf) ?? [];
+          if (hits.some((f) => f.has_cred_read && f.has_unauth_outcome)) {
+            wrapperGuards.push(leaf);
+          } else {
+            hasOpaqueWrapper = true;
+          }
+        }
+        if (args.length === 1) {
+          cur = args[0]!;
+        } else if (fnLabel.startsWith("httphandler.")) {
+          cur = args[0]!;
+        } else {
+          break;
+        }
+        void filePath;
+      }
+
+      return {
+        wrapperMws,
+        wrapperGuards,
+        hasOpaqueWrapper,
+        leafNode: cur,
+      };
+    };
+
+    const resolveHandlerSymbolInfo = (
+      handlerNode: Node,
+      filePath: string,
+    ): { handlerId: string; handlerHasAuth: boolean; handlerFactName: string | null } => {
+      if (handlerNode.type === "identifier") {
+        const hName = handlerNode.text;
+        const fact = authFactsBySymId.get(`${filePath}::${hName}`);
+        const hasAuth = Boolean(fact?.has_cred_read && fact?.has_unauth_outcome);
+        return {
+          handlerId: `${filePath}::${hName}`,
+          handlerHasAuth: hasAuth,
+          handlerFactName: hasAuth ? hName : null,
+        };
+      }
+      if (handlerNode.type === "selector_expression") {
+        const text = handlerNode.text;
+        const leaf = text.split(".").pop() ?? text;
+        const hits = authFactsByLeaf.get(leaf) ?? [];
+        const hasAuth = hits.some((f) => f.has_cred_read && f.has_unauth_outcome);
+        return {
+          handlerId: `${filePath}::${text}`,
+          handlerHasAuth: hasAuth,
+          handlerFactName: hasAuth ? leaf : null,
+        };
+      }
+      return {
+        handlerId: `${filePath}::<anonymous>@L${handlerNode.startPosition.row + 1}`,
+        handlerHasAuth: false,
+        handlerFactName: null,
+      };
+    };
+
+    // Walk a block/function body in EXACT sequential statement order!
+    const walkBlockSequential = (
+      filePath: string,
+      blockNode: Node,
+      imports: ReadonlyMap<string, string>,
+      routerScope: Map<string, GoRouterVar>,
+      visitedHelpers: Set<string>,
+    ): void => {
+      const helperBodyKey = (fp: string, body: Node): string =>
+        `${fp}\0${body.startIndex}\0${body.endIndex}`;
+      const processCallExpr = (call: Node): void => {
+        const fn = call.childForFieldName("function");
+        const argsNode = call.childForFieldName("arguments");
+        if (!fn || !argsNode) return;
+        const argNodes = argsNode.namedChildren.filter((c): c is Node => c !== null);
+
+        // Check cross-file helper router registration (`RegisterAdminRoutes(admin, AuthMw)` or `s.RegisterRoutes(mux)`)
+        const calledName =
+          fn.type === "identifier"
+            ? fn.text
+            : fn.type === "selector_expression"
+              ? (fn.childForFieldName("field")?.text ?? "")
+              : "";
+        const callerRecvType =
+          fn.type === "selector_expression"
+            ? varTypesByFile.get(filePath)?.get(fn.childForFieldName("operand")?.text ?? "")
+            : undefined;
+        const helperSpecs = calledName ? helperFnsByName.get(calledName) : undefined;
+        if (helperSpecs && helperSpecs.length > 0 && argNodes.length >= 1) {
+          for (const spec of helperSpecs) {
             if (
-              anc.type === "func_literal" &&
-              anc.parent?.type === "argument_list" &&
-              anc.parent.parent?.type === "call_expression"
+              callerRecvType &&
+              spec.receiverType &&
+              callerRecvType !== spec.receiverType
             ) {
-              const outerFn = anc.parent.parent.childForFieldName("function");
-              if (
-                outerFn?.type === "selector_expression" &&
-                outerFn.childForFieldName("field")?.text === "Route"
-              ) {
-                insideNestedChiRoute = true;
-                break;
+              continue;
+            }
+            const routerArg = argNodes.find((a) => routerScope.has(a.text));
+            if (!routerArg) continue;
+            const passedRouter = routerScope.get(routerArg.text)!;
+            const callVisitKey = `${spec.filePath}::${spec.fnName}:${passedRouter.prefix}:${passedRouter.guards.join(",")}`;
+            if (visitedHelpers.has(callVisitKey)) continue;
+            visitedHelpers.add(callVisitKey);
+            helperCallsInMain.add(helperBodyKey(spec.filePath, spec.bodyNode));
+
+            const helperScope = new Map<string, GoRouterVar>();
+            const inheritedGuards = [...passedRouter.guards];
+            const inheritedMws = [...passedRouter.middlewares];
+            let helperHasOpaque = passedRouter.hasDynamicMw;
+
+            for (const extraArg of argNodes) {
+              if (extraArg.id === routerArg.id) continue;
+              const ev = evaluateMiddlewareArgNode(extraArg);
+              if (extraArg.type === "identifier" || extraArg.type === "selector_expression") {
+                inheritedMws.push(ev.label);
+                if (ev.isAuth) inheritedGuards.push(ev.guardLabel);
+                else if (ev.isOpaque) helperHasOpaque = true;
               }
             }
-            anc = anc.parent;
-          }
-          if (insideNestedChiRoute) continue;
 
-          // 1. Router `.Use(...)` middlewares/guards
-          const rInfo = routerScope.get(operand.text);
-          if (rInfo && field === "Use") {
-            for (const a of argNodes) {
-              const label = a.text.replace(/\(\)$/, "");
-              rInfo.middlewares.push(label);
-              if (isGoGuardName(label)) rInfo.guards.push(label);
+            helperScope.set(spec.routerParamName, {
+              framework: passedRouter.framework,
+              prefix: passedRouter.prefix,
+              guards: inheritedGuards,
+              middlewares: inheritedMws,
+              hasDynamicMw: helperHasOpaque,
+            });
+            walkBlockSequential(
+              spec.filePath,
+              spec.bodyNode,
+              spec.imports,
+              helperScope,
+              visitedHelpers,
+            );
+          }
+          return;
+        }
+
+        if (fn.type !== "selector_expression") return;
+        const operand = fn.childForFieldName("operand");
+        const field = fn.childForFieldName("field")?.text ?? "";
+        if (!operand) return;
+
+        // Unwrap gorilla/mux `.Methods(...)` / `.Headers(...)` / `.Schemes(...)` / `.Queries(...)` chained onto `.HandleFunc(...)` / `.Handle(...)`
+        if (
+          (field === "Methods" ||
+            field === "Headers" ||
+            field === "Schemes" ||
+            field === "Queries") &&
+          operand.type === "call_expression"
+        ) {
+          processCallExpr(operand);
+          return;
+        }
+
+        // Check Chi inline `.With(mw1, mw2).Get("/path", handler)` fluent call
+        let activeRouter: GoRouterVar | undefined = routerScope.get(operand.text);
+        if (!activeRouter && operand.type === "call_expression") {
+          const innerFn = operand.childForFieldName("function");
+          const innerArgs = operand.childForFieldName("arguments")?.namedChildren.filter(
+            (c): c is Node => c !== null,
+          ) ?? [];
+          if (
+            innerFn?.type === "selector_expression" &&
+            innerFn.childForFieldName("field")?.text === "With"
+          ) {
+            const baseName = innerFn.childForFieldName("operand")?.text ?? "";
+            const baseR = routerScope.get(baseName);
+            if (baseR) {
+              const wGuards = [...baseR.guards];
+              const wMws = [...baseR.middlewares];
+              let wDyn = baseR.hasDynamicMw;
+              for (const ma of innerArgs) {
+                const ev = evaluateMiddlewareArgNode(ma);
+                wMws.push(ev.label);
+                if (ev.isAuth) wGuards.push(ev.guardLabel);
+                else if (ev.isOpaque) wDyn = true;
+              }
+              activeRouter = {
+                framework: baseR.framework,
+                prefix: baseR.prefix,
+                guards: wGuards,
+                middlewares: wMws,
+                hasDynamicMw: wDyn,
+              };
             }
-            continue;
           }
+        }
 
-          // 2. Chi `r.Route("/admin", func(r chi.Router) { ... })`
-          if (rInfo && field === "Route" && argNodes.length >= 2) {
-            const prefix = unquoteGoString(argNodes[0]!);
-            const cb = argNodes[1]!;
-            if (prefix !== null && cb.type === "func_literal") {
-              const params = cb.childForFieldName("parameters");
-              const paramName =
-                params?.descendantsOfType("identifier")[0]?.text ?? operand.text;
-              const childScope = new Map(routerScope);
-              childScope.set(paramName, {
-                framework: rInfo.framework,
-                prefix: joinRoutePath(rInfo.prefix, prefix),
-                guards: [...rInfo.guards],
-                middlewares: [...rInfo.middlewares],
-              });
-              const cbBody = cb.childForFieldName("body");
-              if (cbBody) walkRouterCalls(cbBody, childScope);
+        // 1. Source-ordered `.Use(mw...)` updates router state at THIS point in the function!
+        if (activeRouter && field === "Use") {
+          for (const a of argNodes) {
+            const ev = evaluateMiddlewareArgNode(a);
+            activeRouter.middlewares.push(ev.label);
+            if (ev.isAuth) {
+              activeRouter.guards.push(ev.guardLabel);
+            } else if (ev.isOpaque) {
+              activeRouter.hasDynamicMw = true;
             }
-            continue;
           }
+          return;
+        }
 
-          // 3. Chi `r.Mount("/admin", subRouter)`
-          if (rInfo && field === "Mount" && argNodes.length >= 2) {
-            const prefix = unquoteGoString(argNodes[0]!);
-            const subVar = argNodes[1]?.text;
-            if (prefix !== null && subVar && routerScope.has(subVar)) {
-              const sub = routerScope.get(subVar)!;
-              sub.prefix = joinRoutePath(joinRoutePath(rInfo.prefix, prefix), sub.prefix);
-              sub.guards = [...rInfo.guards, ...sub.guards];
-              sub.middlewares = [...rInfo.middlewares, ...sub.middlewares];
-            }
-            continue;
+        // 2. Chi `r.Route("/prefix", func(sub chi.Router) { ... })`
+        if (activeRouter && field === "Route" && argNodes.length >= 2) {
+          const prefix = unquoteGoString(argNodes[0]!);
+          const cb = argNodes[1]!;
+          if (prefix !== null && cb.type === "func_literal") {
+            const params = cb.childForFieldName("parameters");
+            const paramName = params?.descendantsOfType("identifier")[0]?.text ?? operand.text;
+            const childScope = new Map(routerScope);
+            childScope.set(paramName, {
+              framework: activeRouter.framework,
+              prefix: joinRoutePath(activeRouter.prefix, prefix),
+              guards: [...activeRouter.guards],
+              middlewares: [...activeRouter.middlewares],
+              hasDynamicMw: activeRouter.hasDynamicMw,
+            });
+            const cbBody = cb.childForFieldName("body");
+            if (cbBody) walkBlockSequential(filePath, cbBody, imports, childScope, visitedHelpers);
           }
+          return;
+        }
 
-          // 4. `http.HandleFunc` / `http.Handle` / `mux.HandleFunc` / `r.HandleFunc`
-          if (field === "HandleFunc" || field === "Handle") {
-            const isStdHttp =
-              operand.text === "http" ||
-              imports.get(operand.text) === "net/http";
-            const targetRouter = rInfo ?? (isStdHttp ? {
-              framework: "go_net_http" as FrameworkKind,
-              prefix: "",
-              guards: [],
-              middlewares: [],
-            } : null);
-            if (!targetRouter || argNodes.length < 2) continue;
+        // 3. Chi `r.Mount("/prefix", subRouter)`
+        if (activeRouter && field === "Mount" && argNodes.length >= 2) {
+          const prefix = unquoteGoString(argNodes[0]!);
+          const subVar = argNodes[1]?.text;
+          if (prefix !== null && subVar && routerScope.has(subVar)) {
+            const sub = routerScope.get(subVar)!;
+            sub.prefix = joinRoutePath(joinRoutePath(activeRouter.prefix, prefix), sub.prefix);
+            sub.guards = [...activeRouter.guards, ...sub.guards];
+            sub.middlewares = [...activeRouter.middlewares, ...sub.middlewares];
+            sub.hasDynamicMw = activeRouter.hasDynamicMw || sub.hasDynamicMw;
+          }
+          return;
+        }
 
-            const rawPattern = unquoteGoString(argNodes[0]!);
-            if (rawPattern === null) continue;
-            const parsedPat = parseNetHttpPattern(rawPattern);
-            const handlerNode = argNodes[argNodes.length - 1]!;
-            const handlerId =
-              handlerNode.type === "identifier" || handlerNode.type === "selector_expression"
-                ? `${file.path}::${handlerNode.text}`
-                : `${file.path}::<anonymous>@L${handlerNode.startPosition.row + 1}`;
-
-            // Check chained gorilla/mux `.Methods("POST", "GET")`
-            let methods = [parsedPat.method];
-            if (
-              call.parent?.type === "selector_expression" &&
-              call.parent.childForFieldName("field")?.text === "Methods" &&
-              call.parent.parent?.type === "call_expression"
-            ) {
-              const mArgs = call.parent.parent.childForFieldName("arguments");
-              if (mArgs) {
-                const explicit: string[] = [];
-                for (const ma of mArgs.namedChildren) {
-                  const s = ma ? unquoteGoString(ma) : null;
-                  if (s) explicit.push(s.toUpperCase());
+        // 4. `http.HandleFunc`, `http.Handle`, `mux.HandleFunc`, `r.Handle`
+        if (field === "HandleFunc" || field === "Handle") {
+          const isStdHttp =
+            operand.text === "http" || imports.get(operand.text) === "net/http";
+          const targetRouter =
+            activeRouter ??
+            (isStdHttp
+              ? {
+                  framework: "go_net_http" as FrameworkKind,
+                  prefix: "",
+                  guards: [],
+                  middlewares: [],
+                  hasDynamicMw: false,
                 }
-                if (explicit.length > 0) methods = explicit;
-              }
-            }
+              : null);
+          if (!targetRouter || argNodes.length < 2) return;
 
-            const fullPath = normalizeNonJsRouteParams(
-              joinRoutePath(targetRouter.prefix, parsedPat.path),
-            );
-            for (const m of methods) {
-              entryPoints.push({
-                route_id: `${m} ${fullPath}::${handlerId}`,
-                framework: targetRouter.framework,
-                method: m,
-                path: fullPath,
-                file_path: file.path,
-                handler_symbol_id: handlerId,
-                start_line: call.startPosition.row + 1,
-                middlewares: sortUtf8([...new Set(targetRouter.middlewares)]),
-                guards: sortUtf8([...new Set(targetRouter.guards)]),
-                validators: [],
-                body_mode: "none",
-              });
+          const rawPattern = unquoteGoString(argNodes[0]!);
+          if (rawPattern === null) return;
+          const parsedPat = parseNetHttpPattern(rawPattern);
+          const wrapRes = unwrapHttpHandlerChain(argNodes[argNodes.length - 1]!, filePath);
+          const symInfo = resolveHandlerSymbolInfo(wrapRes.leafNode, filePath);
+
+          let methods = [parsedPat.method];
+          if (
+            call.parent?.type === "selector_expression" &&
+            call.parent.childForFieldName("field")?.text === "Methods" &&
+            call.parent.parent?.type === "call_expression"
+          ) {
+            const mArgs = call.parent.parent.childForFieldName("arguments");
+            if (mArgs) {
+              const explicit: string[] = [];
+              for (const ma of mArgs.namedChildren) {
+                const s = ma ? unquoteGoString(ma) : null;
+                if (s) explicit.push(s.toUpperCase());
+              }
+              if (explicit.length > 0) methods = explicit;
             }
-            continue;
           }
 
-          // 5. Gin / Echo / Chi / Fiber HTTP method routes (`.GET`, `.Get`, `.POST`, `.Post`, etc.)
-          const mappedMethod = GO_ROUTE_METHOD_MAP[field.toLowerCase()];
-          if (rInfo && mappedMethod && argNodes.length >= 2) {
-            const rawPath = unquoteGoString(argNodes[0]!);
-            if (rawPath === null) continue;
+          const allGuards = sortUtf8([
+            ...new Set([
+              ...targetRouter.guards,
+              ...wrapRes.wrapperGuards,
+              ...(symInfo.handlerFactName ? [symInfo.handlerFactName] : []),
+            ]),
+          ]);
+          const allMws = sortUtf8([
+            ...new Set([...targetRouter.middlewares, ...wrapRes.wrapperMws]),
+          ]);
 
-            // Echo takes `(path, handler, middleware...)`; Gin/Fiber take `(path, middleware..., handler)`
-            const isEcho = rInfo.framework === "go_echo";
-            const handlerNode = isEcho
-              ? argNodes[1]!
-              : argNodes[argNodes.length - 1]!;
-            const routeMwNodes = isEcho
-              ? argNodes.slice(2)
-              : argNodes.slice(1, -1);
+          let guardStatus: RouteGuardStatus = "verified_none";
+          let guardUnresolvedReason: UnresolvedGuardReason | undefined;
+          if (allGuards.length > 0) {
+            guardStatus = "resolved";
+          } else if (targetRouter.hasDynamicMw || wrapRes.hasOpaqueWrapper) {
+            guardStatus = "unresolved_dynamic";
+            guardUnresolvedReason = "dynamic_wrapper_or_middleware";
+          }
 
-            const routeMws = routeMwNodes.map((n) => n.text.replace(/\(\)$/, ""));
-            const routeGuards = routeMws.filter(isGoGuardName);
-
-            const handlerId =
-              handlerNode.type === "identifier" || handlerNode.type === "selector_expression"
-                ? `${file.path}::${handlerNode.text}`
-                : `${file.path}::<anonymous>@L${handlerNode.startPosition.row + 1}`;
-
-            const fullPath = normalizeNonJsRouteParams(
-              joinRoutePath(rInfo.prefix, rawPath),
-            );
-            entryPoints.push({
-              route_id: `${mappedMethod} ${fullPath}::${handlerId}`,
-              framework: rInfo.framework,
-              method: mappedMethod,
+          const fullPath = normalizeNonJsRouteParams(
+            joinRoutePath(targetRouter.prefix, parsedPat.path),
+          );
+          for (const m of methods) {
+            pushRoute({
+              route_id: `${m} ${fullPath}::${symInfo.handlerId}`,
+              framework: targetRouter.framework,
+              method: m,
               path: fullPath,
-              file_path: file.path,
-              handler_symbol_id: handlerId,
+              file_path: filePath,
+              handler_symbol_id: symInfo.handlerId,
               start_line: call.startPosition.row + 1,
-              middlewares: sortUtf8([...new Set([...rInfo.middlewares, ...routeMws])]),
-              guards: sortUtf8([...new Set([...rInfo.guards, ...routeGuards])]),
+              middlewares: allMws,
+              guards: allGuards,
+              guard_status: guardStatus,
+              ...(guardUnresolvedReason
+                ? { guard_unresolved_reason: guardUnresolvedReason }
+                : {}),
               validators: [],
               body_mode: "none",
             });
           }
+          return;
+        }
+
+        // 5. Gin / Echo / Chi / Fiber HTTP methods (`.GET`, `.Post`, etc.)
+        const mappedMethod = GO_ROUTE_METHOD_MAP[field.toLowerCase()];
+        if (activeRouter && mappedMethod && argNodes.length >= 2) {
+          const rawPath = unquoteGoString(argNodes[0]!);
+          if (rawPath === null) return;
+
+          const isEcho = activeRouter.framework === "go_echo";
+          const handlerNode = isEcho ? argNodes[1]! : argNodes[argNodes.length - 1]!;
+          const routeMwNodes = isEcho ? argNodes.slice(2) : argNodes.slice(1, -1);
+
+          const routeMws: string[] = [];
+          const routeGuards: string[] = [];
+          let hasOpaqueRouteMw = false;
+          for (const n of routeMwNodes) {
+            const ev = evaluateMiddlewareArgNode(n);
+            routeMws.push(ev.label);
+            if (ev.isAuth) routeGuards.push(ev.guardLabel);
+            else if (ev.isOpaque) hasOpaqueRouteMw = true;
+          }
+
+          const symInfo = resolveHandlerSymbolInfo(handlerNode, filePath);
+          const allGuards = sortUtf8([
+            ...new Set([
+              ...activeRouter.guards,
+              ...routeGuards,
+              ...(symInfo.handlerFactName ? [symInfo.handlerFactName] : []),
+            ]),
+          ]);
+          const allMws = sortUtf8([
+            ...new Set([...activeRouter.middlewares, ...routeMws]),
+          ]);
+
+          let guardStatus: RouteGuardStatus = "verified_none";
+          let guardUnresolvedReason: UnresolvedGuardReason | undefined;
+          if (allGuards.length > 0) {
+            guardStatus = "resolved";
+          } else if (activeRouter.hasDynamicMw || hasOpaqueRouteMw) {
+            guardStatus = "unresolved_dynamic";
+            guardUnresolvedReason = "dynamic_wrapper_or_middleware";
+          }
+
+          const fullPath = normalizeNonJsRouteParams(
+            joinRoutePath(activeRouter.prefix, rawPath),
+          );
+          pushRoute({
+            route_id: `${mappedMethod} ${fullPath}::${symInfo.handlerId}`,
+            framework: activeRouter.framework,
+            method: mappedMethod,
+            path: fullPath,
+            file_path: filePath,
+            handler_symbol_id: symInfo.handlerId,
+            start_line: call.startPosition.row + 1,
+            middlewares: allMws,
+            guards: allGuards,
+            guard_status: guardStatus,
+            ...(guardUnresolvedReason
+              ? { guard_unresolved_reason: guardUnresolvedReason }
+              : {}),
+            validators: [],
+            body_mode: "none",
+          });
         }
       };
 
-      walkRouterCalls(root, routers);
+      const walkStmtNode = (node: Node): void => {
+        if (
+          node.type === "short_var_declaration" ||
+          node.type === "var_spec" ||
+          node.type === "assignment_statement"
+        ) {
+          const leftNode = node.childForFieldName("left") ?? node.childForFieldName("name");
+          const rightNode = node.childForFieldName("right") ?? node.childForFieldName("value");
+          if (leftNode && rightNode) {
+            const varName =
+              leftNode.type === "identifier"
+                ? leftNode.text
+                : leftNode.namedChildren[0]?.text;
+            const rhsExpr =
+              rightNode.type === "expression_list"
+                ? rightNode.namedChildren[0]
+                : rightNode;
+            if (varName && rhsExpr) {
+              const initFw = detectGoRouterFrameworkFromInit(rhsExpr, imports);
+              if (initFw) {
+                routerScope.set(varName, {
+                  framework: initFw,
+                  prefix: "",
+                  guards: [],
+                  middlewares: [],
+                  hasDynamicMw: false,
+                });
+                return;
+              }
+              if (rhsExpr.type === "call_expression") {
+                const fn = rhsExpr.childForFieldName("function");
+                const args = rhsExpr.childForFieldName("arguments")?.namedChildren.filter(
+                  (c): c is Node => c !== null,
+                ) ?? [];
+                if (fn?.type === "selector_expression") {
+                  const parentObj = fn.childForFieldName("operand");
+                  const method = fn.childForFieldName("field")?.text ?? "";
+                  if (method === "Group" && parentObj && args.length >= 1) {
+                    const parentRouter = routerScope.get(parentObj.text);
+                    const prefix = args[0] ? extractGoRoutePrefix(args[0]) : "";
+                    if (parentRouter) {
+                      const extraMws: string[] = [];
+                      const extraGuards: string[] = [];
+                      let extraDyn = parentRouter.hasDynamicMw;
+                      for (const a of args.slice(1)) {
+                        const ev = evaluateMiddlewareArgNode(a);
+                        extraMws.push(ev.label);
+                        if (ev.isAuth) extraGuards.push(ev.guardLabel);
+                        else if (ev.isOpaque) extraDyn = true;
+                      }
+                      routerScope.set(varName, {
+                        framework: parentRouter.framework,
+                        prefix: joinRoutePath(parentRouter.prefix, prefix),
+                        guards: [...parentRouter.guards, ...extraGuards],
+                        middlewares: [...parentRouter.middlewares, ...extraMws],
+                        hasDynamicMw: extraDyn,
+                      });
+                      return;
+                    }
+                  } else if (method === "Subrouter" && parentObj?.type === "call_expression") {
+                    const innerFn = parentObj.childForFieldName("function");
+                    const innerArgs = parentObj.childForFieldName("arguments")?.namedChildren.filter(
+                      (c): c is Node => c !== null,
+                    ) ?? [];
+                    if (
+                      innerFn?.type === "selector_expression" &&
+                      innerFn.childForFieldName("field")?.text === "PathPrefix"
+                    ) {
+                      const rootVar = innerFn.childForFieldName("operand")?.text ?? "";
+                      const parentRouter = routerScope.get(rootVar);
+                      const prefix = innerArgs[0] ? extractGoRoutePrefix(innerArgs[0]) : null;
+                      if (parentRouter && prefix !== null) {
+                        routerScope.set(varName, {
+                          framework: "go_net_http",
+                          prefix: joinRoutePath(parentRouter.prefix, prefix),
+                          guards: [...parentRouter.guards],
+                          middlewares: [...parentRouter.middlewares],
+                          hasDynamicMw: parentRouter.hasDynamicMw,
+                        });
+                        return;
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        if (node.type === "expression_statement") {
+          const innerCall = node.namedChildren.find((c) => c?.type === "call_expression");
+          if (innerCall) {
+            processCallExpr(innerCall);
+            return;
+          }
+        }
+
+        if (node.type === "call_expression") {
+          processCallExpr(node);
+          return;
+        }
+
+        for (const ch of node.namedChildren) {
+          if (ch) walkStmtNode(ch);
+        }
+      };
+
+      for (const ch of blockNode.namedChildren) {
+        if (ch) walkStmtNode(ch);
+      }
+    };
+
+    const visitedHelpers = new Set<string>();
+    // First walk non-helper functions (like `main`, `NewServer`, `setupRouter`, `mountAll`)
+    // so cross-file helper router registrations receive caller prefix/middleware state!
+    const allFnEntries: Array<{
+      filePath: string;
+      fnNode: Node;
+      bodyNode: Node;
+      imports: ReadonlyMap<string, string>;
+      isHelper: boolean;
+    }> = [];
+
+    for (const file of runtimeFiles) {
+      const imports = parseGoImports(file.tree.rootNode);
+      for (const fnNode of file.tree.rootNode.descendantsOfType([
+        "function_declaration",
+        "method_declaration",
+      ])) {
+        if (!fnNode) continue;
+        const fnName = fnNode.childForFieldName("name")?.text ?? "";
+        const bodyNode = fnNode.childForFieldName("body");
+        if (!bodyNode) continue;
+        const isHelper = (helperFnsByName.get(fnName) ?? []).some(
+          (h) => h.bodyNode.id === bodyNode.id,
+        );
+        allFnEntries.push({
+          filePath: file.path,
+          fnNode,
+          bodyNode,
+          imports,
+          isHelper,
+        });
+      }
     }
 
-    entryPoints.sort((a, b) => utf8Compare(a.route_id, b.route_id));
-    return entryPoints;
+    // Pass 1: Walk root/entry functions (`!isHelper`) sequentially
+    for (const entry of allFnEntries) {
+      if (entry.isHelper) continue;
+      walkBlockSequential(
+        entry.filePath,
+        entry.bodyNode,
+        entry.imports,
+        new Map<string, GoRouterVar>(),
+        visitedHelpers,
+      );
+    }
+
+    // Pass 2: Walk any standalone router-parameter functions that were never entered from a caller in Pass 1
+    for (const entry of allFnEntries) {
+      if (
+        !entry.isHelper ||
+        helperCallsInMain.has(
+          `${entry.filePath}\0${entry.bodyNode.startIndex}\0${entry.bodyNode.endIndex}`,
+        )
+      ) {
+        continue;
+      }
+      const fnName = entry.fnNode.childForFieldName("name")?.text ?? "";
+      const spec = (helperFnsByName.get(fnName) ?? []).find(
+        (h) => h.bodyNode.id === entry.bodyNode.id,
+      );
+      if (!spec) continue;
+      const fallbackScope = new Map<string, GoRouterVar>([
+        [
+          spec.routerParamName,
+          {
+            framework: spec.framework,
+            prefix: "",
+            guards: [],
+            middlewares: [],
+            hasDynamicMw: false,
+          },
+        ],
+      ]);
+      walkBlockSequential(
+        entry.filePath,
+        entry.bodyNode,
+        entry.imports,
+        fallbackScope,
+        visitedHelpers,
+      );
+    }
+
+    return [...entryPointMap.values()].sort((a, b) =>
+      utf8Compare(a.route_id, b.route_id),
+    );
   }
 
   public parseManifests(repoFiles: readonly RepoFileInput[]): AdapterManifestResult {
     const packages: PackageRecord[] = [];
-    const directModMap = new Map<string, boolean>(); // modulePath -> isDirect
+    const directModMap = new Map<string, boolean>();
     const depMap = new Map<string, Engine2DependencyRecord>();
 
-    // Pass 1: go.mod (authoritative for direct vs `// indirect` and full module paths)
     for (const file of repoFiles) {
       const base = path.posix.basename(file.path);
       if (base !== "go.mod") continue;
@@ -944,7 +1552,6 @@ export class GoLanguageAdapter implements LanguageAdapter {
         }
       }
 
-      // Also check if any .go file in this module uses net/http
       if (!isApi) {
         for (const f of repoFiles) {
           if (!f.path.endsWith(".go")) continue;
@@ -964,7 +1571,6 @@ export class GoLanguageAdapter implements LanguageAdapter {
       });
     }
 
-    // Pass 2: go.sum (cross-reference with go.mod `is_direct`; entries not direct in go.mod are indirect)
     for (const file of repoFiles) {
       const base = path.posix.basename(file.path);
       if (base !== "go.sum") continue;

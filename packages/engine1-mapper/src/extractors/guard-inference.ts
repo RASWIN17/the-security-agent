@@ -982,7 +982,9 @@ export function inferGuardsForHandler(
   const configGuardNames = new Set(
     (config?.auth_guards ?? []).map((g) => g.name),
   );
-  const callerEdges = callEdgesByCaller.get(handlerSymbolId) ?? [];
+  const callerEdges = (callEdgesByCaller.get(handlerSymbolId) ?? []).filter(
+    (e) => e.confidence !== "ambiguous",
+  );
 
   const inferred = new Map<string, RouteGuardDetail>();
 
@@ -1025,6 +1027,7 @@ export function inferGuardsForHandler(
       const cur = queue.shift()!;
       if (cur.depth >= 2) continue;
       for (const edge of callEdgesByCaller.get(cur.symId) ?? []) {
+        if (edge.confidence === "ambiguous") continue;
         if (!visitedDepth.has(edge.callee_symbol_id)) {
           visitedDepth.set(edge.callee_symbol_id, cur.depth + 1);
           queue.push({ symId: edge.callee_symbol_id, depth: cur.depth + 1 });

@@ -140,7 +140,7 @@ describe("v3.1 Phase 3: Java Adapter (Spring Boot, Maven & Gradle)", () => {
     const run1 = await compileCodebaseMap(ws, { codeParser: sharedParser });
     const run2 = await compileCodebaseMap(ws, { codeParser: sharedParser });
 
-    expect(run1.map.schema_version).toBe("1.2.0");
+    expect(run1.map.schema_version).toBe("1.4.0");
     expect(run2.map.structural_hash).toBe(run1.map.structural_hash);
 
     // Packages
@@ -336,7 +336,7 @@ describe("v3.1 Phase 3: C# Adapter (ASP.NET Core, EF Core, Dapper, NuGet)", () =
     const run1 = await compileCodebaseMap(ws, { codeParser: sharedParser });
     const run2 = await compileCodebaseMap(ws, { codeParser: sharedParser });
 
-    expect(run1.map.schema_version).toBe("1.2.0");
+    expect(run1.map.schema_version).toBe("1.4.0");
     expect(run2.map.structural_hash).toBe(run1.map.structural_hash);
 
     // Packages

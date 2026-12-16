@@ -398,6 +398,7 @@ export function classifyAllRoutes(
     const method = stripControlChars(ep.method).trim().toUpperCase();
     const rawPath = stripControlChars(ep.path);
     const routeId = stripControlChars(ep.route_id);
+    const guardStatus = ep.guard_status;
     const override = resolveRouteOverride(routeOverrides, routeId, method, rawPath);
     if (override) {
       return {
@@ -408,6 +409,7 @@ export function classifyAllRoutes(
         auth_class: override.class,
         class_source: "override",
         override_reason: stripControlChars(override.reason),
+        ...(guardStatus ? { guard_status: guardStatus } : {}),
       };
     }
 
@@ -431,12 +433,21 @@ export function classifyAllRoutes(
       refinedClass = "public_auth_endpoint";
     }
 
+    const needsReview = guardStatus === "unresolved_dynamic";
+    const reviewReason = needsReview
+      ? stripControlChars(ep.guard_unresolved_reason ?? "unresolved_dynamic").trim() ||
+        "unresolved_dynamic"
+      : undefined;
+
     return {
       route_id: routeId,
       method,
       raw_path: rawPath,
       normalized_path: base.normalized_path,
       auth_class: refinedClass,
+      ...(guardStatus ? { guard_status: guardStatus } : {}),
+      ...(needsReview ? { review_status: "needs_review" as const } : {}),
+      ...(reviewReason ? { review_reason: reviewReason } : {}),
     };
   });
 
