@@ -278,6 +278,7 @@ function parseCargoToml(content: string): {
   let framework: PackageFramework = "unknown";
   if (directDeps.has("axum")) framework = "axum";
   else if (directDeps.has("actix-web")) framework = "actix_web";
+  else if (directDeps.has("rocket")) framework = "rocket";
 
   return { pkgName, directDeps, framework };
 }
@@ -336,6 +337,44 @@ function parseCargoLock(
  * - Env vars: `std::env::var(...)`, `env!(...)`
  * - Outbound HTTP (`reqwest`, `ureq`, `hyper`), `axum::extract::Multipart`, `Sse` / `WebSocketUpgrade`
  */
+function isRustTestPath(filePath: string): boolean {
+  return /(?:^|\/)tests\/|(?:_test|tests)\.rs$/i.test(filePath);
+}
+
+function isInsideRustCfgTest(node: Node): boolean {
+  let cur: Node | null = node;
+  while (cur) {
+    if (cur.type === "mod_item" || cur.type === "function_item") {
+      let prev = cur.previousNamedSibling;
+      while (prev && prev.type === "attribute_item") {
+        const txt = prev.text;
+        if (/cfg\s*\(\s*test\s*\)/.test(txt) || /^\s*#\[\s*test\s*\]/.test(txt)) {
+          return true;
+        }
+        prev = prev.previousNamedSibling;
+      }
+    }
+    cur = cur.parent;
+  }
+  return false;
+}
+
+function extractRocketMountPrefix(expr: Node): string | null {
+  const direct = unquoteRustString(expr);
+  if (direct !== null) return direct;
+  // Support `[basepath, "/api"].concat()` / `[basepath, "/"]` static prefix concatenation
+  const strs = expr
+    .descendantsOfType(["string_literal", "raw_string_literal"])
+    .map((n) => (n ? unquoteRustString(n) : null))
+    .filter((s): s is string => s !== null && s.length > 0);
+  if (strs.length === 0) return null;
+  let joined = "";
+  for (const s of strs) {
+    joined = joinRoutePath(joined, s);
+  }
+  return joined;
+}
+
 export class RustLanguageAdapter implements LanguageAdapter {
   public readonly id = "rust";
   public readonly languages = ["rust"] as const;
@@ -702,6 +741,8 @@ export class RustLanguageAdapter implements LanguageAdapter {
         fnName: string;
         startLine: number;
         bodyMode: HttpBodyMode;
+        isRocket: boolean;
+        guards: string[];
       }>
     >();
 
@@ -716,18 +757,96 @@ export class RustLanguageAdapter implements LanguageAdapter {
     // Map handler function names -> filePath & multipart status
     const fnFileByName = new Map<string, { filePath: string; isMultipart: boolean }>();
 
+    // Collect Rocket route collections (`pub fn routes() -> Vec<Route>`) and `.mount(...)` calls
+    const rocketFnCollections = new Map<
+      string,
+      { filePath: string; macroFns: string[]; subCalls: string[] }
+    >();
+    const rocketAliases = new Map<string, string>(); // aliasName -> canonical module::fn tail
+    const rocketMounts: Array<{ prefix: string; expr: Node; filePath: string }> = [];
+
     for (const file of files) {
+      if (isRustTestPath(file.path)) continue;
       const root = file.tree.rootNode;
+      const isRocketFile =
+        file.source.includes("rocket::") || /\buse\s+rocket\b/.test(file.source);
+
+      for (const useDecl of root.descendantsOfType("use_as_clause")) {
+        if (!useDecl) continue;
+        const pNode = useDecl.childForFieldName("path");
+        const aNode = useDecl.childForFieldName("alias");
+        if (pNode && aNode) {
+          rocketAliases.set(aNode.text, pNode.text);
+        }
+      }
 
       for (const fnItem of root.descendantsOfType("function_item")) {
         if (!fnItem) continue;
+        if (isInsideRustCfgTest(fnItem)) continue;
         const fnName = fnItem.childForFieldName("name")?.text;
         if (!fnName) continue;
         const sigText = fnItem.text.split("{")[0] ?? "";
-        const isMultipart = sigText.includes("Multipart");
+        const isMultipart =
+          sigText.includes("Multipart") || sigText.includes("TempFile");
+        const bodyMode: HttpBodyMode = isMultipart
+          ? "multipart"
+          : sigText.includes("Json<")
+            ? "json"
+            : sigText.includes("Form<")
+              ? "form"
+              : "none";
+        const rocketGuards: string[] = [];
+        if (isRocketFile) {
+          const paramsNode = fnItem.childForFieldName("parameters");
+          if (paramsNode) {
+            for (const p of paramsNode.namedChildren) {
+              if (!p || p.type !== "parameter") continue;
+              const ty = p.childForFieldName("type")?.text ?? "";
+              const baseTy = ty.split("<")[0]?.split("::").pop() ?? "";
+              if (
+                baseTy &&
+                /^(?:Headers|AdminHeaders|HostHeaders|Auth|Admin|Claims|UserGuard|ApiKey|Bearer)/i.test(
+                  baseTy,
+                )
+              ) {
+                rocketGuards.push(baseTy);
+              }
+            }
+          }
+        }
         fnFileByName.set(fnName, { filePath: file.path, isMultipart });
 
-        // Check Actix route attributes (`#[get("/...")]`, `#[post("/...")]`, `#[actix_web::post("/...")]`, `#[route("/...", method = "...")]`)
+        // Collect `Vec<Route>` builder functions containing `routes![...]` or `.append(&mut sub::routes())`
+        const retText = fnItem.childForFieldName("return_type")?.text ?? "";
+        if (retText.includes("Vec<Route>")) {
+          const fnKey = `${file.path}::${fnName}`;
+          const macroFns: string[] = [];
+          const subCalls: string[] = [];
+          for (const mac of fnItem.descendantsOfType("macro_invocation")) {
+            if (!mac) continue;
+            const mName = mac.childForFieldName("macro")?.text;
+            if (mName !== "routes") continue;
+            const tt = mac.namedChildren.find((c) => c?.type === "token_tree");
+            if (!tt) continue;
+            for (const ident of tt.descendantsOfType("identifier")) {
+              if (ident) macroFns.push(ident.text);
+            }
+          }
+          for (const call of fnItem.descendantsOfType("call_expression")) {
+            if (!call) continue;
+            const cFn = call.childForFieldName("function")?.text ?? "";
+            if (cFn.endsWith("routes") || cFn.includes("::routes")) {
+              subCalls.push(cFn);
+            }
+          }
+          rocketFnCollections.set(fnKey, {
+            filePath: file.path,
+            macroFns,
+            subCalls,
+          });
+        }
+
+        // Check Actix/Rocket route attributes (`#[get("/...")]`, `#[post("/...")]`, `#[actix_web::post("/...")]`, `#[route("/...", method = "...")]`)
         let prev = fnItem.previousNamedSibling;
         while (prev && prev.type === "attribute_item") {
           const innerAttr = prev.namedChildren[0];
@@ -754,6 +873,12 @@ export class RustLanguageAdapter implements LanguageAdapter {
                   list = [];
                   actixAttrHandlers.set(fnName, list);
                 }
+                const resolvedBodyMode: HttpBodyMode =
+                  bodyMode !== "none"
+                    ? bodyMode
+                    : tt?.text.includes("data =")
+                      ? "json"
+                      : "none";
                 for (const m of methods) {
                   list.push({
                     method: m,
@@ -761,13 +886,35 @@ export class RustLanguageAdapter implements LanguageAdapter {
                     filePath: file.path,
                     fnName,
                     startLine: fnItem.startPosition.row + 1,
-                    bodyMode: isMultipart ? "multipart" : "none",
+                    bodyMode: resolvedBodyMode,
+                    isRocket: isRocketFile || attrPath.startsWith("rocket::"),
+                    guards: sortUtf8([...new Set(rocketGuards)]),
                   });
                 }
               }
             }
           }
           prev = prev.previousNamedSibling;
+        }
+      }
+
+      // Collect Rocket `.mount(prefix, handlerExpr)` calls
+      for (const call of root.descendantsOfType("call_expression")) {
+        if (!call) continue;
+        const cFn = call.childForFieldName("function");
+        const cArgs = call.childForFieldName("arguments");
+        if (
+          cFn?.type === "field_expression" &&
+          cFn.childForFieldName("field")?.text === "mount" &&
+          cArgs
+        ) {
+          const argNodes = cArgs.namedChildren.filter((c): c is Node => c !== null);
+          if (argNodes.length >= 2) {
+            const pfx = extractRocketMountPrefix(argNodes[0]!);
+            if (pfx !== null) {
+              rocketMounts.push({ prefix: pfx, expr: argNodes[1]!, filePath: file.path });
+            }
+          }
         }
       }
 
@@ -1055,22 +1202,129 @@ export class RustLanguageAdapter implements LanguageAdapter {
       }
     }
 
-    // Emit any remaining unscoped Actix attribute-macro handlers
+    // 3. Resolve Rocket `.mount(...)` + `routes![...]` handlers
+    const mountedRocketFnNames = new Set<string>();
+    const resolveRocketCollectionKeys = (callPath: string, fromFile: string): string[] => {
+      const clean = callPath.replace(/^crate::/, "");
+      const expanded = rocketAliases.get(clean.split("::").pop() ?? "") ?? clean;
+      const segs = expanded.replace(/^crate::/, "").split("::").filter(Boolean);
+      const targetFn = segs[segs.length - 1] ?? clean;
+      const modHint = segs.length >= 2 ? segs.slice(0, -1).join("/") : "";
+
+      const candidates: string[] = [];
+      for (const [k, info] of rocketFnCollections.entries()) {
+        const fnShort = k.split("::").pop() ?? "";
+        if (fnShort !== targetFn) continue;
+        if (
+          !modHint ||
+          info.filePath.includes(`/${modHint}.rs`) ||
+          info.filePath.includes(`/${modHint}/mod.rs`) ||
+          info.filePath.startsWith(`${modHint}/`) ||
+          info.filePath === fromFile
+        ) {
+          candidates.push(k);
+        }
+      }
+      return candidates;
+    };
+
+    const walkRocketMount = (
+      fnKey: string,
+      accPrefix: string,
+      visited: Set<string>,
+    ): void => {
+      if (visited.has(fnKey)) return;
+      const col = rocketFnCollections.get(fnKey);
+      if (!col) return;
+      const nextVisited = new Set(visited);
+      nextVisited.add(fnKey);
+
+      for (const hName of col.macroFns) {
+        const handlers = actixAttrHandlers.get(hName);
+        if (!handlers) continue;
+        mountedRocketFnNames.add(hName);
+        for (const h of handlers) {
+          const fullPath = normalizeNonJsRouteParams(joinRoutePath(accPrefix, h.path));
+          const handlerId = `${h.filePath}::${h.fnName}`;
+          entryPoints.push({
+            route_id: `${h.method} ${fullPath}::${handlerId}`,
+            framework: h.isRocket ? "rocket" : "actix_web",
+            method: h.method,
+            path: fullPath,
+            file_path: h.filePath,
+            handler_symbol_id: handlerId,
+            start_line: h.startLine,
+            middlewares: [],
+            guards: h.guards,
+            validators: [],
+            body_mode: h.bodyMode,
+          });
+        }
+      }
+      for (const sub of col.subCalls) {
+        for (const nextKey of resolveRocketCollectionKeys(sub, col.filePath)) {
+          walkRocketMount(nextKey, accPrefix, nextVisited);
+        }
+      }
+    };
+
+    for (const m of rocketMounts) {
+      for (const mac of m.expr.type === "macro_invocation"
+        ? [m.expr]
+        : m.expr.descendantsOfType("macro_invocation")) {
+        if (!mac || mac.childForFieldName("macro")?.text !== "routes") continue;
+        const tt = mac.namedChildren.find((c) => c?.type === "token_tree");
+        if (!tt) continue;
+        for (const ident of tt.descendantsOfType("identifier")) {
+          if (!ident) continue;
+          const handlers = actixAttrHandlers.get(ident.text);
+          if (!handlers) continue;
+          mountedRocketFnNames.add(ident.text);
+          for (const h of handlers) {
+            const fullPath = normalizeNonJsRouteParams(joinRoutePath(m.prefix, h.path));
+            const handlerId = `${h.filePath}::${h.fnName}`;
+            entryPoints.push({
+              route_id: `${h.method} ${fullPath}::${handlerId}`,
+              framework: h.isRocket ? "rocket" : "actix_web",
+              method: h.method,
+              path: fullPath,
+              file_path: h.filePath,
+              handler_symbol_id: handlerId,
+              start_line: h.startLine,
+              middlewares: [],
+              guards: h.guards,
+              validators: [],
+              body_mode: h.bodyMode,
+            });
+          }
+        }
+      }
+      if (m.expr.type === "call_expression") {
+        const callPath = m.expr.childForFieldName("function")?.text ?? "";
+        if (callPath) {
+          for (const k of resolveRocketCollectionKeys(callPath, m.filePath)) {
+            walkRocketMount(k, m.prefix, new Set());
+          }
+        }
+      }
+    }
+
+    // Emit any remaining unscoped Actix / Rocket attribute-macro handlers
     for (const [fnName, handlers] of actixAttrHandlers.entries()) {
-      if (scopedActixHandlers.has(fnName)) continue;
+      if (scopedActixHandlers.has(fnName) || mountedRocketFnNames.has(fnName)) continue;
       for (const h of handlers) {
         const fullPath = normalizeNonJsRouteParams(joinRoutePath("", h.path));
         const handlerId = `${h.filePath}::${h.fnName}`;
         entryPoints.push({
           route_id: `${h.method} ${fullPath}::${handlerId}`,
-          framework: "actix_web",
+          framework: h.isRocket ? "rocket" : "actix_web",
           method: h.method,
           path: fullPath,
           file_path: h.filePath,
           handler_symbol_id: handlerId,
           start_line: h.startLine,
           middlewares: [],
-          guards: [],
+          guards: h.guards,
           validators: [],
           body_mode: h.bodyMode,
         });

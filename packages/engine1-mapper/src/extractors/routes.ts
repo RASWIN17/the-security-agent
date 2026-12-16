@@ -44,7 +44,8 @@ export type FrameworkKind =
   | "laravel"
   | "rails"
   | "axum"
-  | "actix_web";
+  | "actix_web"
+  | "rocket";
 
 export interface NextMiddlewareRecord {
   kind: "proxy" | "middleware";

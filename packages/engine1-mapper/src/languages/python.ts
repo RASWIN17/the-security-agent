@@ -542,10 +542,11 @@ export class PythonLanguageAdapter implements LanguageAdapter {
       }
     }
 
-    // 1. Inspect classes: SQLAlchemy `__tablename__`, Django `models.Model`, Pydantic `BaseSettings`
+    // 1. Inspect classes: SQLAlchemy `__tablename__`, SQLModel `table=True`, Django `models.Model`, Pydantic `BaseSettings`
     const sqlTables: SqlTable[] = [];
     const djangoModelNames = new Set<string>();
     const saModelTableMap = new Map<string, string>();
+    const pyClassColumns = new Map<string, SqlColumn[]>();
 
     for (const cls of root.descendantsOfType("class_definition")) {
       if (!cls) continue;
@@ -593,9 +594,25 @@ export class PythonLanguageAdapter implements LanguageAdapter {
         }
       }
 
-      // SQLAlchemy `__tablename__`
+      // SQLAlchemy `__tablename__` & SQLModel `table=True` (including base mixins like `class User(UserBase, table=True)`)
+      const isSqlModelTable =
+        /\btable\s*=\s*True\b/.test(superText) &&
+        (/\bSQLModel\b/.test(superText) || importedModules.has("sqlmodel"));
+      const isSqlModelOrBase =
+        /\bSQLModel\b/.test(superText) || isSqlModelTable;
       let saTableName: string | null = null;
       const saColumns: SqlColumn[] = [];
+      for (const superIdent of (cls.childForFieldName("superclasses")?.descendantsOfType("identifier") ?? [])) {
+        if (!superIdent) continue;
+        const inherited = pyClassColumns.get(superIdent.text);
+        if (inherited) {
+          for (const col of inherited) {
+            if (!saColumns.some((c) => c.name === col.name)) {
+              saColumns.push({ ...col });
+            }
+          }
+        }
+      }
       for (const stmt of body.namedChildren) {
         if (!stmt) continue;
         const inner =
@@ -605,6 +622,7 @@ export class PythonLanguageAdapter implements LanguageAdapter {
         if (!inner || inner.type !== "assignment") continue;
         const lhs = inner.childForFieldName("left");
         const rhs = inner.childForFieldName("right");
+        const typeNode = inner.childForFieldName("type");
         if (lhs?.type !== "identifier") continue;
         if (lhs.text === "__tablename__" && rhs) {
           saTableName = unquotePyString(rhs);
@@ -622,13 +640,41 @@ export class PythonLanguageAdapter implements LanguageAdapter {
               nullable,
               primary_key: pk,
             });
+          } else if (isSqlModelOrBase && (fnText === "Field" || fnText.endsWith(".Field"))) {
+            const colType = typeNode ? typeNode.text : "unknown";
+            const pk = rhs.text.includes("primary_key=True");
+            const nullable =
+              !pk &&
+              (rhs.text.includes("nullable=True") ||
+                colType.includes("| None") ||
+                colType.startsWith("Optional["));
+            saColumns.push({
+              name: lhs.text,
+              type: colType,
+              nullable,
+              primary_key: pk,
+            });
           }
+        } else if (isSqlModelOrBase && typeNode && lhs.text !== "model_config") {
+          const colType = typeNode.text;
+          const nullable = colType.includes("| None") || colType.startsWith("Optional[");
+          saColumns.push({
+            name: lhs.text,
+            type: colType,
+            nullable,
+            primary_key: false,
+          });
         }
       }
-      if (saTableName) {
-        saModelTableMap.set(clsName, saTableName);
+      if (isSqlModelOrBase && saColumns.length > 0) {
+        pyClassColumns.set(clsName, saColumns);
+      }
+      const effectiveSaTable =
+        saTableName ?? (isSqlModelTable ? clsName.toLowerCase() : null);
+      if (effectiveSaTable) {
+        saModelTableMap.set(clsName, effectiveSaTable);
         sqlTables.push({
-          name: saTableName,
+          name: effectiveSaTable,
           schema: null,
           columns: saColumns,
           rls_enabled: false,

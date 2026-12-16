@@ -67,6 +67,7 @@ export const KNOWN_FRAMEWORKS = [
   "aspnet_core",
   "axum",
   "actix_web",
+  "rocket",
   "unknown",
 ] as const;
 

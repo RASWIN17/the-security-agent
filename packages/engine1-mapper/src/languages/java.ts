@@ -1,4 +1,5 @@
 import path from "node:path";
+import YAML from "yaml";
 import type { Node, Tree } from "web-tree-sitter";
 import type { SqlColumn, SqlTable } from "../extractors/data.js";
 import type { HttpBodyMode, RouteEntryPoint } from "../extractors/routes.js";
@@ -19,6 +20,7 @@ import {
   normalizeNonJsRouteParams,
   type AdapterFileResult,
   type AdapterManifestResult,
+  type AdapterWorkspaceFile,
   type Engine2DependencyRecord,
   type LanguageAdapter,
   type PackageFramework,
@@ -373,6 +375,10 @@ function parseGradleLockfile(
   return out;
 }
 
+function isJavaTestPath(filePath: string): boolean {
+  return /(?:^|\/)src\/test\/|(?:Test|Tests|IT)\.java$/i.test(filePath);
+}
+
 /**
  * Java (`Spring Boot`) LanguageAdapter:
  * - Manifests: `pom.xml` (`group:artifact`), `build.gradle(.kts)`, `gradle.lockfile`
@@ -677,6 +683,14 @@ export class JavaLanguageAdapter implements LanguageAdapter {
           res.hasRealtime = true;
         }
 
+        const bodyMode: HttpBodyMode = isMultipartHandler
+          ? "multipart"
+          : (paramsNode?.text.includes("@RequestBody") ?? false)
+            ? "json"
+            : "none";
+        const skipRouteEmit =
+          isJavaTestPath(filePath) || cls.type === "interface_declaration";
+
         for (const a of mAnns) {
           const aName = getAnnotationName(a);
           let httpMethods: string[] = [];
@@ -696,8 +710,12 @@ export class JavaLanguageAdapter implements LanguageAdapter {
             res.hasMultipart = true;
           }
 
+          if (skipRouteEmit) continue;
+
           const methodPaths = extractAnnotationPaths(a);
-          const bodyMode: HttpBodyMode = isMultipartHandler ? "multipart" : "none";
+          const resolvedBodyMode: HttpBodyMode = isMultipartHandler
+            ? "multipart"
+            : bodyMode;
 
           for (const cp of classPrefixes) {
             for (const mp of methodPaths) {
@@ -714,7 +732,7 @@ export class JavaLanguageAdapter implements LanguageAdapter {
                   middlewares: [],
                   guards: sortUtf8([...new Set(methodGuards)]),
                   validators: sortUtf8([...new Set(methodValidators)]),
-                  body_mode: bodyMode,
+                  body_mode: resolvedBodyMode,
                 });
               }
             }
@@ -867,6 +885,238 @@ export class JavaLanguageAdapter implements LanguageAdapter {
     }
 
     return res;
+  }
+
+  public extractWorkspaceRoutes(
+    files: readonly AdapterWorkspaceFile[],
+    repoFiles: readonly RepoFileInput[] = [],
+  ): RouteEntryPoint[] {
+    interface MappedMethodSpec {
+      method: string;
+      path: string;
+      bodyMode: HttpBodyMode;
+    }
+
+    // 1. Index OpenAPI/Swagger paths by operationId when present (Spring OpenAPI Generator pattern)
+    const openApiOpsById = new Map<string, MappedMethodSpec[]>();
+    for (const rf of repoFiles) {
+      if (!/(?:^|\/)(?:openapi|swagger)\.(?:ya?ml|json)$/i.test(rf.path)) continue;
+      try {
+        const parsed = YAML.parse(rf.readContent()) as {
+          paths?: Record<string, Record<string, unknown>>;
+        } | null;
+        if (!parsed || typeof parsed !== "object" || !parsed.paths) continue;
+        for (const [rawPath, pathItem] of Object.entries(parsed.paths)) {
+          if (!pathItem || typeof pathItem !== "object") continue;
+          for (const httpMethod of [
+            "get",
+            "post",
+            "put",
+            "patch",
+            "delete",
+            "options",
+            "head",
+          ]) {
+            const op = pathItem[httpMethod] as
+              | {
+                  operationId?: unknown;
+                  requestBody?: { content?: Record<string, unknown> };
+                }
+              | undefined;
+            if (!op || typeof op.operationId !== "string" || !op.operationId.trim()) {
+              continue;
+            }
+            const contentKeys = Object.keys(op.requestBody?.content ?? {});
+            let bodyMode: HttpBodyMode = "none";
+            if (contentKeys.some((k) => k.includes("multipart"))) {
+              bodyMode = "multipart";
+            } else if (contentKeys.some((k) => k.includes("x-www-form-urlencoded"))) {
+              bodyMode = "urlencoded";
+            } else if (contentKeys.some((k) => k.includes("json"))) {
+              bodyMode = "json";
+            }
+            const opId = op.operationId.trim();
+            let list = openApiOpsById.get(opId);
+            if (!list) {
+              list = [];
+              openApiOpsById.set(opId, list);
+            }
+            list.push({
+              method: httpMethod.toUpperCase(),
+              path: rawPath,
+              bodyMode,
+            });
+          }
+        }
+      } catch {
+        // ignore malformed OpenAPI YAML/JSON
+      }
+    }
+
+    // 2. Index Spring annotations defined directly on Java interfaces (`interface OwnersApi`)
+    const ifaceMethodRoutes = new Map<string, Map<string, MappedMethodSpec[]>>();
+    for (const file of files) {
+      if (isJavaTestPath(file.path)) continue;
+      for (const iface of file.tree.rootNode.descendantsOfType("interface_declaration")) {
+        if (!iface) continue;
+        const ifaceName = iface.childForFieldName("name")?.text;
+        const body = iface.childForFieldName("body");
+        if (!ifaceName || !body) continue;
+        const ifaceAnns = getAnnotationsFromModifiers(iface);
+        const ifaceReqAnn = ifaceAnns.find((a) => getAnnotationName(a) === "RequestMapping");
+        const ifacePrefixes = ifaceReqAnn ? extractAnnotationPaths(ifaceReqAnn) : [""];
+
+        const mMap = new Map<string, MappedMethodSpec[]>();
+        for (const member of body.namedChildren) {
+          if (!member || member.type !== "method_declaration") continue;
+          const mName = member.childForFieldName("name")?.text;
+          if (!mName) continue;
+          const mAnns = getAnnotationsFromModifiers(member);
+          const pText = member.childForFieldName("parameters")?.text ?? "";
+          const mBodyMode: HttpBodyMode =
+            pText.includes("MultipartFile") || pText.includes("@RequestPart")
+              ? "multipart"
+              : pText.includes("@RequestBody")
+                ? "json"
+                : "none";
+
+          for (const a of mAnns) {
+            const aName = getAnnotationName(a);
+            let httpMethods: string[] = [];
+            if (SPRING_METHOD_MAPPINGS[aName]) {
+              httpMethods = [SPRING_METHOD_MAPPINGS[aName]!];
+            } else if (aName === "RequestMapping") {
+              httpMethods = extractRequestMappingMethods(a);
+            } else {
+              continue;
+            }
+            const methodPaths = extractAnnotationPaths(a);
+            let specs = mMap.get(mName);
+            if (!specs) {
+              specs = [];
+              mMap.set(mName, specs);
+            }
+            for (const ip of ifacePrefixes) {
+              for (const mp of methodPaths) {
+                const joined = joinRoutePath(ip, mp);
+                for (const hm of httpMethods) {
+                  specs.push({ method: hm, path: joined, bodyMode: mBodyMode });
+                }
+              }
+            }
+          }
+        }
+        if (mMap.size > 0) {
+          ifaceMethodRoutes.set(ifaceName, mMap);
+        }
+      }
+    }
+
+    // 3. Emit interface-inherited or OpenAPI-backed Spring controller routes on `@Override` / implementing classes
+    const extraRoutes: RouteEntryPoint[] = [];
+    for (const file of files) {
+      if (isJavaTestPath(file.path)) continue;
+      for (const cls of file.tree.rootNode.descendantsOfType("class_declaration")) {
+        if (!cls) continue;
+        const clsName = cls.childForFieldName("name")?.text;
+        const body = cls.childForFieldName("body");
+        if (!clsName || !body) continue;
+
+        const anns = getAnnotationsFromModifiers(cls);
+        const isController = anns.some((a) => {
+          const n = getAnnotationName(a);
+          return n === "RestController" || n === "Controller";
+        });
+        if (!isController) continue;
+
+        const ifaceNode = cls.childForFieldName("interfaces");
+        const ifaceNames = ifaceNode
+          ? ifaceNode
+              .descendantsOfType("type_identifier")
+              .map((n: Node | null) => n?.text ?? "")
+              .filter(Boolean)
+          : [];
+        if (ifaceNames.length === 0) continue;
+
+        const classReqAnn = anns.find((a) => getAnnotationName(a) === "RequestMapping");
+        const classPrefixes = classReqAnn ? extractAnnotationPaths(classReqAnn) : [""];
+        const classGuards = anns
+          .filter((a) => SPRING_GUARD_ANNOTATIONS.has(getAnnotationName(a)))
+          .map((a) => getAnnotationName(a));
+
+        for (const member of body.namedChildren) {
+          if (!member || member.type !== "method_declaration") continue;
+          const mName = member.childForFieldName("name")?.text;
+          if (!mName) continue;
+
+          const mAnns = getAnnotationsFromModifiers(member);
+          const hasDirectMapping = mAnns.some((a) => {
+            const n = getAnnotationName(a);
+            return Boolean(SPRING_METHOD_MAPPINGS[n]) || n === "RequestMapping";
+          });
+          if (hasDirectMapping) continue;
+
+          const hasOverride = mAnns.some((a) => getAnnotationName(a) === "Override");
+          let inheritedSpecs: MappedMethodSpec[] = [];
+          for (const ifName of ifaceNames) {
+            const hit = ifaceMethodRoutes.get(ifName)?.get(mName);
+            if (hit && hit.length > 0) {
+              inheritedSpecs = inheritedSpecs.concat(hit);
+            }
+          }
+          if (inheritedSpecs.length === 0 && (hasOverride || ifaceNames.some((n) => n.endsWith("Api")))) {
+            inheritedSpecs = openApiOpsById.get(mName) ?? [];
+          }
+          if (inheritedSpecs.length === 0) continue;
+
+          const paramsNode = member.childForFieldName("parameters");
+          const pText = paramsNode?.text ?? "";
+          const methodGuards = sortUtf8([
+            ...new Set([
+              ...classGuards,
+              ...mAnns
+                .filter((a) => SPRING_GUARD_ANNOTATIONS.has(getAnnotationName(a)))
+                .map((a) => getAnnotationName(a)),
+            ]),
+          ]);
+          const methodValidators: string[] = [];
+          if (pText.includes("@Valid") || pText.includes("@Validated")) {
+            methodValidators.push("javax.validation.Valid");
+          }
+          const isMultipart =
+            pText.includes("MultipartFile") || pText.includes("@RequestPart");
+          const methodSymbolId = `${file.path}::${clsName}.${mName}`;
+
+          for (const cp of classPrefixes) {
+            for (const spec of inheritedSpecs) {
+              const fullPath = normalizeNonJsRouteParams(joinRoutePath(cp, spec.path));
+              const resolvedBodyMode: HttpBodyMode = isMultipart
+                ? "multipart"
+                : spec.bodyMode !== "none"
+                  ? spec.bodyMode
+                  : pText.includes("@RequestBody")
+                    ? "json"
+                    : "none";
+              extraRoutes.push({
+                route_id: `${spec.method} ${fullPath}::${methodSymbolId}`,
+                framework: "spring_boot",
+                method: spec.method,
+                path: fullPath,
+                file_path: file.path,
+                handler_symbol_id: methodSymbolId,
+                start_line: member.startPosition.row + 1,
+                middlewares: [],
+                guards: methodGuards,
+                validators: sortUtf8([...new Set(methodValidators)]),
+                body_mode: resolvedBodyMode,
+              });
+            }
+          }
+        }
+      }
+    }
+
+    return extraRoutes.sort((a, b) => utf8Compare(a.route_id, b.route_id));
   }
 
   public parseManifests(repoFiles: readonly RepoFileInput[]): AdapterManifestResult {

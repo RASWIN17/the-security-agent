@@ -582,6 +582,8 @@ export class GoLanguageAdapter implements LanguageAdapter {
     const entryPoints: RouteEntryPoint[] = [];
 
     for (const file of files) {
+      // Go unit/integration test files (`*_test.go`) are non-runtime test harnesses, not live HTTP endpoints
+      if (file.path.endsWith("_test.go")) continue;
       const root = file.tree.rootNode;
       const imports = parseGoImports(root);
 

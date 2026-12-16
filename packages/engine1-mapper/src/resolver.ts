@@ -128,6 +128,111 @@ const PYTHON_STDLIB_MODULES = new Set([
   "zlib", "zoneinfo", "__future__",
 ]);
 
+const PYPI_IMPORT_MODULE_ALIASES: Readonly<Record<string, readonly string[]>> = {
+  pyjwt: ["jwt"],
+  python_jose: ["jose"],
+  pillow: ["pil"],
+  pyyaml: ["yaml"],
+  ruamel_yaml: ["ruamel"],
+  beautifulsoup4: ["bs4"],
+  python_multipart: ["multipart"],
+  scikit_learn: ["sklearn"],
+  opencv_python: ["cv2"],
+  opencv_python_headless: ["cv2"],
+  python_dotenv: ["dotenv"],
+  pycryptodome: ["crypto", "cryptodome"],
+  pycryptodomex: ["cryptodome"],
+  psycopg2_binary: ["psycopg2"],
+  psycopg_binary: ["psycopg"],
+  attrs: ["attr"],
+  google_generativeai: ["google"],
+  google_genai: ["google"],
+  google_auth: ["google"],
+  pydantic_core: ["pydantic_core"],
+};
+
+function addNormalizedPyPkg(set: Set<string>, rawName: string): void {
+  const norm = rawName.trim().toLowerCase().replace(/[-_.]+/g, "_");
+  if (!norm) return;
+  set.add(norm);
+  const aliases = PYPI_IMPORT_MODULE_ALIASES[norm];
+  if (aliases) {
+    for (const a of aliases) set.add(a);
+  }
+}
+
+function collectPythonExternalPackages(relPath: string, content: string, out: Set<string>): void {
+  const base = path.posix.basename(relPath).toLowerCase();
+  const lines = normalizeLF(content).split("\n");
+
+  if (/^requirements.*\.txt$/.test(base)) {
+    for (const raw of lines) {
+      const line = raw.replace(/#.*$/, "").trim();
+      if (!line || line.startsWith("-")) continue;
+      const m = /^([A-Za-z0-9][A-Za-z0-9._-]*)/.exec(line);
+      if (m?.[1]) addNormalizedPyPkg(out, m[1]);
+    }
+    return;
+  }
+
+  if (base === "uv.lock" || base === "poetry.lock") {
+    let inPkg = false;
+    for (const raw of lines) {
+      const trimmed = raw.trim();
+      if (trimmed === "[[package]]") {
+        inPkg = true;
+        continue;
+      }
+      if (inPkg) {
+        const m = /^name\s*=\s*["']([^"']+)["']/.exec(trimmed);
+        if (m?.[1]) {
+          addNormalizedPyPkg(out, m[1]);
+          inPkg = false;
+        }
+      }
+    }
+    return;
+  }
+
+  if (base === "pyproject.toml") {
+    let section = "";
+    let inArrayDeps = false;
+    for (const raw of lines) {
+      const line = raw.replace(/#.*$/, "").trim();
+      if (!line) continue;
+      if (line.startsWith("[") && line.endsWith("]")) {
+        section = line.slice(1, -1).trim();
+        inArrayDeps = false;
+        continue;
+      }
+      if (
+        /^(?:dependencies|dev|optional-dependencies)\s*=\s*\[/.test(line) ||
+        (section.startsWith("project.optional-dependencies") && line.includes("[")) ||
+        (section === "dependency-groups" && line.includes("["))
+      ) {
+        for (const qm of line.matchAll(/["']([A-Za-z0-9][A-Za-z0-9._-]*)/g)) {
+          if (qm[1]) addNormalizedPyPkg(out, qm[1]);
+        }
+        inArrayDeps = !line.includes("]");
+        continue;
+      }
+      if (inArrayDeps) {
+        for (const qm of line.matchAll(/["']([A-Za-z0-9][A-Za-z0-9._-]*)/g)) {
+          if (qm[1]) addNormalizedPyPkg(out, qm[1]);
+        }
+        if (line.includes("]")) inArrayDeps = false;
+        continue;
+      }
+      if (section === "tool.poetry.dependencies" || section.startsWith("tool.poetry.group.")) {
+        const km = /^([A-Za-z0-9][A-Za-z0-9._-]*)\s*=/.exec(line);
+        if (km?.[1] && km[1].toLowerCase() !== "python") {
+          addNormalizedPyPkg(out, km[1]);
+        }
+      }
+    }
+  }
+}
+
 interface GoModuleInfo {
   modulePath: string;
   dirPosix: string;
@@ -215,6 +320,7 @@ export class WorkspaceResolver {
   private readonly nearestTsconfigCache = new Map<string, string | null>();
   private readonly oxcResolvers = new Map<string, ResolverFactory>();
   private readonly pythonSearchRoots: string[];
+  private readonly pythonExternalPkgs: Set<string>;
   private readonly goModules: GoModuleInfo[];
   private readonly goFilesByDir = new Map<string, string[]>();
 
@@ -223,15 +329,31 @@ export class WorkspaceResolver {
     this.workspaceFileSet = new Set(walkedFiles.map((f) => f.path));
 
     // Discover Python search roots (repo root, `src`, plus any `pyproject.toml` dirs and their `src/`)
+    // and declared PyPI external packages (so third-party imports resolve as external, not unresolved).
     const pyRoots = new Set<string>(["", "src"]);
+    const pyExternalPkgs = new Set<string>();
     const goMods: GoModuleInfo[] = [];
 
     for (const f of walkedFiles) {
       const base = path.posix.basename(f.path);
-      if (base === "pyproject.toml") {
-        const dir = dirnamePosix(f.path);
-        pyRoots.add(dir);
-        pyRoots.add(joinPosix(dir, "src"));
+      const baseLower = base.toLowerCase();
+      if (
+        baseLower === "pyproject.toml" ||
+        baseLower === "uv.lock" ||
+        baseLower === "poetry.lock" ||
+        /^requirements.*\.txt$/.test(baseLower)
+      ) {
+        if (baseLower === "pyproject.toml") {
+          const dir = dirnamePosix(f.path);
+          pyRoots.add(dir);
+          pyRoots.add(joinPosix(dir, "src"));
+        }
+        try {
+          const text = fs.readFileSync(f.absPath, "utf8");
+          collectPythonExternalPackages(f.path, text, pyExternalPkgs);
+        } catch {
+          // ignore unreadable Python manifest
+        }
       } else if (base === "go.mod") {
         try {
           const text = fs.readFileSync(f.absPath, "utf8");
@@ -258,6 +380,7 @@ export class WorkspaceResolver {
     }
 
     this.pythonSearchRoots = sortUtf8([...pyRoots]);
+    this.pythonExternalPkgs = pyExternalPkgs;
     // Longest modulePath first for monorepo nested go.mod precedence
     this.goModules = goMods.sort(
       (a, b) =>
@@ -413,11 +536,22 @@ export class WorkspaceResolver {
     }
 
     if (result.path) {
+      let candidatePath = result.path;
+      const qIdx = candidatePath.search(/[?#]/);
+      if (qIdx > 0 && !fs.existsSync(candidatePath)) {
+        // Vite/Webpack query or fragment imports (`./file?raw`, `./icon.svg?react`)
+        candidatePath = candidatePath.slice(0, qIdx);
+      }
+
       let resolvedInside: string;
       try {
-        resolvedInside = this.jail.assertExistingInsideJail(result.path);
+        resolvedInside = this.jail.assertExistingInsideJail(candidatePath);
       } catch (err) {
-        if (err instanceof JailEscapeError) {
+        const code =
+          err && typeof err === "object" && "code" in err
+            ? (err as { code?: unknown }).code
+            : undefined;
+        if (err instanceof JailEscapeError || code === "ENOENT" || code === "ENOTDIR") {
           return { status: "unresolved" };
         }
         throw err;
@@ -527,6 +661,10 @@ export class WorkspaceResolver {
     const topPkg = segments[0] ?? "";
     if (PYTHON_STDLIB_MODULES.has(topPkg)) {
       return { status: "external", reason: "stdlib" };
+    }
+    const normTopPkg = topPkg.toLowerCase().replace(/[-_.]+/g, "_");
+    if (normTopPkg && this.pythonExternalPkgs.has(normTopPkg)) {
+      return { status: "external", reason: "package" };
     }
 
     return { status: "unresolved" };

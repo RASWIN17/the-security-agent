@@ -311,19 +311,43 @@ function parseIgnoreFileContent(raw: string, isDockerIgnore: boolean): string[] 
   if (!isDockerIgnore) {
     return lines;
   }
-  return lines.map((line) => {
+
+  let hasCatchAll = false;
+  let hasNegation = false;
+  for (const line of lines) {
+    const t = line.trim();
+    if (!t || t.startsWith("#")) continue;
+    if (t === "*" || t === "**" || t === "**/*" || t === "./*" || t === "/*") {
+      hasCatchAll = true;
+    } else if (t.startsWith("!")) {
+      hasNegation = true;
+    }
+  }
+  const isAllowlistDockerIgnore = hasCatchAll && hasNegation;
+
+  const out: string[] = [];
+  for (const line of lines) {
     const trimmed = line.trim();
     if (trimmed.length === 0 || trimmed.startsWith("#")) {
-      return line;
+      out.push(line);
+      continue;
+    }
+    if (
+      isAllowlistDockerIgnore &&
+      (trimmed === "*" || trimmed === "**" || trimmed === "**/*" || trimmed === "./*" || trimmed === "/*")
+    ) {
+      // Allowlist `.dockerignore` (`*` + `!src`) shrinks Docker images and must not prune repository source dirs.
+      continue;
     }
     if (trimmed.startsWith("!./")) {
-      return "!" + trimmed.slice(3);
+      out.push("!" + trimmed.slice(3));
+    } else if (trimmed.startsWith("./")) {
+      out.push(trimmed.slice(2));
+    } else {
+      out.push(line);
     }
-    if (trimmed.startsWith("./")) {
-      return trimmed.slice(2);
-    }
-    return line;
-  });
+  }
+  return out;
 }
 
 function tryLoadIgnoreFile(

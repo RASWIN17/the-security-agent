@@ -1093,7 +1093,7 @@ export async function compileCodebaseMap(
             language: item.language,
           });
         }
-        const wsRoutes = adapter.extractWorkspaceRoutes(parsedBundle);
+        const wsRoutes = adapter.extractWorkspaceRoutes(parsedBundle, repoFiles);
         adapterEntryPoints.push(...wsRoutes);
       } finally {
         for (const item of parsedBundle) {

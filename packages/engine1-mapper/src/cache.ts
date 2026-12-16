@@ -172,7 +172,7 @@ export function computeEngineFingerprint(options?: { queriesDir?: string }): str
   scmFiles.sort((a, b) => utf8Compare(a.rel, b.rel));
 
   let payload = `pkg:${pkgVersion}\n`;
-  payload += `parse_format:e1-03-v4\n`;
+  payload += `parse_format:e1-03-v6\n`;
   payload += `grammars:${grammarVersions.join(",")}\n`;
   payload += `vendored_wasm:${vendoredDigest}\n`;
   for (const scm of scmFiles) {

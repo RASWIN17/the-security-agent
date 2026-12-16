@@ -48,6 +48,7 @@ export type PackageFramework =
   | "aspnet_core"
   | "axum"
   | "actix_web"
+  | "rocket"
   | "unknown";
 
 export interface PackageRecord {
@@ -129,6 +130,7 @@ export interface LanguageAdapter {
   ): AdapterManifestResult | Promise<AdapterManifestResult>;
   extractWorkspaceRoutes?(
     files: readonly AdapterWorkspaceFile[],
+    repoFiles?: readonly RepoFileInput[],
   ): RouteEntryPoint[];
 }
 
@@ -185,8 +187,11 @@ export function normalizeNonJsRouteParams(rawPath: string): string {
   // Convert Python/Django regex named groups `(?P<name>...)` -> `{name}`
   p = p.replace(/\(\?P<([A-Za-z_][A-Za-z0-9_]*)>[^)]*\)/g, "{$1}");
 
-  // Convert Flask/Django angle-bracket converters `<int:id>`, `<uuid:pk>`, `<id>` -> `{id}`, `{pk}`
-  p = p.replace(/<(?:[A-Za-z_][A-Za-z0-9_]*:)?([A-Za-z_][A-Za-z0-9_]*)>/g, "{$1}");
+  // Convert Flask/Django/Rocket angle-bracket params `<int:id>`, `<uuid:pk>`, `<path..>`, `<id?>`, `<id>` -> `{id}`, `{pk}`, `{path}`
+  p = p.replace(
+    /<(?:[A-Za-z_][A-Za-z0-9_]*:)?([A-Za-z_][A-Za-z0-9_]*)(?:\.\.|\?)?>/g,
+    "{$1}",
+  );
 
   // Convert typed/optional brace params `{id:int}`, `{id?}`, `{*path}`, `{id:regex(...)}` -> `{id}`, `{path}`
   p = p.replace(/\{\*?([A-Za-z_][A-Za-z0-9_]*)(?:[?:][^}]*)?\}/g, "{$1}");
